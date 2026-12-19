@@ -4088,6 +4088,7 @@ impl Traversal<'_> {
         for gap in gaps {
             let mut cursor = gap.start;
             let mut last_endbr = None;
+            let mut last_hotpatch = None;
             let mut last_frame = None;
             // Consecutive INT3 padding bytes seen just before the cursor.
             let mut padding = 0_usize;
@@ -4251,7 +4252,11 @@ impl Traversal<'_> {
                             CandidateEvidence::PltResolverPattern { got },
                         );
                     }
-                    let (endbr, frame) = if self.isa == InstructionSet::X86_32 {
+                    let (endbr, hotpatch_frame, frame) = if self.isa == InstructionSet::X86_32 {
+                        // MSVC x86-32 hot-patchable prologue: `mov edi, edi; push ebp; mov ebp, esp`.
+                        // Anchor at `mov edi, edi` (0x8B 0xFF) and suppress the redundant match at +2.
+                        let msvc_hotpatch = suffix.starts_with(&[0x8b, 0xff, 0x55, 0x8b, 0xec])
+                            || suffix.starts_with(&[0x8b, 0xff, 0x55, 0x89, 0xe5]);
                         // In addition to classic frame-pointer prologues (`push ebp; mov ebp, esp`),
                         // catch GCC/Clang `-O2 -fomit-frame-pointer` callee-saved prologues at
                         // 16-byte boundaries (`push ebp; push edi; push esi` or `push edi; push esi; push ebx`).
@@ -4262,6 +4267,7 @@ impl Traversal<'_> {
                                 || suffix.starts_with(&[0x56, 0x53, 0x83, 0xec]));
                         (
                             suffix.starts_with(&[0xf3, 0x0f, 0x1e, 0xfb]),
+                            msvc_hotpatch,
                             suffix.starts_with(&[0x55, 0x89, 0xe5])
                                 || suffix.starts_with(&[0x55, 0x8b, 0xec])
                                 || omit_fp_prologue,
@@ -4269,6 +4275,7 @@ impl Traversal<'_> {
                     } else {
                         (
                             suffix.starts_with(&[0xf3, 0x0f, 0x1e, 0xfa]),
+                            false,
                             suffix.starts_with(&[0x55, 0x48, 0x89, 0xe5])
                                 || suffix.starts_with(&[0x55, 0x48, 0x8b, 0xec]),
                         )
@@ -4276,7 +4283,13 @@ impl Traversal<'_> {
                     if endbr {
                         last_endbr = address.checked_add(4);
                     }
-                    if endbr || (frame && last_endbr != Some(address)) {
+                    if hotpatch_frame {
+                        last_hotpatch = address.checked_add(2);
+                    }
+                    if endbr
+                        || (hotpatch_frame && last_endbr != Some(address))
+                        || (frame && last_endbr != Some(address) && last_hotpatch != Some(address))
+                    {
                         if self.unwind_row_interiors
                             && let Some(row) = self.inside_unwind_row(address, plt_got)
                         {

@@ -22,6 +22,8 @@ const FUNC_DEFER_RETURN_OFFSET: usize = 12;
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GoPclnLayout {
+    Go102,
+    Go116,
     Go118,
     Go120,
 }
@@ -29,6 +31,7 @@ pub enum GoPclnLayout {
 impl GoPclnLayout {
     fn func_bytes(self) -> usize {
         match self {
+            Self::Go102 | Self::Go116 => 0,
             Self::Go118 => 40,
             Self::Go120 => 44,
         }
@@ -125,6 +128,8 @@ pub(crate) fn parse(bytes: &[u8], text: Range<u64>, limit: usize) -> Result<GoTa
         .get(..HEADER_PREFIX_BYTES)
         .context("truncated Go pclntab header")?;
     let layout = match u32_at(prefix, 0) {
+        0xffff_fffb => GoPclnLayout::Go102,
+        0xffff_fffa => GoPclnLayout::Go116,
         0xffff_fff0 => GoPclnLayout::Go118,
         0xffff_fff1 => GoPclnLayout::Go120,
         _ => bail!("unsupported Go pclntab magic or byte order"),
@@ -135,6 +140,9 @@ pub(crate) fn parse(bytes: &[u8], text: Range<u64>, limit: usize) -> Result<GoTa
         prefix[4..6] == [0, 0] && matches!(quantum, 1 | 2 | 4) && matches!(pointer_size, 4 | 8),
         "unsupported Go pclntab padding, instruction quantum, or pointer size"
     );
+    if matches!(layout, GoPclnLayout::Go102 | GoPclnLayout::Go116) {
+        return parse_legacy(bytes, layout, quantum, pointer_size, text, limit);
+    }
     let header_bytes = HEADER_PREFIX_BYTES + 8 * pointer_size;
     let header = bytes
         .get(..header_bytes)
@@ -376,6 +384,145 @@ fn pc_varint(encoded: &mut &[u8]) -> Option<u32> {
     None
 }
 
+fn parse_legacy(
+    bytes: &[u8],
+    layout: GoPclnLayout,
+    quantum: u32,
+    pointer_size: usize,
+    text: Range<u64>,
+    limit: usize,
+) -> Result<GoTable> {
+    let read_word = |buf: &[u8], off: usize| -> Option<u64> {
+        if pointer_size == 4 {
+            Some(u64::from(u32::from_le_bytes(
+                buf.get(off..off + 4)?.try_into().ok()?,
+            )))
+        } else {
+            Some(u64::from_le_bytes(buf.get(off..off + 8)?.try_into().ok()?))
+        }
+    };
+    let (total, names, functab_off, table) = match layout {
+        GoPclnLayout::Go102 => {
+            let nfunc = usize::try_from(
+                read_word(bytes, HEADER_PREFIX_BYTES)
+                    .context("truncated Go 1.2 pclntab function count")?,
+            )
+            .context("Go 1.2 pclntab function count overflow")?;
+            let ftab_off = HEADER_PREFIX_BYTES + pointer_size;
+            (
+                nfunc,
+                bytes,
+                ftab_off,
+                bytes.get(ftab_off..).context("truncated Go 1.2 functab")?,
+            )
+        }
+        GoPclnLayout::Go116 => {
+            // Go 1.16/1.17 header: magic(4), pad(2), minLC(1), ptrSize(1),
+            // nfunc, nfiles, funcnameOffset, cuOffset, filetabOffset, pctabOffset, pclnOffset
+            let header_bytes = HEADER_PREFIX_BYTES + 7 * pointer_size;
+            let header = bytes
+                .get(..header_bytes)
+                .context("truncated Go 1.16 pclntab header")?;
+            let nfunc = usize::try_from(read_word(header, HEADER_PREFIX_BYTES).unwrap())
+                .context("Go 1.16 pclntab function count overflow")?;
+            let names_off =
+                read_word(header, HEADER_PREFIX_BYTES + 2 * pointer_size).unwrap() as usize;
+            let cu_off =
+                read_word(header, HEADER_PREFIX_BYTES + 3 * pointer_size).unwrap() as usize;
+            let ftab_off =
+                read_word(header, HEADER_PREFIX_BYTES + 6 * pointer_size).unwrap() as usize;
+            ensure!(
+                names_off >= header_bytes
+                    && names_off <= cu_off
+                    && cu_off <= bytes.len()
+                    && ftab_off < bytes.len(),
+                "invalid Go 1.16 pclntab subtable offsets"
+            );
+            (
+                nfunc,
+                &bytes[names_off..cu_off],
+                ftab_off,
+                &bytes[ftab_off..],
+            )
+        }
+        GoPclnLayout::Go118 | GoPclnLayout::Go120 => unreachable!(),
+    };
+
+    let row_bytes = 2 * pointer_size;
+    let terminal = total
+        .checked_mul(row_bytes)
+        .filter(|&off| off <= table.len().saturating_sub(pointer_size))
+        .context("Go legacy pclntab function rows exceed the table")?;
+    ensure!(total != 0, "empty Go legacy pclntab function rows");
+    let terminal_pc = read_word(table, terminal).context("truncated Go legacy terminal PC")?;
+    ensure!(
+        terminal_pc <= text.end,
+        "Go legacy pclntab terminal PC extends outside verified text region"
+    );
+
+    let count = total.min(limit);
+    let mut entries = Vec::with_capacity(count);
+    let mut invalid_names = false;
+    let mut name_bytes = 0usize;
+    let name_base = match layout {
+        GoPclnLayout::Go102 => bytes,
+        GoPclnLayout::Go116 => table,
+        _ => unreachable!(),
+    };
+    for index in 0..total {
+        let row = index * row_bytes;
+        let pc = read_word(table, row).context("truncated Go legacy PC")?;
+        let next_pc = read_word(table, row + row_bytes).context("truncated Go legacy next PC")?;
+        ensure!(
+            pc >= text.start
+                && pc < next_pc
+                && next_pc <= text.end
+                && pc.is_multiple_of(u64::from(quantum)),
+            "unordered, out-of-range, or unaligned Go legacy pclntab PC at row {index}"
+        );
+        if entries.len() < count {
+            let funcoff = read_word(table, row + pointer_size).unwrap() as usize;
+            let name = name_base
+                .get(funcoff + pointer_size..funcoff + pointer_size + 4)
+                .and_then(|raw| {
+                    let nameoff = u32::from_le_bytes(raw.try_into().ok()?);
+                    read_name(names, nameoff)
+                });
+            invalid_names |= name.is_none();
+            let name = name.and_then(|n| {
+                let next = name_bytes.checked_add(n.len())?;
+                if next > MAX_TOTAL_NAME_BYTES {
+                    invalid_names = true;
+                    return None;
+                }
+                name_bytes = next;
+                Some(n.to_owned())
+            });
+            entries.push(GoFunction {
+                address: pc,
+                end: next_pc,
+                table_offset: (functab_off + row) as u64,
+                name,
+                func_id: 0,
+                func_id_offset: 0,
+                flag: 0,
+                flag_offset: 0,
+                args_size: None,
+                args_size_offset: 0,
+                defer_return: None,
+                arg_liveness: None,
+            });
+        }
+    }
+    Ok(GoTable {
+        layout,
+        entries,
+        total,
+        truncated: total > count,
+        invalid_names,
+    })
+}
+
 fn u32_at(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
 }
@@ -409,6 +556,8 @@ mod tests {
         let second = (first + layout.func_bytes()).next_multiple_of(pointer_size);
         let mut bytes = vec![0; FUNCTAB + second + layout.func_bytes()];
         let magic = match layout {
+            GoPclnLayout::Go102 => 0xffff_fffb,
+            GoPclnLayout::Go116 => 0xffff_fffa,
             GoPclnLayout::Go118 => 0xffff_fff0,
             GoPclnLayout::Go120 => 0xffff_fff1,
         };
@@ -681,6 +830,61 @@ mod tests {
             Some(name.as_str())
         );
         assert_eq!(table.entries[count - 1].name, None);
+        Ok(())
+    }
+
+    #[test]
+    fn recovers_legacy_go102_and_go116_layouts() -> Result<()> {
+        // Go 1.2 (0xfffffffb), 64-bit, quantum 1, 2 functions: [0x1000, 0x1020) and [0x1020, 0x1050)
+        let mut g102 = vec![0u8; 256];
+        put32(&mut g102, 0, 0xffff_fffb);
+        g102[6..8].copy_from_slice(&[1, 8]);
+        g102[8..16].copy_from_slice(&2u64.to_le_bytes());
+        // ftab at offset 16: 2 rows of (pc, funcoff) + terminal pc
+        g102[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        g102[24..32].copy_from_slice(&80u64.to_le_bytes());
+        g102[32..40].copy_from_slice(&0x1020u64.to_le_bytes());
+        g102[40..48].copy_from_slice(&112u64.to_le_bytes());
+        g102[48..56].copy_from_slice(&0x1050u64.to_le_bytes());
+        // _func records with nameoff at +8
+        g102[80..88].copy_from_slice(&0x1000u64.to_le_bytes());
+        put32(&mut g102, 88, 160);
+        g102[112..120].copy_from_slice(&0x1020u64.to_le_bytes());
+        put32(&mut g102, 120, 172);
+        g102[160..171].copy_from_slice(b"main.first\0");
+        g102[172..184].copy_from_slice(b"main.second\0");
+
+        let t102 = parse(&g102, 0x1000..0x2000, 16)?;
+        assert_eq!(t102.layout, GoPclnLayout::Go102);
+        assert_eq!(t102.entries.len(), 2);
+        assert_eq!(t102.entries[0].address, 0x1000);
+        assert_eq!(t102.entries[0].end, 0x1020);
+        assert_eq!(t102.entries[0].name.as_deref(), Some("main.first"));
+        assert_eq!(t102.entries[1].name.as_deref(), Some("main.second"));
+
+        // Go 1.16 (0xfffffffa), 32-bit, quantum 1, 1 function: [0x2000, 0x2040)
+        let mut g116 = vec![0u8; 256];
+        put32(&mut g116, 0, 0xffff_fffa);
+        g116[6..8].copy_from_slice(&[1, 4]);
+        // header words: nfunc=1, nfiles=0, funcname=64, cu=96, filetab=96, pctab=96, pcln=112
+        for (i, w) in [1u32, 0, 64, 96, 96, 96, 112].into_iter().enumerate() {
+            put32(&mut g116, 8 + i * 4, w);
+        }
+        g116[64..74].copy_from_slice(b"main.only\0");
+        // functab at 112: (pc=0x2000, funcoff=32), terminal pc=0x2040
+        put32(&mut g116, 112, 0x2000);
+        put32(&mut g116, 116, 32);
+        put32(&mut g116, 120, 0x2040);
+        // _func at 112+32 = 144: entry=0x2000, nameoff=0
+        put32(&mut g116, 144, 0x2000);
+        put32(&mut g116, 148, 0);
+
+        let t116 = parse(&g116, 0x2000..0x3000, 16)?;
+        assert_eq!(t116.layout, GoPclnLayout::Go116);
+        assert_eq!(t116.entries.len(), 1);
+        assert_eq!(t116.entries[0].address, 0x2000);
+        assert_eq!(t116.entries[0].end, 0x2040);
+        assert_eq!(t116.entries[0].name.as_deref(), Some("main.only"));
         Ok(())
     }
 }
