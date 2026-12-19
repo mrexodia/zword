@@ -7866,8 +7866,12 @@ fn elf_executable_sections<'data>(
             (
                 object::Architecture::X86_64 | object::Architecture::Aarch64,
                 true
-            ) | (object::Architecture::I386, false)
+            ) | (
+                object::Architecture::I386 | object::Architecture::Arm,
+                false
+            )
         );
+
     for (count, section) in object.sections().enumerate() {
         if count == max_sections {
             bail!("ELF section table exceeds symbol discovery limits");

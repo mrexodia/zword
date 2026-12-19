@@ -4253,10 +4253,32 @@ impl Traversal<'_> {
                         );
                     }
                     let (endbr, hotpatch_frame, frame) = if self.isa == InstructionSet::X86_32 {
-                        // MSVC x86-32 hot-patchable prologue: `mov edi, edi; push ebp; mov ebp, esp`.
+                        // MSVC x86-32 hot-patchable frame prologue: `mov edi, edi; push ebp; mov ebp, esp`.
                         // Anchor at `mov edi, edi` (0x8B 0xFF) and suppress the redundant match at +2.
                         let msvc_hotpatch = suffix.starts_with(&[0x8b, 0xff, 0x55, 0x8b, 0xec])
                             || suffix.starts_with(&[0x8b, 0xff, 0x55, 0x89, 0xe5]);
+                        // MSVC x86-32 frameless hotpatch `__thiscall` prologue:
+                        // `mov edi, edi; push esi; mov esi, ecx` or `mov edi, edi; push ebx; push esi`.
+                        let msvc_frameless_hotpatch = pe_padding
+                            && (suffix.starts_with(&[0x8b, 0xff, 0x56, 0x8b, 0xf1])
+                                || suffix.starts_with(&[0x8b, 0xff, 0x53, 0x56, 0x8b, 0xf1]));
+                        // MSVC x86-32 SEH / C++ EH prologue helper:
+                        // `push imm8; push imm32; call __EH_prolog3 / __SEH_prolog4`
+                        // (`6A <sz> 68 <table_va> E8 <rel32>`) where target is inside executable code.
+                        let msvc_seh_prolog = pe_padding
+                            && suffix.len() >= 12
+                            && suffix[0] == 0x6a
+                            && suffix[2] == 0x68
+                            && suffix[7] == 0xe8
+                            && {
+                                let rel = i32::from_le_bytes([
+                                    suffix[8], suffix[9], suffix[10], suffix[11],
+                                ]);
+                                address
+                                    .checked_add(12)
+                                    .and_then(|next| next.checked_add_signed(i64::from(rel)))
+                                    .is_some_and(|target| self.is_code_address(target))
+                            };
                         // In addition to classic frame-pointer prologues (`push ebp; mov ebp, esp`),
                         // catch GCC/Clang `-O2 -fomit-frame-pointer` callee-saved prologues at
                         // 16-byte boundaries (`push ebp; push edi; push esi` or `push edi; push esi; push ebx`).
@@ -4270,6 +4292,8 @@ impl Traversal<'_> {
                             msvc_hotpatch,
                             suffix.starts_with(&[0x55, 0x89, 0xe5])
                                 || suffix.starts_with(&[0x55, 0x8b, 0xec])
+                                || msvc_frameless_hotpatch
+                                || msvc_seh_prolog
                                 || omit_fp_prologue,
                         )
                     } else {
