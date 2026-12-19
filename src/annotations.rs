@@ -115,6 +115,7 @@ fn verify_annotation_directory(path: &Path, held: &File) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "cli")]
 pub mod cli;
 pub mod present;
 pub mod tools;

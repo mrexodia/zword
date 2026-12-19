@@ -9032,7 +9032,8 @@ fn read_sweep_entries(
     Ok(entries)
 }
 
-#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 pub enum SweepKind {
     Native,
     Cil,

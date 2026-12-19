@@ -118,6 +118,7 @@ pub(super) fn discover_x64(
         candidates: BTreeMap::new(),
         decoded: DecodedSet::new(span.clone()),
         decoded_end: 0,
+        x86_cache: None,
         pending: VecDeque::new(),
         queued: AddressBits::new(span),
         thumb_it_slots: BTreeSet::new(),

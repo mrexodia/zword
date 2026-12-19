@@ -23,6 +23,7 @@
 
 pub mod builtin;
 pub mod c;
+#[cfg(feature = "cli")]
 pub mod cli;
 pub mod debug;
 pub mod dwarf;

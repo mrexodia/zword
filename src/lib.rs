@@ -106,6 +106,7 @@ pub mod discovery;
 pub mod dmg;
 mod dyld_analysis;
 pub mod dyld_cache;
+#[cfg(feature = "cli")]
 pub mod dyld_cli;
 pub mod dyld_code;
 pub mod dyld_inplace;
@@ -210,6 +211,7 @@ pub mod pe_resources;
 pub mod quick_refs;
 mod r5900;
 pub mod raw_firmware;
+#[cfg(feature = "cli")]
 pub mod raw_firmware_cli;
 #[cfg(test)]
 mod recursion_probe;
@@ -227,7 +229,9 @@ pub mod snapshot_verify;
 // Uses FFI the standard library does not cover (SUP-A1).
 #[allow(unsafe_code)]
 pub mod source_index;
+#[cfg(feature = "source-rust")]
 mod source_rust;
+#[cfg(feature = "source-rust")]
 pub mod source_symbols;
 pub mod ssa;
 // Uses FFI the standard library does not cover (SUP-A1).
