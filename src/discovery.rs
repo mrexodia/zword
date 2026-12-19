@@ -2235,15 +2235,27 @@ impl Traversal<'_> {
                     .insert("Go runtime table file offset overflow");
                 continue;
             };
-            self.candidate(
-                entry.address,
-                CandidateConfidence::RuntimeTable,
-                CandidateEvidence::GoRuntimeFunction {
-                    layout: go.table.layout,
-                    table_entry_file_offset,
-                    declared_size: entry.end - entry.address,
-                },
-            );
+            let evidence = CandidateEvidence::GoRuntimeFunction {
+                layout: go.table.layout,
+                table_entry_file_offset,
+                declared_size: entry.end - entry.address,
+            };
+            // Stripped ARM32 Go ELFs have no `$a`/`$t` mapping symbols; Go's ARM compiler
+            // always emits 32-bit ARM instructions (4-byte aligned), so seed directly in ARM mode
+            // when `observed_arm_mode_with` returns None.
+            if self.isa.arm_mode().is_some()
+                && observed_arm_mode_with(self.image, entry.address, self.arm32_elf_core).is_none()
+                && entry.address.is_multiple_of(4)
+            {
+                self.candidate_in_mode(
+                    entry.address,
+                    CandidateConfidence::RuntimeTable,
+                    evidence,
+                    InstructionSet::Arm32(ArmMode::Arm),
+                );
+            } else {
+                self.candidate(entry.address, CandidateConfidence::RuntimeTable, evidence);
+            }
             if let Some(candidate) = self.candidates.get_mut(&entry.address)
                 && candidate.name.is_none()
             {
