@@ -952,6 +952,11 @@ impl Image {
         Self::open_input(path, file.into())
     }
 
+    /// Open an in-memory image snapshot without staging a temporary file.
+    pub fn open_bytes(label: &Path, bytes: Arc<[u8]>) -> Result<Self> {
+        Self::open_input(label, ImageInput::from_bytes(bytes))
+    }
+
     /// The caller has already checked these exact captured bytes against
     /// the store's binary ID. Metadata and code use the same capture.
     pub(crate) fn open_snapshot_bytes(path: &Path, bytes: Arc<[u8]>) -> Result<Self> {

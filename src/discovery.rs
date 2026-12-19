@@ -573,8 +573,56 @@ pub(crate) fn native_entry_candidate(image: &Image) -> Result<Option<FunctionCan
     Ok(Some(candidate))
 }
 
+/// Cached x86/x86-64 instruction + field offsets captured during a single
+/// [`discover_with_x86_cache`] pass so embedders never disassemble twice.
+#[derive(Debug, Clone, Copy)]
+pub struct CachedX86Instruction {
+    pub instruction: iced_x86::Instruction,
+    pub constants: iced_x86::ConstantOffsets,
+}
+
+/// Address-sorted table of x86/x86-64 instructions decoded during discovery.
+#[derive(Debug, Default)]
+pub struct DecodedX86Cache {
+    entries: Vec<(u64, CachedX86Instruction)>,
+}
+
+impl DecodedX86Cache {
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// O(log N) lookup of an already-decoded x86/x86-64 instruction by VA.
+    #[inline]
+    #[must_use]
+    pub fn get(&self, address: u64) -> Option<&CachedX86Instruction> {
+        self.entries
+            .binary_search_by_key(&address, |&(addr, _)| addr)
+            .ok()
+            .map(|idx| &self.entries[idx].1)
+    }
+}
+
 pub fn discover(image: &Image, limits: DiscoveryLimits) -> Discovery {
     discover_with_decoded(image, limits).0
+}
+
+/// Runs container discovery and returns both the [`Discovery`] (partial if a
+/// budget limit was hit) and the address-sorted [`DecodedX86Cache`] populated
+/// during the same decode pass, eliminating double disassembly.
+pub fn discover_with_x86_cache(
+    image: &Image,
+    limits: DiscoveryLimits,
+) -> (Discovery, DecodedX86Cache) {
+    let (discovery, _, cache) =
+        discover_with_decoded_policy_and_cache(image, limits, DiscoveryPolicy::CURRENT, true);
+    (discovery, cache)
 }
 
 pub(crate) struct DiscoveryPolicy {
@@ -784,6 +832,17 @@ fn discover_with_decoded_policy(
     limits: DiscoveryLimits,
     policy: DiscoveryPolicy,
 ) -> (Discovery, DecodedSet) {
+    let (discovery, decoded, _) =
+        discover_with_decoded_policy_and_cache(image, limits, policy, false);
+    (discovery, decoded)
+}
+
+fn discover_with_decoded_policy_and_cache(
+    image: &Image,
+    limits: DiscoveryLimits,
+    policy: DiscoveryPolicy,
+    capture_x86_cache: bool,
+) -> (Discovery, DecodedSet, DecodedX86Cache) {
     let mut warnings = image.dyld_warnings().to_vec();
     let mut macho = if valid_limits(limits) {
         match image.macho_discovery_metadata(limits.max_candidates) {
@@ -810,7 +869,15 @@ fn discover_with_decoded_policy(
     } else {
         None
     };
-    discover_core(image, limits, macho, pe_go, warnings, policy)
+    discover_core_with_cache(
+        image,
+        limits,
+        macho,
+        pe_go,
+        warnings,
+        policy,
+        capture_x86_cache,
+    )
 }
 
 fn valid_limits(limits: DiscoveryLimits) -> bool {
@@ -841,11 +908,25 @@ fn discover_with_metadata(
 fn discover_core(
     image: &Image,
     limits: DiscoveryLimits,
-    mut macho: Option<MachoDiscovery>,
+    macho: Option<MachoDiscovery>,
     pe_go: Option<&GoImageFunctions>,
     warnings: Vec<String>,
     policy: DiscoveryPolicy,
 ) -> (Discovery, DecodedSet) {
+    let (d, dec, _) =
+        discover_core_with_cache(image, limits, macho, pe_go, warnings, policy, false);
+    (d, dec)
+}
+
+fn discover_core_with_cache(
+    image: &Image,
+    limits: DiscoveryLimits,
+    mut macho: Option<MachoDiscovery>,
+    pe_go: Option<&GoImageFunctions>,
+    warnings: Vec<String>,
+    policy: DiscoveryPolicy,
+    capture_x86_cache: bool,
+) -> (Discovery, DecodedSet, DecodedX86Cache) {
     let mut ranges = executable_ranges(image);
     let overlaps = ranges.windows(2).any(|pair| pair[0].end > pair[1].start);
     merge_ranges(&mut ranges);
@@ -940,14 +1021,14 @@ fn discover_core(
             "function discovery does not support {} images for {}",
             image.info.format, image.info.architecture
         ));
-        return (discovery, DecodedSet::new(0..0));
+        return (discovery, DecodedSet::new(0..0), DecodedX86Cache::default());
     };
     if !valid_limits(limits) {
         discovery.status = DiscoveryStatus::Failed;
         discovery.warnings.push(format!(
             "invalid discovery limits: candidates 1..={MAX_CANDIDATES}, instructions 1..={MAX_DECODE_ATTEMPTS}, scan bytes 0..={MAX_SCAN_BYTES}"
         ));
-        return (discovery, DecodedSet::new(0..0));
+        return (discovery, DecodedSet::new(0..0), DecodedX86Cache::default());
     }
     if ranges.is_empty() {
         discovery.status = DiscoveryStatus::Unsupported;
@@ -958,7 +1039,7 @@ fn discover_core(
         } else {
             "image has no file-backed executable ranges".into()
         });
-        return (discovery, DecodedSet::new(0..0));
+        return (discovery, DecodedSet::new(0..0), DecodedX86Cache::default());
     }
     if isa.arm_mode().is_some()
         && let Err(error) = image.arm32_modes_status()
@@ -1006,6 +1087,7 @@ fn discover_core(
         candidates: BTreeMap::new(),
         decoded: DecodedSet::new(span.clone()),
         decoded_end: 0,
+        x86_cache: capture_x86_cache.then(Vec::new),
         pending: VecDeque::new(),
         queued: AddressBits::new(span),
         thumb_it_slots: BTreeSet::new(),
@@ -1802,7 +1884,18 @@ fn discover_core(
     if discovery.unexplored_ranges.is_empty() && discovery.warnings.is_empty() {
         discovery.status = DiscoveryStatus::Complete;
     }
-    (discovery, state.decoded)
+    let mut cache_entries = state.x86_cache.unwrap_or_default();
+    if !cache_entries.is_empty() {
+        cache_entries.sort_unstable_by_key(|&(addr, _)| addr);
+        cache_entries.dedup_by_key(|(addr, _)| *addr);
+    }
+    (
+        discovery,
+        state.decoded,
+        DecodedX86Cache {
+            entries: cache_entries,
+        },
+    )
 }
 
 fn xbe_export_evidence(export: &crate::xbe::XbeExport) -> (CandidateEvidence, Option<&str>) {
@@ -1958,6 +2051,7 @@ struct Traversal<'a> {
     candidates: BTreeMap<u64, FunctionCandidate>,
     decoded: DecodedSet,
     decoded_end: u64,
+    x86_cache: Option<Vec<(u64, CachedX86Instruction)>>,
     pending: VecDeque<(u64, CandidateConfidence, InstructionSet)>,
     queued: AddressBits,
     thumb_it_slots: BTreeSet<u64>,
@@ -3320,10 +3414,21 @@ impl Traversal<'_> {
         } else {
             crate::arm32::DecodeProfile::Parallel
         };
-        let instruction =
+        let mut decoder =
             InstructionDecoder::with_arm32_profile(isa, &bytes[offset..end], address, profile)
-                .with_arm64e_x1(self.image.is_arm64e_x1())
-                .decode();
+                .with_arm64e_x1(self.image.is_arm64e_x1());
+        let instruction = decoder.decode();
+        let x86_cached = if self.x86_cache.is_some()
+            && let (InstructionDecoder::X86(raw_dec), DecodedInstruction::X86(x86_insn)) =
+                (&decoder, &instruction)
+        {
+            Some(CachedX86Instruction {
+                instruction: *x86_insn,
+                constants: raw_dec.get_constant_offsets(x86_insn),
+            })
+        } else {
+            None
+        };
         let mut flow = instruction.flow();
         if isa == InstructionSet::Arm32(crate::arm32::ArmMode::Thumb) && instruction.len() != 0 {
             if thumb_it.slot_at(address).is_some() && instruction.len() == 4 {
@@ -3351,6 +3456,9 @@ impl Traversal<'_> {
             self.warnings.insert(warning);
             return None;
         };
+        if let (Some(cache), Some(entry)) = (&mut self.x86_cache, x86_cached) {
+            cache.push((address, entry));
+        }
         // Use the accepted instruction's bytes in the decode window.
         let literal_pool = if self.arm32_literal_pools {
             isa.arm_mode().and_then(|mode| {
@@ -3874,7 +3982,8 @@ impl Traversal<'_> {
             let mut last_frame = None;
             // Consecutive INT3 padding bytes seen just before the cursor.
             let mut padding = 0_usize;
-            let pe_padding = self.isa == InstructionSet::X86 && self.image.info.format == "pe";
+            let pe_padding = matches!(self.isa, InstructionSet::X86 | InstructionSet::X86_32)
+                && self.image.info.format == "pe";
             while cursor < gap.end {
                 let remaining_budget = self.limits.max_scan_bytes - scanned;
                 if remaining_budget == 0 {
@@ -3918,7 +4027,12 @@ impl Traversal<'_> {
                         continue;
                     }
                     if pe_padding {
-                        if suffix.first() == Some(&0xcc) {
+                        // MSVC pads between functions with `0xCC` (INT3); GCC/MinGW/Clang
+                        // x86-32 PEs pad between 16-byte-aligned functions with `0x90` (NOP).
+                        let is_pad_byte = suffix.first() == Some(&0xcc)
+                            || (self.isa == InstructionSet::X86_32
+                                && suffix.first() == Some(&0x90));
+                        if is_pad_byte {
                             padding += 1;
                         } else {
                             // MSVC pads between functions with INT3 up to the
@@ -3958,11 +4072,17 @@ impl Traversal<'_> {
                             if padding >= 1
                                 && suffix.len() >= 6
                                 && suffix.starts_with(&[0xff, 0x25])
-                                && let Some(slot) = address.checked_add(6).and_then(|next| {
-                                    next.checked_add_signed(i64::from(i32::from_le_bytes([
+                                && let Some(slot) = if self.isa == InstructionSet::X86_32 {
+                                    Some(u64::from(u32::from_le_bytes([
                                         suffix[2], suffix[3], suffix[4], suffix[5],
                                     ])))
-                                })
+                                } else {
+                                    address.checked_add(6).and_then(|next| {
+                                        next.checked_add_signed(i64::from(i32::from_le_bytes([
+                                            suffix[2], suffix[3], suffix[4], suffix[5],
+                                        ])))
+                                    })
+                                }
                                 && matches!(self.image.pe_import_index(),
                                     Ok(Some(imports)) if imports.contains_key(&slot))
                             {
@@ -3991,11 +4111,17 @@ impl Traversal<'_> {
                                 .iter()
                                 .chain(&[[0x48, 0x8b, 0x8a], [0x48, 0x8b, 0x4a]])
                                 .any(|opening| suffix.starts_with(opening));
+                            // On x86-32 PE (where NOP is also counted as padding), require
+                            // 16-byte alignment when not directly following a decoded exit
+                            // so intra-function loop-alignment NOPs don't spawn false starts.
+                            let aligned_ok = if self.isa == InstructionSet::X86_32 {
+                                address.is_multiple_of(16)
+                            } else {
+                                address.is_multiple_of(4) || funclet
+                            };
                             if !nop
                                 && ((padding >= 1 && ends_function)
-                                    || (padding >= 2
-                                        && (address.is_multiple_of(4) || funclet)
-                                        && (!leading || ends_function)))
+                                    || (padding >= 2 && aligned_ok && (!leading || ends_function)))
                                 && !(self.strict_padding && self.padding_only_run(address))
                             {
                                 self.candidate(
@@ -4017,10 +4143,19 @@ impl Traversal<'_> {
                         );
                     }
                     let (endbr, frame) = if self.isa == InstructionSet::X86_32 {
+                        // In addition to classic frame-pointer prologues (`push ebp; mov ebp, esp`),
+                        // catch GCC/Clang `-O2 -fomit-frame-pointer` callee-saved prologues at
+                        // 16-byte boundaries (`push ebp; push edi; push esi` or `push edi; push esi; push ebx`).
+                        let omit_fp_prologue = address.is_multiple_of(16)
+                            && (suffix.starts_with(&[0x55, 0x57, 0x56])
+                                || suffix.starts_with(&[0x57, 0x56, 0x53])
+                                || suffix.starts_with(&[0x53, 0x83, 0xec])
+                                || suffix.starts_with(&[0x56, 0x53, 0x83, 0xec]));
                         (
                             suffix.starts_with(&[0xf3, 0x0f, 0x1e, 0xfb]),
                             suffix.starts_with(&[0x55, 0x89, 0xe5])
-                                || suffix.starts_with(&[0x55, 0x8b, 0xec]),
+                                || suffix.starts_with(&[0x55, 0x8b, 0xec])
+                                || omit_fp_prologue,
                         )
                     } else {
                         (

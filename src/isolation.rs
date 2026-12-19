@@ -17,8 +17,10 @@
 #[cfg(any(zword_linux, zword_android))]
 mod cgroup;
 pub mod os_limits;
+#[cfg(feature = "server")]
 pub mod pool;
 pub mod protocol;
+#[cfg(feature = "server")]
 pub mod worker;
 
 /// Default size of the pool's memory limit per worker: the workers together
