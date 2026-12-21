@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use yaxpeax_arm::armv8::a64::{DecodeError as ArmDecodeError, Instruction as ArmInstruction};
 
 use crate::aarch64;
-use crate::arm32::{self, ArmLocation, ArmMode, DecodeProfile};
+pub use crate::arm32::ArmMode;
+use crate::arm32::{self, ArmLocation, DecodeProfile};
 use crate::go_pclntab::GoPclnLayout;
 use crate::image::{GoImageFunctions, Image, PeUnwindRule};
 use crate::pe_import_calls::{self, PeImportTransfer};
@@ -273,11 +274,20 @@ impl InstructionSet {
     pub(crate) fn for_format(format: &str, architecture: &str) -> Option<Self> {
         match architecture {
             "x86_64" => Some(Self::X86),
-            "i386" if matches!(format, "elf" | "pe" | crate::xbe::FORMAT) => Some(Self::X86_32),
+            "i386"
+                if matches!(
+                    format,
+                    "elf" | "pe" | crate::xbe::FORMAT | "raw_firmware" | "raw_region"
+                ) =>
+            {
+                Some(Self::X86_32)
+            }
             // A 16-bit NE module is 16-bit x86 code, segmented.
             crate::ne::ARCHITECTURE if format == crate::ne::FORMAT => Some(Self::X86_16),
-            // Raw ARM32 firmware views (raw_firmware) decode like ARM ELF code.
-            "arm" if matches!(format, "elf" | "raw_firmware") => Some(Self::Arm32(ArmMode::Arm)),
+            // Raw ARM32 firmware/region views decode like ARM ELF code.
+            "arm" if matches!(format, "elf" | "raw_firmware" | "raw_region") => {
+                Some(Self::Arm32(ArmMode::Arm))
+            }
             "mipsel" if matches!(format, "elf" | "ps-x-exe") => Some(Self::MipsI),
             crate::mips::R5900_ARCHITECTURE if format == "elf" => Some(Self::R5900),
             architecture if aarch64::is_aarch64(architecture) => Some(Self::Aarch64),
@@ -2306,6 +2316,577 @@ pub fn analyze_function(image: &Image, entry: u64, limits: Limits) -> Result<Fun
     analyze_function_with_profile(image, entry, limits, AnalysisProfile::Current, None)
 }
 
+mod fast_no_text {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) struct Guard(bool);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE.with(|flag| flag.set(self.0));
+        }
+    }
+
+    pub(super) fn enter(enabled: bool) -> Guard {
+        let prev = ACTIVE.with(|flag| flag.replace(enabled));
+        Guard(prev)
+    }
+
+    pub(super) fn active() -> bool {
+        ACTIVE.with(Cell::get)
+    }
+}
+
+/// Runs full `zword` function CFG analysis (including jump-table recovery,
+/// noreturn call closure, tail-jump cuts, and unwind boundaries) while skipping
+/// per-instruction assembly text formatting (`InstructionRecord::text` stays
+/// empty). Ideal for embedders and IR/SSA lifting.
+pub fn analyze_function_no_text(
+    image: &Image,
+    entry: u64,
+    limits: Limits,
+    inferred_arm_mode: Option<ArmMode>,
+) -> Result<FunctionGraph> {
+    let _guard = fast_no_text::enter(true);
+    analyze_function_with_profile(
+        image,
+        entry,
+        limits,
+        AnalysisProfile::Current,
+        inferred_arm_mode,
+    )
+}
+
+/// Compact control-flow category returned by [`analyze_cfg_fast`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastFlow {
+    Next,
+    Call,
+    IndirectCall,
+    ConditionalBranch,
+    UnconditionalBranch,
+    IndirectBranch,
+    Return,
+    Trap,
+    Invalid,
+}
+
+/// Compact instruction metadata in a [`FastCfgBlock`] (no formatted text or
+/// copied byte vectors).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FastCfgInsn {
+    pub address: u64,
+    pub size: u8,
+    pub flow: FastFlow,
+    pub direct_target: Option<u64>,
+    pub resolved_jump_table: bool,
+}
+
+/// One basic block recovered by [`analyze_cfg_fast`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FastCfgBlock {
+    pub start: u64,
+    pub instructions: Vec<FastCfgInsn>,
+    pub successors: Successors,
+}
+
+/// Lean CFG result returned by [`analyze_cfg_fast`].
+#[derive(Debug, Clone)]
+pub struct FastFunctionCfg {
+    pub entry: u64,
+    pub arm_mode: Option<ArmMode>,
+    pub status: AnalysisStatus,
+    pub boundary_confidence: BoundaryConfidence,
+    pub instruction_count: usize,
+    pub blocks: Vec<FastCfgBlock>,
+    pub call_targets: Vec<u64>,
+    pub resolved_jump_tables: usize,
+    pub has_indirect_branch: bool,
+    pub has_noreturn_cut: bool,
+    pub has_tail_jump_cut: bool,
+    pub has_invalid_insn: bool,
+}
+
+fn fast_flow_from_label(label: &str) -> FastFlow {
+    match label {
+        "next" => FastFlow::Next,
+        "call" => FastFlow::Call,
+        "indirect_call" => FastFlow::IndirectCall,
+        "conditional_branch" => FastFlow::ConditionalBranch,
+        "branch" => FastFlow::UnconditionalBranch,
+        "indirect_branch" => FastFlow::IndirectBranch,
+        "return" => FastFlow::Return,
+        "trap" | "transaction" => FastFlow::Trap,
+        _ => FastFlow::Invalid,
+    }
+}
+
+fn fast_cfg_from_graph(
+    graph: FunctionGraph,
+    isa: InstructionSet,
+    known_starts: Option<&BTreeSet<u64>>,
+) -> FastFunctionCfg {
+    let mut blocks = Vec::with_capacity(graph.blocks.len());
+    let mut resolved_jump_tables = 0usize;
+    let mut has_indirect_branch = false;
+    let mut has_noreturn_cut = false;
+    let mut has_tail_jump_cut = graph
+        .warnings
+        .iter()
+        .any(|w| w.starts_with(TAIL_JUMP_WARNING_PREFIX));
+    let mut has_invalid_insn = false;
+    let mut instruction_count = 0usize;
+
+    for block in graph.blocks {
+        if block.start != graph.entry
+            && known_starts.is_some_and(|starts| starts.contains(&block.start))
+        {
+            has_tail_jump_cut = true;
+            continue;
+        }
+        let mut insns = Vec::with_capacity(block.instructions.len());
+        for record in &block.instructions {
+            let flow = fast_flow_from_label(record.flow.as_str());
+            if flow == FastFlow::IndirectBranch {
+                has_indirect_branch = true;
+            }
+            if flow == FastFlow::Invalid {
+                has_invalid_insn = true;
+            }
+            let resolved_jt = record.jump_table.is_some();
+            if resolved_jt {
+                resolved_jump_tables += 1;
+            }
+            if matches!(flow, FastFlow::Call | FastFlow::IndirectCall)
+                && record.successors.is_empty()
+            {
+                has_noreturn_cut = true;
+            }
+            let direct_target = match flow {
+                FastFlow::Call | FastFlow::ConditionalBranch | FastFlow::UnconditionalBranch => {
+                    direct_record_target(isa, record)
+                }
+                _ => None,
+            };
+            insns.push(FastCfgInsn {
+                address: record.address,
+                size: u8::try_from(record.size).unwrap_or(u8::MAX),
+                flow,
+                direct_target,
+                resolved_jump_table: resolved_jt,
+            });
+        }
+        instruction_count += insns.len();
+        blocks.push(FastCfgBlock {
+            start: block.start,
+            instructions: insns,
+            successors: block.successors,
+        });
+    }
+
+    FastFunctionCfg {
+        entry: graph.entry,
+        arm_mode: graph.arm_mode,
+        status: graph.status,
+        boundary_confidence: graph.boundary_confidence,
+        instruction_count,
+        blocks,
+        call_targets: graph.call_targets,
+        resolved_jump_tables,
+        has_indirect_branch,
+        has_noreturn_cut,
+        has_tail_jump_cut,
+        has_invalid_insn,
+    }
+}
+
+/// Fast single-pass CFG recovery for embedders (x86, x86-64, ARM32/Thumb,
+/// AArch64) with zero assembly text formatting:
+///
+/// - Reuses `x86_cache` (from [`crate::discovery::discover_with_x86_cache`]) on
+///   x86/x86-64 to avoid double disassembly.
+/// - Reads directly from `image.owned_bytes()` when in-memory (no per-instruction
+///   file/mutex locks).
+/// - Respects `known_starts` tail-jump boundaries and `Image`'s cached noreturn
+///   import/symbol table.
+/// - Automatically escalates non-thunk functions with indirect branches to
+///   [`analyze_function_no_text`] so `zword`'s full jump-table / switch-table
+///   and noreturn refinement recovers all case blocks without rendering text.
+pub fn analyze_cfg_fast(
+    image: &Image,
+    entry: u64,
+    limits: Limits,
+    x86_cache: Option<&crate::discovery::DecodedX86Cache>,
+    inferred_arm_mode: Option<ArmMode>,
+    known_starts: Option<&BTreeSet<u64>>,
+) -> Result<FastFunctionCfg> {
+    if limits.max_instructions == 0 || limits.max_blocks == 0 {
+        bail!("analysis limits must be positive");
+    }
+    let Some(base_isa) = InstructionSet::for_image(image) else {
+        bail!(
+            "instruction analysis does not support {} images for {}",
+            image.info.format,
+            image.info.architecture
+        );
+    };
+    let isa = if base_isa.arm_mode().is_some() {
+        let mode = observed_arm_mode_with(image, entry, true)
+            .or(inferred_arm_mode)
+            .or_else(|| image.arm32_entry_mode())
+            .unwrap_or(ArmMode::Arm);
+        InstructionSet::Arm32(mode)
+    } else {
+        base_isa
+    };
+
+    if entry >= isa.address_space_end() || !image.is_executable_address(entry) {
+        bail!("0x{entry:x} is not in file-backed executable memory");
+    }
+    if !isa.is_aligned(entry) {
+        bail!("0x{entry:x} is not aligned for target instruction set");
+    }
+
+    let owned = image.owned_bytes();
+    let locate_exec = |va: u64| -> Option<(usize, usize)> {
+        let bytes = owned.as_deref()?;
+        for seg in &image.info.segments {
+            if !seg.executable {
+                continue;
+            }
+            let len = seg.memory_size.min(seg.file_size);
+            if len == 0 {
+                continue;
+            }
+            let end = seg.address.checked_add(len)?;
+            if va >= seg.address && va < end {
+                let off = usize::try_from(seg.file_offset.checked_add(va - seg.address)?).ok()?;
+                let avail = usize::try_from(end - va).ok()?;
+                let bounded = avail.min(bytes.len().saturating_sub(off));
+                return (bounded > 0).then_some((off, bounded));
+            }
+        }
+        None
+    };
+
+    let mut work = VecDeque::from([entry]);
+    let mut leaders = BTreeSet::from([entry]);
+    let mut nodes: BTreeMap<u64, (FastCfgInsn, Successors)> = BTreeMap::new();
+    let mut call_targets = BTreeSet::new();
+    let mut partial = false;
+    let mut has_indirect_branch = false;
+    let mut has_noreturn_cut = false;
+    let mut has_tail_jump_cut = false;
+    let mut has_invalid_insn = false;
+    let arm32_profile = if image.info.format == "elf" {
+        DecodeProfile::System
+    } else {
+        DecodeProfile::Parallel
+    };
+    let arm64e_x1 = image.is_arm64e_x1();
+    let max_insn_bytes = isa.max_instruction_bytes();
+    let x86_bits = match isa {
+        InstructionSet::X86_32 => 32,
+        InstructionSet::X86 => 64,
+        _ => 0,
+    };
+
+    'work: while let Some(start) = work.pop_front() {
+        if nodes.contains_key(&start) {
+            continue;
+        }
+        if start != entry && known_starts.is_some_and(|starts| starts.contains(&start)) {
+            has_tail_jump_cut = true;
+            continue;
+        }
+        if leaders.len() > limits.max_blocks {
+            partial = true;
+            break;
+        }
+        if !image.is_executable_address(start) || !isa.is_aligned(start) {
+            partial = true;
+            continue;
+        }
+
+        let mut cursor = start;
+        let mut thumb_it = ThumbItState::default();
+        loop {
+            if nodes.contains_key(&cursor) {
+                break;
+            }
+            if cursor != entry && known_starts.is_some_and(|starts| starts.contains(&cursor)) {
+                has_tail_jump_cut = true;
+                break;
+            }
+            if nodes.len() >= limits.max_instructions {
+                partial = true;
+                break 'work;
+            }
+
+            let (size, flow_opt, direct_target, is_far_jmp) = if x86_bits != 0 {
+                if let Some(cached) = x86_cache.and_then(|c| c.get(cursor)) {
+                    let insn = &cached.instruction;
+                    if insn.is_invalid() {
+                        (0usize, None, None, false)
+                    } else {
+                        let fc = insn.flow_control();
+                        let tgt = matches!(
+                            fc,
+                            FlowControl::Call
+                                | FlowControl::ConditionalBranch
+                                | FlowControl::UnconditionalBranch
+                        )
+                        .then(|| insn.near_branch_target());
+                        (insn.len(), Some(fc), tgt, insn.is_jmp_far())
+                    }
+                } else {
+                    let fallback_buf;
+                    let slice: &[u8] = if let (Some(buf), Some((off, avail))) =
+                        (owned.as_deref(), locate_exec(cursor))
+                    {
+                        &buf[off..off + avail.min(max_insn_bytes)]
+                    } else {
+                        let Ok(mapped) = image.read_mapped_bytes(cursor, max_insn_bytes) else {
+                            partial = true;
+                            break;
+                        };
+                        fallback_buf = mapped.bytes;
+                        &fallback_buf
+                    };
+                    if slice.is_empty() {
+                        partial = true;
+                        break;
+                    }
+                    let mut dec = Decoder::with_ip(x86_bits, slice, cursor, DecoderOptions::NONE);
+                    let insn = dec.decode();
+                    if insn.is_invalid() || insn.len() == 0 || insn.len() > slice.len() {
+                        (0usize, None, None, false)
+                    } else {
+                        let fc = insn.flow_control();
+                        let tgt = matches!(
+                            fc,
+                            FlowControl::Call
+                                | FlowControl::ConditionalBranch
+                                | FlowControl::UnconditionalBranch
+                        )
+                        .then(|| insn.near_branch_target());
+                        (insn.len(), Some(fc), tgt, insn.is_jmp_far())
+                    }
+                }
+            } else {
+                let fallback_buf;
+                let slice: &[u8] = if let (Some(buf), Some((off, avail))) =
+                    (owned.as_deref(), locate_exec(cursor))
+                {
+                    &buf[off..off + avail.min(max_insn_bytes)]
+                } else {
+                    let Ok(mapped) = image.read_mapped_bytes(cursor, max_insn_bytes) else {
+                        partial = true;
+                        break;
+                    };
+                    fallback_buf = mapped.bytes;
+                    &fallback_buf
+                };
+                if slice.is_empty() {
+                    partial = true;
+                    break;
+                }
+                let mut dec =
+                    InstructionDecoder::with_arm32_profile(isa, slice, cursor, arm32_profile)
+                        .with_arm64e_x1(arm64e_x1);
+                let decoded = dec.decode();
+                let len = decoded.len();
+                if len == 0 || len > slice.len() {
+                    (0usize, None, None, false)
+                } else {
+                    let mut fc = decoded.flow();
+                    if isa == InstructionSet::Arm32(ArmMode::Thumb) {
+                        match thumb_it.step(cursor, &slice[..len], fc) {
+                            ThumbItStep::Instruction { flow, .. } => fc = flow,
+                            ThumbItStep::Invalid => fc = None,
+                        }
+                    }
+                    let tgt = decoded.direct_target(cursor);
+                    (len, fc, tgt, false)
+                }
+            };
+
+            let Some(fc) = flow_opt else {
+                has_invalid_insn = true;
+                partial = true;
+                break;
+            };
+            let Some(next) = cursor.checked_add(size as u64) else {
+                partial = true;
+                break;
+            };
+
+            let mut successors = Successors::new();
+            let mut stop = false;
+            let fast_flow = match fc {
+                FlowControl::Next => {
+                    successors.push(next);
+                    FastFlow::Next
+                }
+                FlowControl::Call => {
+                    if let Some(target) = direct_target {
+                        call_targets.insert(target);
+                        if image.is_known_noreturn_entry(target) {
+                            has_noreturn_cut = true;
+                            stop = true;
+                        } else {
+                            successors.push(next);
+                        }
+                    } else {
+                        successors.push(next);
+                    }
+                    FastFlow::Call
+                }
+                FlowControl::IndirectCall => {
+                    successors.push(next);
+                    FastFlow::IndirectCall
+                }
+                FlowControl::ConditionalBranch => {
+                    if let Some(target) = direct_target {
+                        successors.push(target);
+                    }
+                    if direct_target != Some(next) {
+                        successors.push(next);
+                    }
+                    stop = true;
+                    FastFlow::ConditionalBranch
+                }
+                FlowControl::UnconditionalBranch if !is_far_jmp => {
+                    if let Some(target) = direct_target {
+                        successors.push(target);
+                        if target != entry
+                            && known_starts.is_some_and(|starts| starts.contains(&target))
+                        {
+                            has_tail_jump_cut = true;
+                        } else if leaders.insert(target) {
+                            work.push_back(target);
+                        }
+                    }
+                    stop = true;
+                    FastFlow::UnconditionalBranch
+                }
+                FlowControl::IndirectBranch => {
+                    has_indirect_branch = true;
+                    stop = true;
+                    FastFlow::IndirectBranch
+                }
+                FlowControl::Return => {
+                    stop = true;
+                    FastFlow::Return
+                }
+                _ => {
+                    stop = true;
+                    FastFlow::Trap
+                }
+            };
+
+            if fast_flow == FastFlow::ConditionalBranch {
+                for &target in &successors {
+                    if target != entry
+                        && known_starts.is_some_and(|starts| starts.contains(&target))
+                    {
+                        has_tail_jump_cut = true;
+                    } else if leaders.insert(target) {
+                        work.push_back(target);
+                    }
+                }
+            }
+
+            nodes.insert(
+                cursor,
+                (
+                    FastCfgInsn {
+                        address: cursor,
+                        size: u8::try_from(size).unwrap_or(u8::MAX),
+                        flow: fast_flow,
+                        direct_target,
+                        resolved_jump_table: false,
+                    },
+                    successors,
+                ),
+            );
+
+            if stop {
+                break;
+            }
+            if !image.is_executable_address(next) {
+                partial = true;
+                break;
+            }
+            cursor = next;
+        }
+    }
+
+    // Escalate non-thunk functions containing indirect branches (switches /
+    // jump tables) to `zword`'s full textless refinement pipeline so switch
+    // case blocks are recovered accurately without paying refinement cost on
+    // simple functions or 1-2 instruction import thunks.
+    if has_indirect_branch
+        && nodes.len() >= 3
+        && image.info.format != "raw_region"
+        && let Ok(refined) = analyze_function_no_text(image, entry, limits, isa.arm_mode())
+        && refined
+            .blocks
+            .iter()
+            .any(|b| b.instructions.iter().any(|rec| rec.jump_table.is_some()))
+    {
+        return Ok(fast_cfg_from_graph(refined, isa, known_starts));
+    }
+
+    // Assemble ordered basic blocks from `nodes` and `leaders`.
+    let mut blocks: Vec<FastCfgBlock> = Vec::new();
+    let mut prev_end: Option<u64> = None;
+    let mut prev_falls = false;
+    for (addr, (insn, succs)) in nodes {
+        let new_block =
+            blocks.is_empty() || leaders.contains(&addr) || !prev_falls || prev_end != Some(addr);
+        if new_block {
+            blocks.push(FastCfgBlock {
+                start: addr,
+                instructions: Vec::new(),
+                successors: Successors::new(),
+            });
+        }
+        let block = blocks.last_mut().expect("block pushed above");
+        prev_falls = matches!(
+            insn.flow,
+            FastFlow::Next | FastFlow::Call | FastFlow::IndirectCall
+        ) && !succs.is_empty();
+        prev_end = addr.checked_add(u64::from(insn.size));
+        block.instructions.push(insn);
+        block.successors = succs;
+    }
+
+    let instruction_count = blocks.iter().map(|b| b.instructions.len()).sum();
+    Ok(FastFunctionCfg {
+        entry,
+        arm_mode: isa.arm_mode(),
+        status: if partial {
+            AnalysisStatus::Partial
+        } else {
+            AnalysisStatus::Complete
+        },
+        boundary_confidence: BoundaryConfidence::Unknown,
+        instruction_count,
+        blocks,
+        call_targets: call_targets.into_iter().collect(),
+        resolved_jump_tables: 0,
+        has_indirect_branch,
+        has_noreturn_cut,
+        has_tail_jump_cut,
+        has_invalid_insn,
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum AnalysisProfile {
     Direct,
@@ -3938,8 +4519,9 @@ fn analyze_function_as(
         // below, the only consumer of the assembly. Defer just the text:
         // the full traversal's branch and instruction rules still apply.
         let summary_only = isa == InstructionSet::Aarch64 && callee_keeps::in_summary();
-        let mut graph = analyze(defer_x86_text || summary_only)?;
-        if defer_x86_text && !render_retained_x86_text(&mut graph) {
+        let no_text = fast_no_text::active();
+        let mut graph = analyze(defer_x86_text || summary_only || no_text)?;
+        if !no_text && defer_x86_text && !render_retained_x86_text(&mut graph) {
             graph = analyze(false)?;
         }
         graph
@@ -4066,7 +4648,7 @@ fn analyze_function_as(
     }
     // The analysis of a callee for its own summary (`callee_keeps`) records
     // none of its callees' summaries.
-    if function_bounds && !callee_keeps::in_summary() {
+    if function_bounds && !callee_keeps::in_summary() && !fast_no_text::active() {
         annotate_callee_preserves(image, &mut graph, isa, record_preserved_writes);
     }
     if matches!(

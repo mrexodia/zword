@@ -158,6 +158,44 @@ pub struct FunctionSsa {
     pub issues: Vec<SsaIssue>,
 }
 
+/// Result of lifting a function directly from an [`crate::image::Image`] to
+/// normalized SSA without formatting disassembly text or rendering pseudocode.
+#[derive(Debug, Clone)]
+pub struct FastSsaResult {
+    pub entry: u64,
+    pub status: SsaStatus,
+    pub ir_exact_count: usize,
+    pub ir_partial_count: usize,
+    pub ir_opaque_count: usize,
+    pub ssa: FunctionSsa,
+}
+
+/// Fast path for embedders and IR-based similarity tiers: recovers the
+/// function CFG without rendering assembly text, lifts instructions to the
+/// current native IR schema, and builds normalized SSA directly (skipping
+/// pseudocode structuring and rendering).
+pub fn lift_function_to_ssa(
+    image: &crate::image::Image,
+    entry: u64,
+    limits: crate::analysis::Limits,
+) -> anyhow::Result<FastSsaResult> {
+    let graph = crate::analysis::analyze_function_no_text(image, entry, limits, None)?;
+    let ir = crate::ir::lift_function_for_profile(&graph, crate::decompile::profile::current());
+    let ir_exact_count = ir.exact_count;
+    let ir_partial_count = ir.partial_count;
+    let ir_opaque_count = ir.opaque_count;
+    let ssa = build_ssa(&ir);
+    let status = ssa.status;
+    Ok(FastSsaResult {
+        entry,
+        status,
+        ir_exact_count,
+        ir_partial_count,
+        ir_opaque_count,
+        ssa,
+    })
+}
+
 pub fn build_ssa(ir: &FunctionIr) -> FunctionSsa {
     let mut result = FunctionSsa {
         schema_version: SSA_SCHEMA_VERSION,
@@ -2655,6 +2693,29 @@ mod tests {
         assert_eq!(instructions[5].effects[0].writes.len(), 1);
         assert_eq!(instructions[5].clobbers.len(), 1);
         assert_eq!(instructions[7].effects[0].reads, instructions[5].clobbers);
+    }
+
+    #[test]
+    fn lift_function_to_ssa_lifts_raw_x86_64_without_text_rendering() {
+        // add eax, edi; sub eax, esi; ret
+        let code: std::sync::Arc<[u8]> =
+            std::sync::Arc::from([0x01_u8, 0xf8, 0x29, 0xf0, 0xc3].as_slice());
+        let image = crate::image::Image::from_raw_region("x86_64", 0x1000, code, None, false)
+            .expect("raw x86_64 image");
+        let lifted = lift_function_to_ssa(
+            &image,
+            0x1000,
+            crate::analysis::Limits {
+                max_instructions: 64,
+                max_blocks: 16,
+            },
+        )
+        .expect("SSA lift succeeds");
+        assert_eq!(lifted.entry, 0x1000);
+        assert_eq!(lifted.ir_exact_count, 3);
+        assert_eq!(lifted.ir_opaque_count, 0);
+        assert_eq!(lifted.ssa.blocks.len(), 1);
+        assert!(!lifted.ssa.definitions.is_empty());
     }
 
     #[test]

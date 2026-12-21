@@ -23,9 +23,10 @@ exclude = [
 [features]
 # Full zword binary/server feature set enabled by default for standalone zword builds;
 # library embedders can pass `default-features = false` to drop CLI, HTTP, MCP,
-# tokio, and rust-analyzer parser dependencies.
-default = ["cli", "server", "source-rust"]
-cli = ["dep:clap"]
+# tokio, Apple crypto/IPSW/cryptex, and rust-analyzer parser dependencies.
+default = ["cli", "server", "source-rust", "apple-crypto"]
+apple-crypto = ["dep:aes", "dep:aes-gcm", "dep:ctr", "dep:hkdf", "dep:p256"]
+cli = ["apple-crypto", "dep:clap"]
 server = ["cli", "dep:axum", "dep:rmcp", "dep:tokio"]
 source-rust = ["dep:ra_ap_parser", "dep:ra_ap_syntax"]
 # mimalloc as the global allocator: 10 to 17% less sweep CPU, 24 to 46% more
@@ -105,8 +106,8 @@ todo = "deny"
 unimplemented = "deny"
 
 [dependencies]
-aes = "0.8"
-aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+aes = { version = "0.8", optional = true }
+aes-gcm = { version = "0.10", optional = true, default-features = false, features = ["aes", "alloc"] }
 anyhow = "1.0"
 # Optional global allocator (feature `mimalloc`); see src/lib.rs and
 # benchmarks/results/speed-batch7. Pinned exactly. `v2` (mimalloc 2.3.2)
@@ -115,14 +116,14 @@ mimalloc = { version = "=0.1.52", optional = true, features = ["v2"] }
 axum = { version = "0.8", optional = true }
 base64 = "0.23"
 clap = { version = "4.5", optional = true, features = ["derive"] }
-ctr = "0.9"
+ctr = { version = "0.9", optional = true }
 # The zlib-rs backend (zip enables it too): batch containers switch one
 # compressor between levels, which needs `Compress::set_level`.
 flate2 = { version = "1.1", features = ["zlib-rs"] }
 # The hasher of maps keyed by what an input shapes, seeded from the
 # standard library's random keys (src/decompile/id_hash.rs).
 foldhash = { version = "0.2", default-features = false }
-hkdf = "0.12"
+hkdf = { version = "0.12", optional = true }
 hmac = "0.12"
 # Decoder, the MASM formatter, instruction info, and the encoder with its
 # op-code tables for the patch assembler (src/patch/asm_x86.rs). The block
@@ -130,7 +131,7 @@ hmac = "0.12"
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "encoder", "op_code_info", "instr_info", "masm"] }
 lzfse_rust = "0.2.1"
 object = "0.41"
-p256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdh", "pem", "pkcs8", "std"] }
+p256 = { version = "0.14", optional = true, default-features = false, features = ["arithmetic", "ecdh", "pem", "pkcs8", "std"] }
 quick-xml = "0.41"
 ra_ap_parser = { version = "=0.0.360", optional = true }
 ra_ap_syntax = { version = "=0.0.360", optional = true }

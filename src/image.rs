@@ -146,6 +146,21 @@ pub struct PeCliDirectory {
     pub size: u32,
 }
 
+/// Single-pass container metadata exposed for embedders from [`Image`]'s cached
+/// tables (imports, exports, import slots, ELF/PE/Mach-O function symbols, and
+/// Go `.gopclntab` symbols).
+#[derive(Debug, Clone, Default)]
+pub struct EmbedderMetadata {
+    /// `(slot_va, api_name)` pairs for IAT / GOT / Mach-O symbol pointer slots.
+    pub import_slots: Vec<(u64, String)>,
+    /// Canonical deduplicated import names (`dll!func` or symbol name).
+    pub imports: Vec<String>,
+    /// Deduplicated exported symbol names.
+    pub exports: Vec<String>,
+    /// Recovered function symbol names keyed by virtual address (Thumb bit cleared).
+    pub function_symbols: BTreeMap<u64, String>,
+}
+
 /// Tables read from the image the first time an analysis asks for them, each
 /// a function of the image's bytes alone. Every handle opened on one paged
 /// verified capture shares one set (see [`input::PagedSnapshot`]): a sweep
@@ -1027,6 +1042,230 @@ impl Image {
     /// Open an in-memory image snapshot without staging a temporary file.
     pub fn open_bytes(label: &Path, bytes: Arc<[u8]>) -> Result<Self> {
         Self::open_input(label, ImageInput::from_bytes(bytes))
+    }
+
+    /// Open a headerless raw code / shellcode region mapped at `base_address`
+    /// without staging a temporary file.
+    ///
+    /// Supports `"i386"`, `"x86_64"`, `"arm"`, and `"aarch64"`. For `"arm"`,
+    /// `arm_thumb` selects whether the entry and core execute in Thumb mode.
+    pub fn from_raw_region(
+        architecture: &str,
+        base_address: u64,
+        bytes: Arc<[u8]>,
+        entry: Option<u64>,
+        arm_thumb: bool,
+    ) -> Result<Self> {
+        ensure!(!bytes.is_empty(), "raw code region must be non-empty");
+        let canonical_arch = match architecture {
+            "i386" | "x86" => "i386",
+            "x86_64" | "amd64" => "x86_64",
+            "arm" | "arm32" => "arm",
+            "aarch64" | "arm64" => "aarch64",
+            other => bail!("unsupported raw region architecture: {other}"),
+        };
+        let len = bytes.len() as u64;
+        let end = base_address
+            .checked_add(len)
+            .context("raw region virtual address overflow")?;
+        if matches!(canonical_arch, "i386" | "arm") && end > (1_u64 << 32) {
+            bail!("32-bit raw region exceeds 4 GiB address space");
+        }
+        let resolved_entry = entry.unwrap_or(base_address);
+        ensure!(
+            resolved_entry >= base_address && resolved_entry < end,
+            "raw region entry 0x{resolved_entry:x} outside [0x{base_address:x}, 0x{end:x})"
+        );
+        let arm32 = canonical_arch == "arm";
+        let segment = Segment {
+            name: Some(".raw".to_owned()),
+            address: base_address,
+            memory_size: len,
+            file_offset: 0,
+            file_size: len,
+            readable: true,
+            writable: false,
+            executable: true,
+        };
+        Ok(Self {
+            info: ImageInfo {
+                format: "raw_region".to_owned(),
+                architecture: canonical_arch.to_owned(),
+                architecture_variant: None,
+                armv7_macho_entry: None,
+                entry: Some(resolved_entry),
+                segments: vec![segment],
+                cli_directory: None,
+                encryption: None,
+            },
+            path: PathBuf::from("<memory-raw>"),
+            file: Mutex::new(ImageInput::from_bytes(bytes)),
+            elf_metadata: ElfMetadata {
+                arm32,
+                arm32_entry_mode: arm32.then_some(if arm_thumb {
+                    ArmMode::Thumb
+                } else {
+                    ArmMode::Arm
+                }),
+                arm32_thumb_only: arm32 && arm_thumb,
+                ..ElfMetadata::default()
+            },
+            function_evidence: FunctionEvidence::default(),
+            open_warnings: Vec::new(),
+            go_call_index: OnceLock::new(),
+            pe_import_index: OnceLock::new(),
+            ne_relocations: OnceLock::new(),
+            xbe_kernel_imports: Vec::new(),
+            vector_entries: Vec::new(),
+            macho_slice: None,
+            high_vm_segments: BTreeSet::new(),
+            fileset_header: None,
+            dyld: None,
+        })
+    }
+
+    /// Returns a cloned handle to the underlying in-memory byte buffer when
+    /// this image was opened via [`Self::open_bytes`] or [`Self::from_raw_region`].
+    #[must_use]
+    pub fn owned_bytes(&self) -> Option<Arc<[u8]>> {
+        self.file
+            .lock()
+            .ok()
+            .and_then(|source| source.owned_bytes().map(Arc::clone))
+    }
+
+    /// Returns parsed imports, exports, import slots, and function symbols
+    /// (including Go `.gopclntab` entries) from `Image`'s cached tables so
+    /// embedders do not need to re-parse container metadata.
+    #[must_use]
+    pub fn embedder_metadata(&self) -> EmbedderMetadata {
+        const EXPORT_LIMIT: usize = 65_536;
+        const SYMBOL_LIMIT: usize = 262_144;
+        let mut meta = EmbedderMetadata::default();
+        let mut import_set = BTreeSet::new();
+        let mut export_set = BTreeSet::new();
+
+        match self.info.format.as_str() {
+            "pe" => {
+                let pe_imports_ref: Option<&PeImportIndex> = if self.info.architecture == "i386" {
+                    self.pe32_import_index().map(Arc::as_ref)
+                } else {
+                    self.pe_import_index().ok().flatten()
+                };
+                if let Some(table) = pe_imports_ref {
+                    for (&slot_va, target) in table {
+                        let dll = target.library.text.to_ascii_lowercase();
+                        if let Some(name) = target.name.as_ref() {
+                            if !name.text.is_empty() {
+                                meta.import_slots.push((slot_va, name.text.clone()));
+                                import_set.insert(format!("{dll}!{}", name.text));
+                            }
+                        } else if let Some(ord) = target.ordinal {
+                            import_set.insert(format!("{dll}!#{ord}"));
+                        }
+                    }
+                }
+                if let Ok((base, page)) = self.pe_discovery_exports(EXPORT_LIMIT) {
+                    for export in page.records {
+                        if let Some(name) = export.name
+                            && !name.text.is_empty()
+                        {
+                            export_set.insert(name.text.clone());
+                            if let Some(va) = base.checked_add(u64::from(export.target_rva)) {
+                                meta.function_symbols.entry(va).or_insert(name.text);
+                            }
+                        }
+                    }
+                }
+                if let Ok(Some(go)) = self.pe_go_discovery() {
+                    for row in &go.table.entries {
+                        if let Some(name) = row.name.as_ref()
+                            && !name.is_empty()
+                        {
+                            meta.function_symbols
+                                .entry(row.address)
+                                .or_insert_with(|| name.clone());
+                        }
+                    }
+                }
+            }
+            "elf" => {
+                for (&slot_va, slot) in self.import_slots() {
+                    if let Some((name, _)) = slot.name.as_ref()
+                        && !name.is_empty()
+                    {
+                        meta.import_slots.push((slot_va, name.clone()));
+                        import_set.insert(name.clone());
+                    }
+                }
+                if let Ok(syms) = self.function_symbols(SYMBOL_LIMIT) {
+                    for (&addr, sym) in &syms.entries {
+                        if let Some(name) = sym.name.as_ref()
+                            && !name.is_empty()
+                        {
+                            let clean_addr = if self.elf_metadata.arm32 {
+                                addr & !1
+                            } else {
+                                addr
+                            };
+                            meta.function_symbols
+                                .entry(clean_addr)
+                                .or_insert_with(|| name.clone());
+                            if sym.dynamic {
+                                export_set.insert(name.clone());
+                            }
+                        }
+                    }
+                    if let Some(go) = syms.go_functions {
+                        for row in &go.table.entries {
+                            if let Some(name) = row.name.as_ref()
+                                && !name.is_empty()
+                            {
+                                let clean_addr = if self.elf_metadata.arm32 {
+                                    row.address & !1
+                                } else {
+                                    row.address
+                                };
+                                meta.function_symbols
+                                    .entry(clean_addr)
+                                    .or_insert_with(|| name.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            "macho" => {
+                for (&slot_va, slot) in self.import_slots() {
+                    if let Some((name, _)) = slot.name.as_ref()
+                        && !name.is_empty()
+                    {
+                        let trimmed = name.strip_prefix('_').unwrap_or(name);
+                        meta.import_slots.push((slot_va, trimmed.to_owned()));
+                        import_set.insert(name.clone());
+                    }
+                }
+                if let Some(go) = self.go_call_index() {
+                    for row in &go.table.entries {
+                        if let Some(name) = row.name.as_ref()
+                            && !name.is_empty()
+                        {
+                            meta.function_symbols
+                                .entry(row.address)
+                                .or_insert_with(|| name.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        meta.imports = import_set.into_iter().collect();
+        meta.exports = export_set.into_iter().collect();
+        meta
+    }
+
+    pub(crate) fn is_known_noreturn_entry(&self, address: u64) -> bool {
+        self.noreturn_names().entries.contains_key(&address)
     }
 
     /// The caller has already checked these exact captured bytes against
