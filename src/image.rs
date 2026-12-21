@@ -1044,6 +1044,27 @@ impl Image {
         Self::open_input(label, ImageInput::from_bytes(bytes))
     }
 
+    /// Open an in-memory relocatable object (AMD64/ARM64 COFF `.obj` including
+    /// `/bigobj`, or ELF64 x86-64/AArch64 `.o`) by laying out its sections and
+    /// applying relocations into a synthetic linked PE32+ or ELF64 image.
+    pub fn open_relocatable_bytes(label: &Path, bytes: &[u8]) -> Result<Self> {
+        if let Some(kind) = crate::coff_obj::probe(bytes, bytes.len() as u64) {
+            if let Some(reason) = crate::coff_obj::unsupported_reason(kind) {
+                bail!("{reason}");
+            }
+            let laid_out = crate::coff_obj::layout(bytes, "")?;
+            return Self::open_bytes(label, Arc::from(laid_out.bytes));
+        }
+        if crate::elf_rel::relocatable_architecture(bytes).is_some() {
+            let laid_out = crate::elf_rel::layout(bytes, "")?;
+            return Self::open_bytes(label, Arc::from(laid_out.bytes));
+        }
+        if let Some(reason) = crate::elf_rel::unsupported_reason(bytes) {
+            bail!("{reason}");
+        }
+        bail!("unsupported or unrecognized relocatable object")
+    }
+
     /// Open a headerless raw code / shellcode region mapped at `base_address`
     /// without staging a temporary file.
     ///
@@ -1057,26 +1078,7 @@ impl Image {
         arm_thumb: bool,
     ) -> Result<Self> {
         ensure!(!bytes.is_empty(), "raw code region must be non-empty");
-        let canonical_arch = match architecture {
-            "i386" | "x86" => "i386",
-            "x86_64" | "amd64" => "x86_64",
-            "arm" | "arm32" => "arm",
-            "aarch64" | "arm64" => "aarch64",
-            other => bail!("unsupported raw region architecture: {other}"),
-        };
         let len = bytes.len() as u64;
-        let end = base_address
-            .checked_add(len)
-            .context("raw region virtual address overflow")?;
-        if matches!(canonical_arch, "i386" | "arm") && end > (1_u64 << 32) {
-            bail!("32-bit raw region exceeds 4 GiB address space");
-        }
-        let resolved_entry = entry.unwrap_or(base_address);
-        ensure!(
-            resolved_entry >= base_address && resolved_entry < end,
-            "raw region entry 0x{resolved_entry:x} outside [0x{base_address:x}, 0x{end:x})"
-        );
-        let arm32 = canonical_arch == "arm";
         let segment = Segment {
             name: Some(".raw".to_owned()),
             address: base_address,
@@ -1087,14 +1089,84 @@ impl Image {
             writable: false,
             executable: true,
         };
+        Self::from_raw_segments(
+            architecture,
+            vec![segment],
+            bytes,
+            Some(entry.unwrap_or(base_address)),
+            arm_thumb,
+        )
+    }
+
+    /// Open an in-memory image built from explicit virtual [`Segment`]
+    /// mappings over a backing byte buffer without staging a temporary file.
+    ///
+    /// Supports `"i386"`, `"x86_64"`, `"arm"`, and `"aarch64"`. Every segment
+    /// must fit within `bytes` and within the architecture's virtual address
+    /// space.
+    pub fn from_raw_segments(
+        architecture: &str,
+        segments: Vec<Segment>,
+        bytes: Arc<[u8]>,
+        entry: Option<u64>,
+        arm_thumb: bool,
+    ) -> Result<Self> {
+        ensure!(!bytes.is_empty(), "raw segment backing must be non-empty");
+        ensure!(
+            !segments.is_empty(),
+            "raw image requires at least one segment"
+        );
+        let canonical_arch = match architecture {
+            "i386" | "x86" => "i386",
+            "x86_64" | "amd64" => "x86_64",
+            "arm" | "arm32" => "arm",
+            "aarch64" | "arm64" => "aarch64",
+            other => bail!("unsupported raw region architecture: {other}"),
+        };
+        let buf_len = bytes.len() as u64;
+        for seg in &segments {
+            let va_end = seg
+                .address
+                .checked_add(seg.memory_size)
+                .context("raw segment virtual address overflow")?;
+            if matches!(canonical_arch, "i386" | "arm") && va_end > (1_u64 << 32) {
+                bail!("32-bit raw segment exceeds 4 GiB address space");
+            }
+            let file_end = seg
+                .file_offset
+                .checked_add(seg.file_size)
+                .context("raw segment file offset overflow")?;
+            ensure!(
+                file_end <= buf_len,
+                "raw segment file range [0x{:x}, 0x{:x}) exceeds buffer length 0x{:x}",
+                seg.file_offset,
+                file_end,
+                buf_len
+            );
+        }
+        let resolved_entry = entry.or_else(|| {
+            segments
+                .iter()
+                .find(|s| s.executable && s.memory_size > 0)
+                .or_else(|| segments.first())
+                .map(|s| s.address)
+        });
+        if let Some(ep) = resolved_entry {
+            let in_any = segments.iter().any(|s| {
+                let end = s.address.saturating_add(s.memory_size);
+                ep >= s.address && ep < end
+            });
+            ensure!(in_any, "raw image entry 0x{ep:x} outside mapped segments");
+        }
+        let arm32 = canonical_arch == "arm";
         Ok(Self {
             info: ImageInfo {
                 format: "raw_region".to_owned(),
                 architecture: canonical_arch.to_owned(),
                 architecture_variant: None,
                 armv7_macho_entry: None,
-                entry: Some(resolved_entry),
-                segments: vec![segment],
+                entry: resolved_entry,
+                segments,
                 cli_directory: None,
                 encryption: None,
             },
