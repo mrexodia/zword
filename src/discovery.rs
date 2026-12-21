@@ -6171,6 +6171,101 @@ mod tests {
         );
     }
 
+    /// `Image::from_raw_region` feeds directly into discovery + `DecodedX86Cache`
+    /// and recovers both the entry point and direct call targets.
+    #[test]
+    fn raw_region_discovers_entry_and_direct_call_with_cache() {
+        // 0x1000: call 0x1010; ret; (padding to 0x1010); 0x1010: mov eax, 1; ret
+        let mut code = vec![0x90_u8; 0x20];
+        code[0] = 0xe8;
+        code[1..5].copy_from_slice(&(0x10_i32 - 5).to_le_bytes());
+        code[5] = 0xc3;
+        code[0x10..0x16].copy_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]);
+        let image = Image::from_raw_region(
+            "x86_64",
+            0x1000,
+            std::sync::Arc::from(code.as_slice()),
+            None,
+            false,
+        )
+        .unwrap();
+        let (disc, cache) = discover_with_x86_cache(&image, DiscoveryLimits::default());
+        let addrs = addresses(&disc.candidates);
+        assert!(addrs.contains(&0x1000), "{addrs:x?}");
+        assert!(addrs.contains(&0x1010), "{addrs:x?}");
+        assert!(cache.get(0x1000).is_some());
+        assert!(cache.get(0x1010).is_some());
+    }
+
+    /// Positive + negative controls for Pass-2 MSVC x86-32 frameless hotpatch
+    /// `__thiscall` and SEH/C++ EH prologue helpers (`6A <sz> 68 <va> E8 <rel32>`).
+    #[test]
+    fn msvc_x86_32_seh_and_frameless_hotpatch_prologues() {
+        // Build a minimal 32-bit PE with one `.text` section at RVA 0x1000 (VA 0x401000).
+        let mut pe = vec![0u8; 0x400];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80_u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x014c_u16.to_le_bytes()); // IMAGE_FILE_MACHINE_I386
+        pe[0x86..0x88].copy_from_slice(&1_u16.to_le_bytes()); // 1 section
+        pe[0x94..0x96].copy_from_slice(&0xe0_u16.to_le_bytes()); // OptionalHeader32 size
+        pe[0x96..0x98].copy_from_slice(&0x0102_u16.to_le_bytes()); // EXECUTABLE_IMAGE | 32BIT
+        pe[0x98..0x9a].copy_from_slice(&0x010b_u16.to_le_bytes()); // PE32 magic
+        pe[0xa8..0xac].copy_from_slice(&0x1000_u32.to_le_bytes()); // EntryPoint RVA
+        pe[0xb4..0xb8].copy_from_slice(&0x0040_0000_u32.to_le_bytes()); // ImageBase
+        pe[0xb8..0xbc].copy_from_slice(&0x1000_u32.to_le_bytes()); // SectionAlignment
+        pe[0xbc..0xc0].copy_from_slice(&0x200_u32.to_le_bytes()); // FileAlignment
+        pe[0xd0..0xd4].copy_from_slice(&0x2000_u32.to_le_bytes()); // SizeOfImage
+        pe[0xd4..0xd8].copy_from_slice(&0x200_u32.to_le_bytes()); // SizeOfHeaders
+        // Section header at 0x80 + 24 + 0xe0 = 0x178
+        pe[0x178..0x180].copy_from_slice(b".text\0\0\0");
+        pe[0x180..0x184].copy_from_slice(&0x200_u32.to_le_bytes()); // VirtualSize
+        pe[0x184..0x188].copy_from_slice(&0x1000_u32.to_le_bytes()); // VirtualAddress
+        pe[0x188..0x18c].copy_from_slice(&0x200_u32.to_le_bytes()); // SizeOfRawData
+        pe[0x18c..0x190].copy_from_slice(&0x200_u32.to_le_bytes()); // PointerToRawData
+        pe[0x19c..0x1a0].copy_from_slice(&0x6000_0020_u32.to_le_bytes()); // CODE | EXEC | READ
+
+        // Fill `.text` (file offset 0x200, VA 0x401000) with INT3 padding.
+        pe[0x200..0x400].fill(0xcc);
+        // Entry at +0x00 (0x401000): ret
+        pe[0x200] = 0xc3;
+        // Helper target at +0x10 (0x401010): ret (stands in for __SEH_prolog4)
+        pe[0x210] = 0xc3;
+        // Place patterns at non-4-byte-aligned offsets after 0xCC padding so
+        // `PaddingAlignedStart` cannot mask the prologue/negative-control check.
+        // Positive #1 at +0x21 (0x401021): frameless hotpatch `__thiscall`
+        // `mov edi, edi; push esi; mov esi, ecx; pop esi; ret`
+        pe[0x221..0x228].copy_from_slice(&[0x8b, 0xff, 0x56, 0x8b, 0xf1, 0x5e, 0xc3]);
+        // Positive #2 at +0x41 (0x401041): MSVC SEH prologue calling 0x401010
+        // `push 0x0c; push 0x00402000; call 0x401010; ret`
+        let rel_ok = (0x401010_i64 - (0x401041_i64 + 12)) as i32;
+        pe[0x241..0x249].copy_from_slice(&[0x6a, 0x0c, 0x68, 0x00, 0x20, 0x40, 0x00, 0xe8]);
+        pe[0x249..0x24d].copy_from_slice(&rel_ok.to_le_bytes());
+        pe[0x24d] = 0xc3;
+        // Negative control at +0x61 (0x401061): same 6A/68/E8 pattern calling OUTSIDE code!
+        let rel_bad = 0x0010_0000_i32;
+        pe[0x261..0x269].copy_from_slice(&[0x6a, 0x0c, 0x68, 0x00, 0x20, 0x40, 0x00, 0xe8]);
+        pe[0x269..0x26d].copy_from_slice(&rel_bad.to_le_bytes());
+        pe[0x26d] = 0xc3;
+
+        let image = Image::open_bytes(
+            Path::new("<test-pe32>"),
+            std::sync::Arc::from(pe.as_slice()),
+        )
+        .unwrap();
+        let disc = discover(&image, DiscoveryLimits::default());
+        let addrs = addresses(&disc.candidates);
+        assert!(
+            addrs.contains(&0x401021),
+            "frameless hotpatch missed: {addrs:x?}"
+        );
+        assert!(addrs.contains(&0x401041), "SEH prologue missed: {addrs:x?}");
+        assert!(
+            !addrs.contains(&0x401061),
+            "out-of-code SEH negative control falsely matched: {addrs:x?}"
+        );
+    }
+
     /// Images shorter than a vector table, and words at the end of the
     /// image, are read without a panic.
     #[test]
