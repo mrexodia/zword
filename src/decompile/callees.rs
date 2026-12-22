@@ -3292,11 +3292,38 @@ impl CalleeNames {
     pub fn infer_stripped_summaries(&mut self, graphs: &[(u64, crate::analysis::FunctionGraph)]) {
         use std::collections::HashMap;
 
-        // Pass 1: Scan direct `bl target` call sites across all graphs to see
-        // whether any caller reads `r3` or `f1` after returning from `target`.
-        // Map: callee_addr -> (call_count, any_reads_r3, any_reads_f1)
-        let mut caller_uses: HashMap<u64, (u32, bool, bool)> = HashMap::with_capacity(graphs.len());
+        // Pass 1: Local callee-side parameter live-ins (`r3..r10`, `f1..f8`)
+        // over each function's CFG, seeded with any existing DWARF prototypes.
+        let mut param_masks: HashMap<u64, (u16, u8, bool)> = HashMap::with_capacity(graphs.len());
+        for (&addr, summary) in &self.dwarf_prototypes {
+            param_masks.insert(addr, (summary.gpr_mask, summary.float_mask, false));
+        }
+        for (addr, graph) in graphs {
+            if param_masks.contains_key(addr) {
+                continue;
+            }
+            if let Some(info) = ppc_callee_param_reads(graph, &self.power_save_millicode, None) {
+                param_masks.insert(*addr, info);
+            }
+        }
+        // Pass 2: One bottom-up interprocedural pass propagating direct `bl` /
+        // tail `b` callee parameter masks into callers that forward arguments.
+        let pass1_masks = param_masks.clone();
+        for (addr, graph) in graphs {
+            if self.dwarf_prototypes.contains_key(addr) {
+                continue;
+            }
+            if let Some(info) =
+                ppc_callee_param_reads(graph, &self.power_save_millicode, Some(&pass1_masks))
+            {
+                param_masks.insert(*addr, info);
+            }
+        }
 
+        // Pass 3: Caller-side return-register liveness after every direct
+        // `bl target` call across all functions.
+        // Map: target -> (explicit_r3_reads, explicit_f1_reads, decisive_kills)
+        let mut caller_uses: HashMap<u64, (u32, u32, u32)> = HashMap::with_capacity(graphs.len());
         for (_, graph) in graphs {
             let block_by_start: HashMap<u64, usize> = graph
                 .blocks
@@ -3327,42 +3354,47 @@ impl CalleeNames {
                     if self.power_save_millicode.contains_key(&target) {
                         continue;
                     }
-                    let (reads_r3, reads_f1) =
-                        ppc_caller_reads_return(graph, &block_by_start, b_idx, i_idx + 1);
-                    let entry = caller_uses.entry(target).or_insert((0, false, false));
-                    entry.0 = entry.0.saturating_add(1);
-                    entry.1 |= reads_r3;
-                    entry.2 |= reads_f1;
+                    let (reads_r3, reads_f1, killed_r3, _killed_f1) = ppc_caller_reads_return(
+                        graph,
+                        &block_by_start,
+                        b_idx,
+                        i_idx + 1,
+                        &self.power_save_millicode,
+                        &param_masks,
+                    );
+                    let entry = caller_uses.entry(target).or_insert((0, 0, 0));
+                    if reads_r3 {
+                        entry.0 = entry.0.saturating_add(1);
+                    }
+                    if reads_f1 {
+                        entry.1 = entry.1.saturating_add(1);
+                    }
+                    if !reads_r3 && !reads_f1 && killed_r3 {
+                        entry.2 = entry.2.saturating_add(1);
+                    }
                 }
             }
         }
 
-        // Pass 2: Callee-side local entry reads of `r3..r10` and `f1..f8`.
-        // Note: We keep existing DWARF prototypes untouched.
+        // Materialize stripped summaries for functions without DWARF prototypes.
         let mut inferred: Vec<(u64, CalleeSummary)> = Vec::with_capacity(graphs.len());
-        for (addr, graph) in graphs {
+        for (addr, _graph) in graphs {
             if self.dwarf_prototypes.contains_key(addr) {
                 continue;
             }
-            let Some((gpr_mask, float_mask, is_tail_forwarder)) =
-                ppc_callee_param_reads(graph, &self.power_save_millicode)
-            else {
+            let Some(&(gpr_mask, float_mask, is_tail_forwarder)) = param_masks.get(addr) else {
                 continue;
             };
             let caller_info = caller_uses.get(addr).copied();
-            let returns_void = match caller_info {
-                Some((cnt, reads_r3, reads_f1)) if cnt >= 1 => !reads_r3 && !reads_f1,
-                _ => false,
+            let (returns_void, known_void) = match caller_info {
+                // At least one caller explicitly read `r3` or `f1`: definitely non-void.
+                Some((r3, f1, _)) if r3 > 0 || f1 > 0 => (false, Some(false)),
+                // Zero callers ever read `r3`/`f1`, and multiple independent
+                // callers explicitly overwrote `r3` without reading it: `void`.
+                Some((0, 0, kills)) if kills >= 2 => (true, Some(true)),
+                Some((0, 0, 1)) => (true, None),
+                _ => (false, None),
             };
-            // Only assert `known_void = Some(false)` if callers actually observed
-            // a return value; otherwise leave `known_void` as `None` unless proven void.
-            let known_void = match caller_info {
-                Some((cnt, reads_r3, reads_f1)) if cnt >= 1 => Some(!reads_r3 && !reads_f1),
-                _ => None,
-            };
-            // If a function immediately tail-branches to another function or
-            // reads nothing while calling unknown callees, don't force `parameters = 0`
-            // unless we actually observed reads or a leaf body.
             let parameters = if gpr_mask != 0 {
                 (16 - gpr_mask.leading_zeros()) as u8
             } else {
@@ -4004,15 +4036,21 @@ fn ppc_word_regs(word: u32) -> (u32, u32, u32, u32) {
 }
 
 /// Walk forward from instruction `(block_idx, start_insn)` right after a direct
-/// `bl target` to test whether the caller may read `r3` or `f1` before killing it.
+/// `bl target` to test whether the caller explicitly reads `r3`/`f1`, or
+/// explicitly kills `r3`/`f1` without reading it. Passive passthrough to `blr`
+/// (e.g. `void A() { B(); }`) is treated as indeterminate rather than a read.
 fn ppc_caller_reads_return(
     graph: &crate::analysis::FunctionGraph,
     block_by_start: &HashMap<u64, usize>,
     start_block: usize,
     start_insn: usize,
-) -> (bool, bool) {
+    save_millicode: &InputMap<u64, crate::power_ir::PowerSaveMillicode>,
+    param_masks: &HashMap<u64, (u16, u8, bool)>,
+) -> (bool, bool, bool, bool) {
     let mut reads_r3 = false;
     let mut reads_f1 = false;
+    let mut killed_r3 = false;
+    let mut killed_f1 = false;
     // Stack item: (block_idx, insn_idx, r3_alive, f1_alive, steps)
     let mut stack: Vec<(usize, usize, bool, bool, u8)> =
         vec![(start_block, start_insn, true, true, 0)];
@@ -4029,51 +4067,72 @@ fn ppc_caller_reads_return(
             continue;
         };
         for rec in block.instructions.iter().skip(i_start) {
-            if steps >= 40 {
-                // Bounded walk reached limit without killing live return reg: stay conservative.
-                reads_r3 |= r3_live;
-                reads_f1 |= f1_live;
+            if steps >= 48 {
                 r3_live = false;
                 f1_live = false;
                 break;
             }
             steps += 1;
             if rec.size != 4 || rec.bytes.byte_len() != 4 {
-                reads_r3 |= r3_live;
-                reads_f1 |= f1_live;
                 r3_live = false;
                 f1_live = false;
                 break;
             }
             let mut raw = [0u8; 4];
             if crate::ir::decode_hex_into(&rec.bytes, &mut raw) != Some(4) {
-                reads_r3 |= r3_live;
-                reads_f1 |= f1_live;
                 r3_live = false;
                 f1_live = false;
                 break;
             }
             let word = u32::from_be_bytes(raw);
             let op = word >> 26;
-            // Branch / call / return / trap instructions
             if op == 18 {
+                let li = (((word & 0x03ff_fffc) as i32) << 6) >> 6;
+                let target = if (word & 2) != 0 {
+                    (li as i64) as u64
+                } else {
+                    rec.address.wrapping_add_signed(li as i64)
+                };
                 if (word & 1) != 0 {
-                    // Another `bl`: may pass r3/f1 as arg unless already killed; conservatively mark read, then kill.
-                    reads_r3 |= r3_live;
-                    reads_f1 |= f1_live;
+                    // Out-of-line restore millicode (`bl _restgpr1_*`): does not touch `r3`/`f1`.
+                    if save_millicode.contains_key(&target) {
+                        continue;
+                    }
+                    // Direct call to another function: check if `target` reads `r3` or `f1`.
+                    match param_masks.get(&target) {
+                        Some(&(g_mask, f_mask, false)) => {
+                            if r3_live {
+                                if (g_mask & 1) != 0 {
+                                    reads_r3 = true;
+                                } else {
+                                    killed_r3 = true;
+                                }
+                            }
+                            if f1_live {
+                                if (f_mask & 1) != 0 {
+                                    reads_f1 = true;
+                                } else {
+                                    killed_f1 = true;
+                                }
+                            }
+                        }
+                        _ => {
+                            reads_r3 |= r3_live;
+                        }
+                    }
                     r3_live = false;
                     f1_live = false;
                     break;
                 } else {
-                    // Unconditional `b`: if it leaves the function (tail call), conservatively keep live return read.
+                    // Unconditional `b`: if it leaves the function (tail call or
+                    // epilogue restore millicode), treat as indeterminate rather
+                    // than poisoning `void` wrappers.
                     if rec.successors.is_empty()
                         || !rec
                             .successors
                             .iter()
                             .any(|s| block_by_start.contains_key(s))
                     {
-                        reads_r3 |= r3_live;
-                        reads_f1 |= f1_live;
                         r3_live = false;
                         f1_live = false;
                         break;
@@ -4083,18 +4142,25 @@ fn ppc_caller_reads_return(
             }
             if op == 19 {
                 let xo = (word >> 1) & 0x3ff;
-                if xo == 16 || xo == 528 {
-                    // `blr`/`bctr`/`bctrl`: return or indirect call may consume live r3/f1.
-                    reads_r3 |= r3_live;
-                    reads_f1 |= f1_live;
+                if xo == 16 {
+                    // Plain `blr` without reading `r3`/`f1`: indeterminate (void wrapper).
                     r3_live = false;
                     f1_live = false;
                     break;
                 }
+                if xo == 528 {
+                    // `bctrl` (indirect call) may pass `r3` as `this`/arg; `bctr` continues via successors.
+                    if (word & 1) != 0 {
+                        reads_r3 |= r3_live;
+                        r3_live = false;
+                        f1_live = false;
+                        break;
+                    }
+                    continue;
+                }
                 continue;
             }
             if op == 17 {
-                // `sc` syscall reads r3 and clobbers r3.
                 reads_r3 |= r3_live;
                 r3_live = false;
                 continue;
@@ -4105,6 +4171,7 @@ fn ppc_caller_reads_return(
                     reads_r3 = true;
                     r3_live = false;
                 } else if (gw & (1 << 3)) != 0 {
+                    killed_r3 = true;
                     r3_live = false;
                 }
             }
@@ -4113,6 +4180,7 @@ fn ppc_caller_reads_return(
                     reads_f1 = true;
                     f1_live = false;
                 } else if (fw & (1 << 1)) != 0 {
+                    killed_f1 = true;
                     f1_live = false;
                 }
             }
@@ -4124,16 +4192,11 @@ fn ppc_caller_reads_return(
             continue;
         }
         if block.successors.is_empty() {
-            // Reached end of block without explicit terminator/return: stay conservative.
-            reads_r3 |= r3_live;
-            reads_f1 |= f1_live;
             continue;
         }
         let state_bits = (u8::from(r3_live)) | (u8::from(f1_live) << 1);
         for &succ in &block.successors {
             let Some(&next_idx) = block_by_start.get(&succ) else {
-                reads_r3 |= r3_live;
-                reads_f1 |= f1_live;
                 continue;
             };
             let entry = visited.entry(next_idx).or_insert(0);
@@ -4144,17 +4207,21 @@ fn ppc_caller_reads_return(
             }
         }
     }
-    (reads_r3, reads_f1)
+    (reads_r3, reads_f1, killed_r3, killed_f1)
 }
 
 /// Fast callee-side live-in parameter mask (`r3..r10` and `f1..f8`) computed
-/// from a PowerPC64 / Cell PPU `FunctionGraph` without debug info.
-/// Returns `Some((gpr_mask, float_mask, is_tail_forwarder))`.
+/// from a PowerPC64 / Cell PPU `FunctionGraph` via backward CFG bitmask
+/// dataflow. When `callee_masks` is provided (pass 2), direct `bl target` and
+/// external tail `b target` instructions propagate the target's known live-in
+/// parameter mask before killing volatiles.
 fn ppc_callee_param_reads(
     graph: &crate::analysis::FunctionGraph,
     save_millicode: &InputMap<u64, crate::power_ir::PowerSaveMillicode>,
+    callee_masks: Option<&HashMap<u64, (u16, u8, bool)>>,
 ) -> Option<(u16, u8, bool)> {
-    if graph.blocks.is_empty() {
+    let n = graph.blocks.len();
+    if n == 0 {
         return None;
     }
     let block_by_start: HashMap<u64, usize> = graph
@@ -4165,32 +4232,27 @@ fn ppc_callee_param_reads(
         .collect();
     let entry_idx = *block_by_start.get(&graph.entry)?;
 
-    let mut gpr_live_in: u16 = 0; // bits 0..8 -> r3..r10
-    let mut fpr_live_in: u8 = 0; // bits 0..8 -> f1..f8
+    let mut gen_g = vec![0u8; n];
+    let mut kill_g = vec![0u8; n];
+    let mut gen_f = vec![0u8; n];
+    let mut kill_f = vec![0u8; n];
     let mut is_tail_forwarder = false;
 
-    // DFS from entry tracking `(block_idx, gpr_written_mask_r3_r10, fpr_written_mask_f1_f8)`.
-    let mut work: Vec<(usize, u16, u8)> = vec![(entry_idx, 0, 0)];
-    let mut seen: HashMap<usize, u32> = HashMap::new();
-    let mut visited_blocks = 0usize;
-
-    while let Some((b_idx, mut g_killed, mut f_killed)) = work.pop() {
-        if visited_blocks >= 32 {
-            break;
-        }
-        visited_blocks += 1;
-        let Some(block) = graph.blocks.get(b_idx) else {
-            continue;
-        };
-        let mut stop = false;
+    for (b_idx, block) in graph.blocks.iter().enumerate() {
+        let mut gg = 0u8;
+        let mut kg = 0u8;
+        let mut gf = 0u8;
+        let mut kf = 0u8;
         for rec in &block.instructions {
             if rec.size != 4 || rec.bytes.byte_len() != 4 {
-                stop = true;
+                kg = 0xff;
+                kf = 0xff;
                 break;
             }
             let mut raw = [0u8; 4];
             if crate::ir::decode_hex_into(&rec.bytes, &mut raw) != Some(4) {
-                stop = true;
+                kg = 0xff;
+                kf = 0xff;
                 break;
             }
             let word = u32::from_be_bytes(raw);
@@ -4206,66 +4268,100 @@ fn ppc_callee_param_reads(
                     if save_millicode.contains_key(&target) {
                         continue;
                     }
-                    // Direct call kills all volatile arg regs after it (and may forward unknown args).
-                    if gpr_live_in == 0 && fpr_live_in == 0 {
+                    if let Some(masks) = callee_masks
+                        && let Some(&(tg, tf, _)) = masks.get(&target)
+                    {
+                        gg |= (tg as u8) & !kg;
+                        gf |= tf & !kf;
+                    } else if b_idx == entry_idx && gg == 0 && gf == 0 {
                         is_tail_forwarder = true;
                     }
-                    stop = true;
+                    kg = 0xff;
+                    kf = 0xff;
                     break;
                 } else if !block_by_start.contains_key(&target) {
-                    // External tail branch `b target`: forwards caller args.
-                    is_tail_forwarder = true;
-                    stop = true;
+                    if let Some(masks) = callee_masks
+                        && let Some(&(tg, tf, _)) = masks.get(&target)
+                    {
+                        gg |= (tg as u8) & !kg;
+                        gf |= tf & !kf;
+                    } else {
+                        is_tail_forwarder = true;
+                    }
+                    kg = 0xff;
+                    kf = 0xff;
                     break;
                 }
                 continue;
             }
             if op == 19 {
                 let xo = (word >> 1) & 0x3ff;
-                if xo == 528 {
-                    // `bctr`/`bctrl` kills volatiles.
-                    if gpr_live_in == 0 && fpr_live_in == 0 {
+                if xo == 528 && (word & 1) != 0 {
+                    if b_idx == entry_idx && gg == 0 && gf == 0 {
                         is_tail_forwarder = true;
                     }
-                    stop = true;
+                    kg = 0xff;
+                    kf = 0xff;
                     break;
                 }
                 continue;
             }
             if op == 17 {
-                // `sc` syscall
-                stop = true;
+                kg = 0xff;
+                kf = 0xff;
                 break;
             }
             let (gr, gw, fr, fw) = ppc_word_regs(word);
-            let g_r = ((gr >> 3) & 0xff) as u16;
-            let g_w = ((gw >> 3) & 0xff) as u16;
+            let g_r = ((gr >> 3) & 0xff) as u8;
+            let g_w = ((gw >> 3) & 0xff) as u8;
             let f_r = ((fr >> 1) & 0xff) as u8;
             let f_w = ((fw >> 1) & 0xff) as u8;
-            gpr_live_in |= g_r & !g_killed;
-            fpr_live_in |= f_r & !f_killed;
-            g_killed |= g_w;
-            f_killed |= f_w;
-            if g_killed == 0xff && f_killed == 0xff {
-                stop = true;
+            gg |= g_r & !kg;
+            gf |= f_r & !kf;
+            kg |= g_w;
+            kf |= f_w;
+            if kg == 0xff && kf == 0xff {
                 break;
             }
         }
-        if stop {
-            continue;
-        }
-        let state = (u32::from(g_killed) << 8) | u32::from(f_killed);
-        for &succ in &block.successors {
-            let Some(&next_idx) = block_by_start.get(&succ) else {
-                continue;
-            };
-            if seen.get(&next_idx) != Some(&state) {
-                seen.insert(next_idx, state);
-                work.push((next_idx, g_killed, f_killed));
+        gen_g[b_idx] = gg;
+        kill_g[b_idx] = kg;
+        gen_f[b_idx] = gf;
+        kill_f[b_idx] = kf;
+    }
+
+    // Standard backward fixed-point live-in dataflow over `u8` bitmasks.
+    let mut live_g = gen_g.clone();
+    let mut live_f = gen_f.clone();
+    for _ in 0..8 {
+        let mut changed = false;
+        for (b_idx, block) in graph.blocks.iter().enumerate().rev() {
+            let mut out_g = 0u8;
+            let mut out_f = 0u8;
+            for &succ in &block.successors {
+                if let Some(&s_idx) = block_by_start.get(&succ) {
+                    out_g |= live_g[s_idx];
+                    out_f |= live_f[s_idx];
+                }
+            }
+            let next_g = gen_g[b_idx] | (out_g & !kill_g[b_idx]);
+            let next_f = gen_f[b_idx] | (out_f & !kill_f[b_idx]);
+            if next_g != live_g[b_idx] || next_f != live_f[b_idx] {
+                live_g[b_idx] = next_g;
+                live_f[b_idx] = next_f;
+                changed = true;
             }
         }
+        if !changed {
+            break;
+        }
     }
-    Some((gpr_live_in, fpr_live_in, is_tail_forwarder))
+
+    Some((
+        u16::from(live_g[entry_idx]),
+        live_f[entry_idx],
+        is_tail_forwarder,
+    ))
 }
 
 /// The exact table name is an unaliased global ELF function export.
@@ -4631,7 +4727,11 @@ impl CalleeSource for CalleeNames {
                     return Some(Prototype {
                         parameters: summary.parameters,
                         variadic: summary.variadic,
-                        row: calls::DWARF_PROTO_ROW,
+                        row: if summary.from_dwarf {
+                            calls::DWARF_PROTO_ROW
+                        } else {
+                            calls::STRIPPED_SUMMARY_ROW
+                        },
                     });
                 }
                 let entry = self.functions.get(&address)?;

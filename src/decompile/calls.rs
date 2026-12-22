@@ -5374,6 +5374,9 @@ fn describe(
             || i386::incomplete(site.convention, args.len())
             || match arity {
                 Source::Prototype => prototype.is_some_and(|prototype| {
+                    if prototype.row == STRIPPED_SUMMARY_ROW {
+                        return false;
+                    }
                     let expected = match site.target {
                         Target::Direct { address } if !prototype.variadic => {
                             if let Some(mask) =
@@ -5706,6 +5709,8 @@ pub(crate) const DECLARED_ROW: u32 = u32::MAX - 6;
 
 /// Reserved prototype row for debug-info (DWARF/PDB) callee arities.
 pub(crate) const DWARF_PROTO_ROW: u32 = u32::MAX - 7;
+/// Reserved prototype row for heuristic stripped interprocedural summaries.
+pub(crate) const STRIPPED_SUMMARY_ROW: u32 = u32::MAX - 8;
 
 /// The documented declaration of the system library function a call goes
 /// to, when the prototype database has none: the callee must be an import

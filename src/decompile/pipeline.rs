@@ -431,17 +431,57 @@ fn ppc_scratch_r3_void(function: &hir::Function) -> bool {
         if !summary::returned_value(function, var, ret_val) {
             continue;
         }
-        let is_scratch_op = matches!(function.value(ret_val).op, Op::Const(_) | Op::Load { .. });
+        let is_scratch_op = matches!(
+            function.value(ret_val).op,
+            Op::Const(_) | Op::Load { .. } | Op::Bin(crate::ir::BinaryOp::Add, ..) | Op::Ext { .. }
+        );
         if !is_scratch_op {
             return false;
         }
-        let consumed_by_store = block.body.iter().any(|&id| {
-            matches!(
-                function.value(id).op,
-                Op::Store { addr, v, .. } if addr == ret_val || v == ret_val
-            )
+        // Check whether `ret_val` is consumed internally as a store value,
+        // store address (directly or via `ret_val + offset` / cast), or a
+        // guard comparison whose fallthrough/branch reaches this return.
+        let addr_uses = |a: hir::ValueId| -> bool {
+            if a == ret_val {
+                return true;
+            }
+            match function.value(a).op {
+                Op::Bin(crate::ir::BinaryOp::Add, x, y) => x == ret_val || y == ret_val,
+                Op::Ext { v, .. } | Op::Extract { v, .. } => v == ret_val,
+                _ => false,
+            }
+        };
+        let consumed_by_store = block.body.iter().any(|&id| match function.value(id).op {
+            Op::Store { addr, v, .. } => addr_uses(addr) || v == ret_val || addr_uses(v),
+            _ => false,
         });
-        if !consumed_by_store {
+        // Also recognize early-out guard checks (`if (r3 == 0) return;` or
+        // `if (r3 != 0) return;`) where `r3` was loaded only to test a guard
+        // in a predecessor block and this return block performs no work.
+        let consumed_by_guard = !consumed_by_store
+            && block.body.is_empty()
+            && function.blocks.iter().any(|pred| {
+                let Terminator::Branch { cond, then_, else_ } = pred.term else {
+                    return false;
+                };
+                let target_idx = block.start;
+                let reaches_here = function
+                    .blocks
+                    .get(then_ as usize)
+                    .is_some_and(|b| b.start == target_idx)
+                    || function
+                        .blocks
+                        .get(else_ as usize)
+                        .is_some_and(|b| b.start == target_idx);
+                if !reaches_here {
+                    return false;
+                }
+                match function.value(cond).op {
+                    Op::Cmp { a, b, .. } => addr_uses(a) || addr_uses(b),
+                    _ => false,
+                }
+            });
+        if !consumed_by_store && !consumed_by_guard {
             return false;
         }
         saw_scratch = true;
@@ -2041,10 +2081,11 @@ fn native_forked(
     } else {
         super::xmm_results::Observed::Definitions
     };
-    let renders_float_returns = profile.renders_float_returns();
+    let ppc64_float = float_convention == Some(super::xmm_results::FloatConvention::Ppc64);
+    let renders_float_returns = profile.renders_float_returns() || ppc64_float;
     let float_sites_from =
         |ir: &FunctionIr, entries: &[super::xmm_results::Hidden]| match float_convention {
-            Some(_) if renders_float_returns && profile.renders_xmm_values() => {
+            Some(_) if renders_float_returns && (profile.renders_xmm_values() || ppc64_float) => {
                 super::xmm_results::sites_from(entries)
             }
             // Row 83 places no argument: the positional rule its calls
@@ -2411,7 +2452,7 @@ fn native_forked(
                 );
                 // The floating-point values the recovered calls and
                 // returns show are no longer missing from the text.
-                let float_kept = if profile.renders_float_returns()
+                let float_kept = if (profile.renders_float_returns() || ppc64_float)
                     && let Some(convention) = float_convention
                 {
                     super::xmm_results::discharge(
@@ -2892,7 +2933,10 @@ fn typed_text(
         function,
         &table,
         convention,
-        profile.renders_float_parameters() || side.is_some_and(|side| side.arm32_vfp_arguments),
+        profile.renders_float_parameters()
+            || convention.and_then(super::xmm_results::FloatConvention::of)
+                == Some(super::xmm_results::FloatConvention::Ppc64)
+            || side.is_some_and(|side| side.arm32_vfp_arguments),
         profile.has_use_types(),
         profile.has_call_boundaries(),
     );

@@ -47,7 +47,7 @@ use std::collections::{BTreeMap, HashMap};
 use crate::ir::BinaryOp;
 use crate::jump_table::{JumpTableEvidence, SelectorProof};
 
-use super::hir::{BlockId, Function, Op, Pred, Terminator, ValueId};
+use super::hir::{BlockId, Function, IntrinsicDef, Op, Pred, Terminator, ValueId, ValueOp};
 use super::id_hash::IdMap;
 
 /// Most selector values one recovered switch covers.
@@ -200,6 +200,10 @@ fn insert_bytes(
 struct Evaluate<'a> {
     function: &'a Function,
     sel: ValueId,
+    /// When `sel` is a 32-bit low extraction of a 64-bit value (e.g. PowerPC
+    /// `cmplwi`), holds `(wide_id, upper_bits)` so we can prove the dispatch
+    /// expression masks away the upper bits identically for `0` and `!0 << 32`.
+    sel_wide: Option<(ValueId, u128)>,
     /// With the unoptimized-switches layer, the memory state and address of
     /// the selector when it is a load: another load of the same address in
     /// the same memory state reads the selector again.
@@ -331,6 +335,11 @@ impl Evaluate<'_> {
         if id == self.sel {
             return Some(self.value & mask(self.function.value(id).bits));
         }
+        if let Some((wide, upper)) = self.sel_wide
+            && id == wide
+        {
+            return Some(((self.value & mask(32)) | upper) & mask(self.function.value(id).bits));
+        }
         if self.reloads(id) {
             self.reloaded.get_or_insert(id);
             return Some(self.value & mask(self.function.value(id).bits));
@@ -373,6 +382,34 @@ impl Evaluate<'_> {
                             0
                         } else {
                             a >> b
+                        }
+                    }
+                    BinaryOp::RotateLeft => {
+                        let w = u32::from(bits);
+                        let sh = (b % u128::from(w)) as u32;
+                        if sh == 0 {
+                            a
+                        } else {
+                            ((a << sh) | (a >> (w - sh))) & mask(bits)
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            Op::Intrinsic { name, args } if args.len() == 1 => {
+                match self.function.intrinsics.get(*name as usize) {
+                    Some(IntrinsicDef::Value {
+                        op:
+                            ValueOp::ByteSwap {
+                                lane_bits: swap_bits,
+                            },
+                    }) => {
+                        let v = self.eval(args[0])?;
+                        match swap_bits {
+                            16 => u128::from((v as u16).swap_bytes()),
+                            32 => u128::from((v as u32).swap_bytes()),
+                            64 => u128::from((v as u64).swap_bytes()),
+                            _ => return None,
                         }
                     }
                     _ => return None,
@@ -501,6 +538,14 @@ fn recover_one(
         Op::Load { mem, addr } if reloads => Some((mem, addr)),
         _ => None,
     };
+    let wide_sel = match function.value(sel).op {
+        Op::Extract { lo: 0, v }
+            if function.value(sel).bits == 32 && function.value(v).bits == 64 =>
+        {
+            Some(v)
+        }
+        _ => None,
+    };
     let mut read = BTreeMap::new();
     let mut reloaded = None;
     let mut cases = Vec::new();
@@ -515,6 +560,7 @@ fn recover_one(
         let mut evaluate = Evaluate {
             function,
             sel,
+            sel_wide: wide_sel.map(|w| (w, 0u128)),
             reload,
             reloaded,
             forward: reloads,
@@ -530,6 +576,28 @@ fn recover_one(
         reloaded = evaluate.reloaded;
         if address != u128::from(expected) {
             return None;
+        }
+        // If `sel` was a 32-bit extract of a 64-bit value, also verify the
+        // target is invariant when the upper 32 bits are all ones (proving
+        // `rldic`/`rlwinm` masked away the upper half).
+        if let Some(w) = wide_sel {
+            let mut verify_hi = Evaluate {
+                function,
+                sel,
+                sel_wide: Some((w, 0xffff_ffff_0000_0000u128)),
+                reload,
+                reloaded,
+                forward: reloads,
+                value: u128::from(value),
+                table: &table,
+                read: BTreeMap::new(),
+                nodes: 0,
+                memo: Default::default(),
+                selects: clamped || clamps,
+            };
+            if verify_hi.eval(*target)? != u128::from(expected) {
+                return None;
+            }
         }
         let next = targets
             .iter()
@@ -599,6 +667,7 @@ fn recover_masked(
         let mut evaluate = Evaluate {
             function,
             sel,
+            sel_wide: None,
             reload: None,
             reloaded: None,
             forward: false,
