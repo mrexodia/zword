@@ -398,6 +398,57 @@ fn discharge_terminal_noreturn_abi(function: &mut hir::Function, side: &GraphSid
     }
 }
 
+/// Local scratch-`r3` heuristic for uncalled stripped PowerPC64 / Cell PPU
+/// functions: SNC routinely reuses `r3` as a scratch register for the final
+/// store right before `blr` (`li r3, 0; stb r3, off(r31); blr` or
+/// `lwz r3, off(r3); stb r5, off(r3); blr`). If *every* return in `function`
+/// either leaves `r3` untouched or holds a `Const`/`Load` already consumed by
+/// an `Op::Store` in the same return block (and no return produces `ppc_f1`),
+/// the function is `void`.
+fn ppc_scratch_r3_void(function: &hir::Function) -> bool {
+    let mut saw_scratch = false;
+    let mut saw_return = false;
+    for block in &function.blocks {
+        let Terminator::Return { values, .. } = &block.term else {
+            continue;
+        };
+        saw_return = true;
+        // If any return produces a live floating-point result (`ppc_f1`), keep it.
+        if values.iter().any(|&(loc, val)| match loc {
+            hir::RetLoc::Vector(var) => {
+                function.var_is(var, "ppc_f1") && summary::returned_value(function, var, val)
+            }
+            _ => false,
+        }) {
+            return false;
+        }
+        let Some((var, ret_val)) = values.iter().find_map(|&(loc, val)| match loc {
+            hir::RetLoc::Integer(var) => Some((var, val)),
+            _ => None,
+        }) else {
+            continue;
+        };
+        if !summary::returned_value(function, var, ret_val) {
+            continue;
+        }
+        let is_scratch_op = matches!(function.value(ret_val).op, Op::Const(_) | Op::Load { .. });
+        if !is_scratch_op {
+            return false;
+        }
+        let consumed_by_store = block.body.iter().any(|&id| {
+            matches!(
+                function.value(id).op,
+                Op::Store { addr, v, .. } if addr == ret_val || v == ret_val
+            )
+        });
+        if !consumed_by_store {
+            return false;
+        }
+        saw_scratch = true;
+    }
+    saw_return && saw_scratch
+}
+
 /// Why a function whose body reads both register classes is partial.
 const MIXED_PARAMETERS: &str = "the order between integer and floating-point parameters is not determined by the registers the body reads";
 
@@ -2791,6 +2842,38 @@ fn typed_text(
             )
         })
         .flatten();
+    let convention = calls::function_convention(ir, side);
+    // Honor known void-return facts from DWARF or interprocedural caller
+    // analysis, plus the PowerPC scratch-`r3` local heuristic for uncalled
+    // stripped functions whose final `r3` write is solely consumed by a store.
+    let self_void = if unread.is_some() {
+        true
+    } else {
+        match callees.known_returns_void(&calls::Callee::Address(function.entry)) {
+            Some(true) => true,
+            Some(false) => false,
+            None => {
+                matches!(
+                    convention,
+                    Some(
+                        crate::ir::CallConvention::CellPpuIlp32
+                            | crate::ir::CallConvention::Ppc64ElfV1
+                            | crate::ir::CallConvention::Ppc64ElfV2
+                    )
+                ) && ppc_scratch_r3_void(function)
+            }
+        }
+    };
+    if self_void && unread.is_none() {
+        for block in &mut function.blocks {
+            if let Terminator::Return { values, .. } = &mut block.term {
+                values.retain(|(loc, _)| {
+                    !matches!(loc, hir::RetLoc::Integer(_) | hir::RetLoc::Vector(_))
+                });
+            }
+        }
+        function.recount();
+    }
     // A return those layers left no value names no second
     // register either.
     if let Some(plan) = pair_plan {
@@ -2805,7 +2888,6 @@ fn typed_text(
     // reads nowhere but hands back at such a return is no parameter of
     // it, and the callers that read the signature pass none.
     super::explicit_returns::settle(function, false, false, callees);
-    let convention = calls::function_convention(ir, side);
     let mut summary = summary::summarize(
         function,
         &table,
@@ -2822,7 +2904,7 @@ fn typed_text(
             profile.has_call_boundaries(),
         );
     }
-    let explicit = profile.has_explicit_returns() && unread.is_none() && purpose == Purpose::Output;
+    let explicit = profile.has_explicit_returns() && !self_void && purpose == Purpose::Output;
     super::explicit_returns::settle(
         function,
         explicit,
@@ -2832,7 +2914,7 @@ fn typed_text(
             }),
         callees,
     );
-    if unread.is_some() {
+    if self_void {
         // Its tail calls hand on no result either.
         summary.returns = summary::Returns::Nothing;
     }

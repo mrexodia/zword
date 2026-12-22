@@ -557,6 +557,21 @@ pub trait CalleeSource {
         None
     }
 
+    /// Exact bitmask of GPR argument slots (`argument_registers(convention)`)
+    /// read by `callee`, when known from debug info or interprocedural summary.
+    /// Allows positional-slot ABIs (such as PowerPC64 / Cell PPU) to skip GPR
+    /// slots consumed by floating-point or vector parameters.
+    fn parameter_gpr_mask(&self, _callee: &Callee<'_>) -> Option<u16> {
+        None
+    }
+
+    /// Whether `callee`'s return-void fact is explicitly known (either `Some(true)`
+    /// for void or `Some(false)` for non-void), distinguishing known non-void
+    /// functions from unknown functions in stripped/DWARF summaries.
+    fn known_returns_void(&self, _callee: &Callee<'_>) -> Option<bool> {
+        None
+    }
+
     /// The XMM registers the x64 PE unwind codes of the function at
     /// `entry` save (`UWOP_SAVE_XMM128`, `UWOP_SAVE_XMM128_FAR`), bit `i`
     /// for XMM `i`, when an exception directory entry starts there; `None`
@@ -3871,7 +3886,7 @@ fn arguments(
     // One entry per argument register: the value before the call, absent
     // when an earlier call or an unmodeled instruction left it unknown on
     // some path.
-    let state: Vec<Option<(&Arg, Held)>> = registers
+    let mut state: Vec<Option<(&Arg, Held)>> = registers
         .iter()
         .map(|root| {
             let var = register(function, root)?;
@@ -3883,7 +3898,77 @@ fn arguments(
             (held != Held::Unknown).then_some((arg, held))
         })
         .collect();
+    // On an indirect call with no prototype, scratch registers holding the
+    // call target address (or the vtable / descriptor pointer loaded solely to
+    // compute that target) are not call arguments. Truncate contiguous
+    // heuristic register arguments before the first target-chain slot.
+    let mut indirect_target_cap = state.len();
+    if prototype.is_none()
+        && let Target::Indirect { value: target_val } = site.target
+    {
+        let mut chain: smallvec::SmallVec<[ValueId; 16]> = smallvec::SmallVec::new();
+        let mut work: smallvec::SmallVec<[(ValueId, u8); 16]> =
+            smallvec::smallvec![(target_val, 0u8)];
+        while let Some((vid, depth)) = work.pop() {
+            if chain.contains(&vid) || depth > 5 || chain.len() >= 16 {
+                continue;
+            }
+            chain.push(vid);
+            match &function.value(vid).op {
+                Op::Load { addr, .. } => work.push((*addr, depth + 1)),
+                Op::Bin(
+                    BinaryOp::Add | BinaryOp::Subtract | BinaryOp::And | BinaryOp::Or,
+                    a,
+                    b,
+                ) => {
+                    if !matches!(function.value(*a).op, Op::Const(_)) {
+                        work.push((*a, depth + 1));
+                    }
+                    if !matches!(function.value(*b).op, Op::Const(_)) {
+                        work.push((*b, depth + 1));
+                    }
+                }
+                Op::Ext { v, .. } | Op::Extract { v, .. } => {
+                    work.push((*v, depth + 1));
+                }
+                Op::Intrinsic { name, args }
+                    if matches!(
+                        function.intrinsics.get(*name as usize),
+                        Some(super::hir::IntrinsicDef::Value {
+                            op: super::hir::ValueOp::ByteSwap { .. },
+                        })
+                    ) =>
+                {
+                    if let Some(&inner) = args.first() {
+                        work.push((inner, depth + 1));
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Only treat intermediate values as target-only if they are NOT `this`
+        // (slot 0) or a `LiveIn` parameter; slot 0 is commonly both `this` and
+        // the base from which the vtable pointer is loaded.
+        for (idx, entry) in state.iter().enumerate().skip(1) {
+            if let Some((arg, Held::Set)) = entry
+                && chain.contains(&arg.value)
+                && !matches!(function.value(arg.value).op, Op::LiveIn(_))
+            {
+                indirect_target_cap = idx;
+                break;
+            }
+        }
+        for slot in &mut state[indirect_target_cap..] {
+            *slot = None;
+        }
+    }
     let floats = float_arguments(function, site, convention, &state);
+    let gpr_mask = match site.target {
+        Target::Direct { address } if prototype.is_some_and(|p| !p.variadic) => {
+            callees.parameter_gpr_mask(&Callee::Address(address))
+        }
+        _ => None,
+    };
     let (count, source) = match prototype {
         Some(prototype) if !prototype.variadic => {
             (usize::from(prototype.parameters), Source::Prototype)
@@ -3956,6 +4041,12 @@ fn arguments(
     }
     let mut args = Vec::new();
     for (index, arg) in state.iter().take(count).enumerate() {
+        if let Some(mask) = gpr_mask
+            && index < 16
+            && (mask & (1u16 << index)) == 0
+        {
+            continue;
+        }
         // The position's XMM register holds the argument.
         if let Some((float, value, lane, uncertain)) = floats.get(index).copied().flatten() {
             let ArgLoc::Register(var) = float.loc;
@@ -4750,6 +4841,79 @@ fn sysv_float_arguments(
 }
 
 /// The System V AMD64 vector argument registers.
+fn ppc64_float_arguments(
+    function: &Function,
+    site: &CallSite,
+    callees: &dyn CalleeSource,
+    prototype: Option<Prototype>,
+    args: &mut Vec<RecoveredArg>,
+) {
+    let Some(convention) = site.convention else {
+        return;
+    };
+    if !matches!(
+        convention,
+        CallConvention::Ppc64ElfV1 | CallConvention::Ppc64ElfV2 | CallConvention::CellPpuIlp32
+    ) {
+        return;
+    }
+    let known_mask = match site.target {
+        Target::Direct { address } => callees.float_argument_reads(address, convention),
+        _ => None,
+    };
+    let listed: Vec<Option<&Arg>> = super::ssa_build::PPC64_FLOAT_ARGUMENTS
+        .iter()
+        .map(|root| {
+            let var = register(function, root)?;
+            site.args
+                .iter()
+                .find(|arg| arg.loc == ArgLoc::Register(var))
+        })
+        .collect();
+    if let Some(mask) = known_mask {
+        if mask == 0 && prototype.is_some_and(|p| !p.variadic) {
+            return;
+        }
+        for (index, entry) in listed.iter().enumerate() {
+            if mask & (1u8 << index) == 0 {
+                continue;
+            }
+            let Some(arg) = entry else { continue };
+            let ArgLoc::Register(var) = arg.loc;
+            args.push(RecoveredArg {
+                place: ArgPlace::Register(var),
+                value: arg.value,
+                confidence: if prototype.is_some() {
+                    Confidence::High
+                } else {
+                    Confidence::Medium
+                },
+                float: Some(FloatLane::Double),
+            });
+        }
+        return;
+    }
+    // Heuristic fallback when no callee float summary exists: emit any
+    // contiguous `ppc_f1..ppc_f8` explicitly set by the caller before the call.
+    let last_set = listed
+        .iter()
+        .rposition(|entry| entry.is_some_and(|arg| held(function, arg) == Held::Set));
+    let Some(last) = last_set else { return };
+    for entry in listed.iter().take(last + 1) {
+        let Some(arg) = entry else { break };
+        if held(function, arg) == Held::Unknown {
+            break;
+        }
+        let ArgLoc::Register(var) = arg.loc;
+        args.push(RecoveredArg {
+            place: ArgPlace::Register(var),
+            value: arg.value,
+            confidence: Confidence::Medium,
+            float: Some(FloatLane::Double),
+        });
+    }
+}
+
 pub(crate) const SYSV_VECTOR_ARGUMENTS: [&str; 8] = [
     "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
 ];
@@ -5116,6 +5280,7 @@ fn describe(
                 &mut arity,
                 &mut unplaced_sysv_slots,
             );
+            ppc64_float_arguments(function, site, callees, prototype, &mut args);
         }
         (args, arity)
     };
@@ -5208,8 +5373,26 @@ fn describe(
             || (!tail && unplaced_sysv_slots != 0)
             || i386::incomplete(site.convention, args.len())
             || match arity {
-                Source::Prototype => prototype
-                    .is_some_and(|prototype| args.len() < usize::from(prototype.parameters)),
+                Source::Prototype => prototype.is_some_and(|prototype| {
+                    let expected = match site.target {
+                        Target::Direct { address } if !prototype.variadic => {
+                            if let Some(mask) =
+                                callees.parameter_gpr_mask(&Callee::Address(address))
+                                && usize::from(prototype.parameters) <= 8
+                            {
+                                let fcount = site
+                                    .convention
+                                    .and_then(|c| callees.float_argument_reads(address, c))
+                                    .map_or(0, |m| m.count_ones() as usize);
+                                (mask.count_ones() as usize) + fcount
+                            } else {
+                                usize::from(prototype.parameters)
+                            }
+                        }
+                        _ => usize::from(prototype.parameters),
+                    };
+                    args.len() < expected
+                }),
                 Source::Summary if contract_arg.is_some() || objc_arc.is_some() => args.is_empty(),
                 _ => false,
             });

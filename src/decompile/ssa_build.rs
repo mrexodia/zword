@@ -183,17 +183,23 @@ static NO_FLOAT_SITES: FloatSites = FloatSites::NONE;
 /// XMM0 to XMM3, the floating-point argument registers of the Microsoft
 /// x64 convention, by argument position.
 pub(crate) const MICROSOFT_X64_FLOAT_ARGUMENTS: [&str; 4] = ["xmm0", "xmm1", "xmm2", "xmm3"];
+pub(crate) const PPC64_FLOAT_ARGUMENTS: [&str; 8] = [
+    "ppc_f1", "ppc_f2", "ppc_f3", "ppc_f4", "ppc_f5", "ppc_f6", "ppc_f7", "ppc_f8",
+];
 
-/// The XMM argument registers a call under `convention` may list
-/// (`FloatSites`): Microsoft x64's by position (semantic row 74), and
-/// System V AMD64's by class, which only the floats-and-saves layer's sites
-/// name at a call (`calls::sysv_float_arguments`).
+/// The floating-point argument registers a call under `convention` may list
+/// (`FloatSites`): Microsoft x64's by position (semantic row 74), System V
+/// AMD64's by class (`calls::sysv_float_arguments`), and PowerPC64/Cell PPU's
+/// `ppc_f1..ppc_f8`.
 pub(crate) fn float_argument_registers(
     convention: CallConvention,
 ) -> Option<&'static [&'static str]> {
     match convention {
         CallConvention::MicrosoftX64 => Some(&MICROSOFT_X64_FLOAT_ARGUMENTS),
         CallConvention::SysvAmd64 => Some(&super::calls::SYSV_VECTOR_ARGUMENTS),
+        CallConvention::Ppc64ElfV1 | CallConvention::Ppc64ElfV2 | CallConvention::CellPpuIlp32 => {
+            Some(&PPC64_FLOAT_ARGUMENTS)
+        }
         _ => None,
     }
 }
@@ -4888,6 +4894,13 @@ impl<'a> Builder<'a> {
                 {
                     result.push((RetLoc::Vector(var), var));
                 }
+                // PowerPC64 / Cell PPU returns scalar floats and doubles in `ppc_f1`.
+                if kind == ReturnKind::Register
+                    && let Some(var) = lookup("ppc_f1")
+                    && !result.iter().any(|(_, seen)| *seen == var)
+                {
+                    result.push((RetLoc::Vector(var), var));
+                }
                 if let Some(var) = memory {
                     result.push((RetLoc::Memory(var), var));
                 }
@@ -6297,10 +6310,25 @@ impl Sink for Builder<'_> {
             ),
             _ => (0, 0),
         };
+        let is_ppc64_float = matches!(
+            convention,
+            CallConvention::CellPpuIlp32 | CallConvention::Ppc64ElfV1 | CallConvention::Ppc64ElfV2
+        );
+        let ppc_float_mask: u8 = if is_ppc64_float {
+            let mut m = float_arguments;
+            for (index, root) in float_registers.iter().enumerate() {
+                if self.vars.registers.contains_key(*root) {
+                    m |= 1u8 << index;
+                }
+            }
+            m
+        } else {
+            float_arguments
+        };
         let float = float_registers
             .iter()
             .enumerate()
-            .filter(|(index, _)| float_arguments & (1 << index) != 0)
+            .filter(|(index, _)| ppc_float_mask & (1 << index) != 0)
             .map(|(_, root)| root);
         // At most one argument per register looked at.
         let mut args = Vec::with_capacity(

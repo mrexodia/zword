@@ -926,7 +926,8 @@ pub static CELL_PPU_ILP32: AbiModel = AbiModel {
     int_ret: &["ppc_r3"],
     preserved: CELL_PPU_PRESERVED,
     extra_inputs: &[],
-    stack_arg_base: 112,
+    // 48-byte linkage area; `power_stack_base` adds `shadow` (64) to yield 0x70 = 112.
+    stack_arg_base: 48,
     ..PPC64_ELFV2
 };
 

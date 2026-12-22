@@ -927,7 +927,7 @@ pub struct CalleeNames {
     power_got: Option<(u64, Vec<u8>)>,
     /// Debug-info callee prototypes keyed by function entry address:
     /// `(int_param_slots, variadic, returns_void)`.
-    dwarf_prototypes: InputMap<u64, (u8, bool, bool)>,
+    dwarf_prototypes: InputMap<u64, CalleeSummary>,
     /// Import slots of data objects (ELF `STT_OBJECT` imports): the slot
     /// holds the variable's address, so a call through the pointer the
     /// variable holds is a call through the variable.
@@ -3175,7 +3175,7 @@ impl CalleeNames {
         let positional_slots =
             cell_ppu || abi.name.starts_with("ppc64") || abi.name.starts_with("win64");
 
-        let mut rows: Vec<(u64, (u8, bool, bool))> = Vec::with_capacity(debug.functions.len());
+        let mut rows: Vec<(u64, CalleeSummary)> = Vec::with_capacity(debug.functions.len());
         for func in &debug.functions {
             if func.low == 0 {
                 continue;
@@ -3193,14 +3193,29 @@ impl CalleeNames {
                 );
             let hidden_ret = returns_agg || snc_sret_trap;
             let mut slots: usize = usize::from(hidden_ret);
+            let mut gpr_mask: u16 = if hidden_ret { 1 } else { 0 };
+            let mut float_count: usize = 0;
             for param in &func.params {
-                if let Location::Register { name: reg } = &param.location
-                    && let Some(rest) = reg.strip_prefix('r')
-                    && let Ok(n) = rest.parse::<usize>()
-                    && (3..=10).contains(&n)
-                {
-                    slots = slots.max((n - 3) + 1);
-                    continue;
+                if let Location::Register { name: reg } = &param.location {
+                    if let Some(rest) = reg.strip_prefix('r')
+                        && let Ok(n) = rest.parse::<usize>()
+                        && (3..=10).contains(&n)
+                    {
+                        let idx = n - 3;
+                        gpr_mask |= 1u16 << idx;
+                        slots = slots.max(idx + 1);
+                        continue;
+                    }
+                    if let Some(rest) = reg.strip_prefix('f')
+                        && let Ok(n) = rest.parse::<usize>()
+                        && (1..=8).contains(&n)
+                    {
+                        float_count = float_count.max(n);
+                        if positional_slots {
+                            slots += 1;
+                        }
+                        continue;
+                    }
                 }
                 let resolved = resolve_ty(&param.ty, &defs, 0);
                 if is_vec16(resolved, &defs) {
@@ -3212,7 +3227,13 @@ impl CalleeNames {
                     }
                 } else if is_agg(resolved, &defs) {
                     let sz = agg_size(resolved, &defs).unwrap_or(8);
-                    slots += (sz as usize).max(1).div_ceil(8);
+                    let cnt = (sz as usize).max(1).div_ceil(8);
+                    for k in 0..cnt {
+                        if slots + k < 8 {
+                            gpr_mask |= 1u16 << (slots + k);
+                        }
+                    }
+                    slots += cnt;
                 } else if matches!(
                     resolved,
                     Ty::Base {
@@ -3220,13 +3241,22 @@ impl CalleeNames {
                         ..
                     }
                 ) {
+                    float_count = (float_count + 1).min(8);
                     if positional_slots {
                         slots += 1;
                     }
                 } else {
+                    if slots < 8 {
+                        gpr_mask |= 1u16 << slots;
+                    }
                     slots += 1;
                 }
             }
+            let float_mask = if float_count >= 8 {
+                0xff
+            } else {
+                (1u8 << float_count).wrapping_sub(1)
+            };
             let is_void = !hidden_ret
                 && matches!(
                     func.signature.ret.as_ref().map(|r| resolve_ty(r, &defs, 0)),
@@ -3234,10 +3264,130 @@ impl CalleeNames {
                 );
             rows.push((
                 func.low,
-                (slots.min(32) as u8, func.signature.variadic, is_void),
+                CalleeSummary {
+                    parameters: slots.min(32) as u8,
+                    gpr_mask,
+                    float_mask,
+                    variadic: func.signature.variadic,
+                    returns_void: is_void,
+                    known_void: Some(is_void),
+                    from_dwarf: true,
+                },
             ));
         }
         self.dwarf_prototypes = rows.into_iter().collect();
+    }
+
+    /// Populate interprocedural callee summaries (`gpr_mask`, `float_mask`,
+    /// `returns_void`) directly from analyzed PowerPC64 / Cell PPU graphs with
+    /// zero debug information. Preserves any DWARF prototypes already set.
+    ///
+    /// - **Caller-side return-use check:** walks every direct `bl target`
+    ///   instruction across `graphs`; if a callee has at least one direct
+    ///   caller and *no* caller reads `r3` or `f1` before overwriting it, the
+    ///   callee is marked `returns_void = true`.
+    /// - **Callee-side parameter reads:** lifts each callee's entry block
+    ///   sequence to record which `ppc_r3..ppc_r10` and `ppc_f1..ppc_f8`
+    ///   registers are read before written.
+    pub fn infer_stripped_summaries(&mut self, graphs: &[(u64, crate::analysis::FunctionGraph)]) {
+        use std::collections::HashMap;
+
+        // Pass 1: Scan direct `bl target` call sites across all graphs to see
+        // whether any caller reads `r3` or `f1` after returning from `target`.
+        // Map: callee_addr -> (call_count, any_reads_r3, any_reads_f1)
+        let mut caller_uses: HashMap<u64, (u32, bool, bool)> = HashMap::with_capacity(graphs.len());
+
+        for (_, graph) in graphs {
+            let block_by_start: HashMap<u64, usize> = graph
+                .blocks
+                .iter()
+                .enumerate()
+                .map(|(idx, b)| (b.start, idx))
+                .collect();
+
+            for (b_idx, block) in graph.blocks.iter().enumerate() {
+                for (i_idx, rec) in block.instructions.iter().enumerate() {
+                    if rec.flow != "call" || rec.size != 4 || rec.bytes.byte_len() != 4 {
+                        continue;
+                    }
+                    let mut raw = [0u8; 4];
+                    if crate::ir::decode_hex_into(&rec.bytes, &mut raw) != Some(4) {
+                        continue;
+                    }
+                    let word = u32::from_be_bytes(raw);
+                    if (word >> 26) != 18 || (word & 1) == 0 {
+                        continue;
+                    }
+                    let li = (((word & 0x03ff_fffc) as i32) << 6) >> 6;
+                    let target = if (word & 2) != 0 {
+                        (li as i64) as u64
+                    } else {
+                        rec.address.wrapping_add_signed(li as i64)
+                    };
+                    if self.power_save_millicode.contains_key(&target) {
+                        continue;
+                    }
+                    let (reads_r3, reads_f1) =
+                        ppc_caller_reads_return(graph, &block_by_start, b_idx, i_idx + 1);
+                    let entry = caller_uses.entry(target).or_insert((0, false, false));
+                    entry.0 = entry.0.saturating_add(1);
+                    entry.1 |= reads_r3;
+                    entry.2 |= reads_f1;
+                }
+            }
+        }
+
+        // Pass 2: Callee-side local entry reads of `r3..r10` and `f1..f8`.
+        // Note: We keep existing DWARF prototypes untouched.
+        let mut inferred: Vec<(u64, CalleeSummary)> = Vec::with_capacity(graphs.len());
+        for (addr, graph) in graphs {
+            if self.dwarf_prototypes.contains_key(addr) {
+                continue;
+            }
+            let Some((gpr_mask, float_mask, is_tail_forwarder)) =
+                ppc_callee_param_reads(graph, &self.power_save_millicode)
+            else {
+                continue;
+            };
+            let caller_info = caller_uses.get(addr).copied();
+            let returns_void = match caller_info {
+                Some((cnt, reads_r3, reads_f1)) if cnt >= 1 => !reads_r3 && !reads_f1,
+                _ => false,
+            };
+            // Only assert `known_void = Some(false)` if callers actually observed
+            // a return value; otherwise leave `known_void` as `None` unless proven void.
+            let known_void = match caller_info {
+                Some((cnt, reads_r3, reads_f1)) if cnt >= 1 => Some(!reads_r3 && !reads_f1),
+                _ => None,
+            };
+            // If a function immediately tail-branches to another function or
+            // reads nothing while calling unknown callees, don't force `parameters = 0`
+            // unless we actually observed reads or a leaf body.
+            let parameters = if gpr_mask != 0 {
+                (16 - gpr_mask.leading_zeros()) as u8
+            } else {
+                0
+            };
+            if is_tail_forwarder && parameters == 0 && float_mask == 0 && known_void.is_none() {
+                continue;
+            }
+            inferred.push((
+                *addr,
+                CalleeSummary {
+                    parameters,
+                    gpr_mask,
+                    float_mask,
+                    variadic: false,
+                    returns_void,
+                    known_void,
+                    from_dwarf: false,
+                },
+            ));
+        }
+
+        for (addr, summary) in inferred {
+            self.dwarf_prototypes.entry(addr).or_insert(summary);
+        }
     }
 
     /// The name of the function or stub that starts at `address`, and where
@@ -3664,6 +3814,460 @@ impl std::fmt::Debug for DyldView {
     }
 }
 
+/// Compact per-callee ABI summary populated either from DWARF debug info
+/// (`CalleeNames::set_dwarf_prototypes`) or from interprocedural binary
+/// analysis (`CalleeNames::infer_stripped_summaries`).
+#[derive(Debug, Clone, Copy)]
+struct CalleeSummary {
+    parameters: u8,
+    gpr_mask: u16,
+    float_mask: u8,
+    variadic: bool,
+    returns_void: bool,
+    known_void: Option<bool>,
+    #[allow(dead_code)]
+    from_dwarf: bool,
+}
+
+/// Fast PowerPC64 big-endian machine-word register read/write summary.
+/// Returns `(gpr_read, gpr_write, fpr_read, fpr_write)` as 32-bit masks.
+fn ppc_word_regs(word: u32) -> (u32, u32, u32, u32) {
+    let op = word >> 26;
+    let rt = ((word >> 21) & 31) as usize;
+    let ra = ((word >> 16) & 31) as usize;
+    let rb = ((word >> 11) & 31) as usize;
+    let rc = ((word >> 6) & 31) as usize;
+    let bit = |r: usize| 1u32 << r;
+    let nz = |r: usize| if r == 0 { 0 } else { 1u32 << r };
+
+    match op {
+        // addi / addis
+        14 | 15 => (nz(ra), bit(rt), 0, 0),
+        // mulli / subfic / addic / addic.
+        7 | 8 | 12 | 13 => (bit(ra), bit(rt), 0, 0),
+        // cmpli / cmpi
+        10 | 11 => (bit(ra), 0, 0, 0),
+        // twi / tdi
+        2 | 3 => (bit(ra), 0, 0, 0),
+        // ori / oris / xori / xoris / andi. / andis.
+        24..=29 => {
+            // `ori 0, 0, 0` is `nop`
+            if word == 0x6000_0000 {
+                (0, 0, 0, 0)
+            } else {
+                (bit(rt), bit(ra), 0, 0)
+            }
+        }
+        // rlwimi (reads rs + ra, writes ra)
+        20 => (bit(rt) | bit(ra), bit(ra), 0, 0),
+        // rlwinm
+        21 => (bit(rt), bit(ra), 0, 0),
+        // rlwnm
+        23 => (bit(rt) | bit(rb), bit(ra), 0, 0),
+        // rld* (op 30)
+        30 => {
+            let xo3 = (word >> 2) & 7;
+            let reads = match xo3 {
+                3 => bit(rt) | bit(ra), // rldimi
+                4 => bit(rt) | bit(rb), // rldcl / rldcr
+                _ => bit(rt),
+            };
+            (reads, bit(ra), 0, 0)
+        }
+        // Integer D-form loads: lwz/lbz/lhz/lha
+        32 | 34 | 40 | 42 => (nz(ra), bit(rt), 0, 0),
+        // Integer D-form update loads: lwzu/lbzu/lhzu/lhau
+        33 | 35 | 41 | 43 => (nz(ra), bit(rt) | nz(ra), 0, 0),
+        // DS-form loads: ld / ldu / lwa
+        58 => {
+            let ds = word & 3;
+            let writes = if ds == 1 { bit(rt) | nz(ra) } else { bit(rt) };
+            (nz(ra), writes, 0, 0)
+        }
+        // Integer D-form stores: stw/stb/sth/stmw
+        36 | 38 | 44 | 47 => (bit(rt) | nz(ra), 0, 0, 0),
+        // Integer D-form update stores: stwu/stbu/sthu
+        37 | 39 | 45 => (bit(rt) | nz(ra), nz(ra), 0, 0),
+        // DS-form stores: std / stdu
+        62 => {
+            let ds = word & 3;
+            let writes = if ds == 1 { nz(ra) } else { 0 };
+            (bit(rt) | nz(ra), writes, 0, 0)
+        }
+        // lmw
+        46 => {
+            let mut w = 0u32;
+            for r in rt..32 {
+                w |= bit(r);
+            }
+            (nz(ra), w, 0, 0)
+        }
+        // Float D-form loads: lfs/lfd
+        48 | 50 => (nz(ra), 0, 0, bit(rt)),
+        // Float D-form update loads: lfsu/lfdu
+        49 | 51 => (nz(ra), nz(ra), 0, bit(rt)),
+        // Float D-form stores: stfs/stfd
+        52 | 54 => (nz(ra), 0, bit(rt), 0),
+        // Float D-form update stores: stfsu/stfdu
+        53 | 55 => (nz(ra), nz(ra), bit(rt), 0),
+        // Single/double FP arithmetic (op 59 / op 63)
+        59 | 63 => {
+            let xo5 = (word >> 1) & 0x1f;
+            let xo10 = (word >> 1) & 0x3ff;
+            match xo5 {
+                // fmadd/fmsub/fnmadd/fnmsub/fsel
+                23 | 28..=31 => (0, 0, bit(ra) | bit(rb) | bit(rc), bit(rt)),
+                // fmul[s]
+                25 => (0, 0, bit(ra) | bit(rc), bit(rt)),
+                // fdiv/fsub/fadd
+                18 | 20 | 21 => (0, 0, bit(ra) | bit(rb), bit(rt)),
+                // fsqrt/fres/frsqrte
+                22 | 24 | 26 => (0, 0, bit(rb), bit(rt)),
+                _ => match xo10 {
+                    // fcmpu / fcmpo
+                    0 | 32 => (0, 0, bit(ra) | bit(rb), 0),
+                    // frsp/fctiw/fctiwz/fctid/fctidz/fcfid/fmr/fneg/fabs/fnabs
+                    12 | 14 | 15 | 40 | 72 | 136 | 264 | 814 | 815 | 846 => {
+                        (0, 0, bit(rb), bit(rt))
+                    }
+                    // mffs
+                    583 => (0, 0, 0, bit(rt)),
+                    // mtfsf
+                    711 => (0, 0, bit(rb), 0),
+                    _ => (0, 0, 0, 0),
+                },
+            }
+        }
+        // Extended op 31
+        31 => {
+            let xo = (word >> 1) & 0x3ff;
+            match xo {
+                // cmp / cmpl
+                0 | 32 => (bit(ra) | bit(rb), 0, 0, 0),
+                // tw / td
+                4 | 68 => (bit(ra) | bit(rb), 0, 0, 0),
+                // mfcr / mfocrf
+                19 => (0, bit(rt), 0, 0),
+                // mtcrf / mtocrf / mtspr
+                144 | 467 => (bit(rt), 0, 0, 0),
+                // mfspr / mftb
+                339 | 371 => (0, bit(rt), 0, 0),
+                // Indexed integer loads: lwarx, lwzx, ldx, lbzx, lhzx, lhax, lwax, ldarx, lwbrx, lhbrx
+                20 | 21 | 23 | 84 | 87 | 279 | 341 | 343 | 534 | 790 => {
+                    (nz(ra) | bit(rb), bit(rt), 0, 0)
+                }
+                // Indexed integer update loads
+                53 | 55 | 119 | 311 | 373 | 375 => (nz(ra) | bit(rb), bit(rt) | nz(ra), 0, 0),
+                // Indexed integer stores: stwx, stdx, stbx, sthx, stwcx., stdcx., stwbrx, sthbrx
+                149 | 150 | 151 | 214 | 215 | 407 | 662 | 918 => {
+                    (bit(rt) | nz(ra) | bit(rb), 0, 0, 0)
+                }
+                // Indexed integer update stores
+                181 | 183 | 247 | 439 => (bit(rt) | nz(ra) | bit(rb), nz(ra), 0, 0),
+                // Indexed float loads: lfsx, lfdx
+                535 | 599 => (nz(ra) | bit(rb), 0, 0, bit(rt)),
+                // Indexed float update loads: lfsux, lfdux
+                567 | 631 => (nz(ra) | bit(rb), nz(ra), 0, bit(rt)),
+                // Indexed float stores: stfsx, stfdx, stfiwx
+                663 | 727 | 983 => (nz(ra) | bit(rb), 0, bit(rt), 0),
+                // Indexed float update stores: stfsux, stfdux
+                695 | 759 => (nz(ra) | bit(rb), nz(ra), bit(rt), 0),
+                // VMX indexed memory & lvsl/lvsr/cache/stream hints: read ra (nz) + rb
+                6 | 7 | 38 | 39 | 71 | 103 | 135 | 167 | 199 | 231 | 342 | 359 | 374 | 519
+                | 551 | 647 | 679 | 775 | 807 | 822 | 903 | 935 | 1014 | 86 | 246 | 278 | 54
+                | 982 => (nz(ra) | bit(rb), 0, 0, 0),
+                // Unary RS->RA logical/shift/ext/clz: cntlzw, cntlzd, extsb, extsh, extsw, srawi, sradi
+                26 | 58 | 824 | 826 | 827 | 922 | 954 | 986 => (bit(rt), bit(ra), 0, 0),
+                // Binary RS,RB->RA logical/shift: and, andc, nor, eqv, xor, orc, or, nand, slw, sld, srw, srd, sraw, srad
+                24 | 27 | 28 | 60 | 124 | 284 | 316 | 412 | 444 | 476 | 536 | 539 | 792 | 794 => {
+                    // `or rA, rS, rS` with rA == rS is an SMT/nop hint (`or 1,1,1`, etc.)
+                    if xo == 444 && rt == rb && rt == ra {
+                        (0, 0, 0, 0)
+                    } else {
+                        (bit(rt) | bit(rb), bit(ra), 0, 0)
+                    }
+                }
+                // Unary RA->RT arithmetic: neg, subfze, subfme, addze, addme
+                104 | 200 | 202 | 232 | 234 | 616 | 712 | 714 | 744 | 746 => {
+                    (bit(ra), bit(rt), 0, 0)
+                }
+                // Binary RA,RB->RT arithmetic: subfc, addc, mulhwu, subf, mulhw, add, mulhd, mulhdu, mulld, mullw, divdu, divwu, divd, divw, subfe, adde
+                8 | 10 | 11 | 40 | 73 | 75 | 136 | 138 | 233 | 235 | 266 | 457 | 459 | 489
+                | 491 | 520 | 522 | 552 | 648 | 650 | 745 | 747 | 778 | 969 | 971 | 1001 | 1003 => {
+                    (bit(ra) | bit(rb), bit(rt), 0, 0)
+                }
+                _ => (0, 0, 0, 0),
+            }
+        }
+        _ => (0, 0, 0, 0),
+    }
+}
+
+/// Walk forward from instruction `(block_idx, start_insn)` right after a direct
+/// `bl target` to test whether the caller may read `r3` or `f1` before killing it.
+fn ppc_caller_reads_return(
+    graph: &crate::analysis::FunctionGraph,
+    block_by_start: &HashMap<u64, usize>,
+    start_block: usize,
+    start_insn: usize,
+) -> (bool, bool) {
+    let mut reads_r3 = false;
+    let mut reads_f1 = false;
+    // Stack item: (block_idx, insn_idx, r3_alive, f1_alive, steps)
+    let mut stack: Vec<(usize, usize, bool, bool, u8)> =
+        vec![(start_block, start_insn, true, true, 0)];
+    let mut visited: HashMap<usize, u8> = HashMap::new();
+
+    while let Some((b_idx, i_start, mut r3_live, mut f1_live, mut steps)) = stack.pop() {
+        if !r3_live && !f1_live {
+            continue;
+        }
+        if reads_r3 && reads_f1 {
+            break;
+        }
+        let Some(block) = graph.blocks.get(b_idx) else {
+            continue;
+        };
+        for rec in block.instructions.iter().skip(i_start) {
+            if steps >= 40 {
+                // Bounded walk reached limit without killing live return reg: stay conservative.
+                reads_r3 |= r3_live;
+                reads_f1 |= f1_live;
+                r3_live = false;
+                f1_live = false;
+                break;
+            }
+            steps += 1;
+            if rec.size != 4 || rec.bytes.byte_len() != 4 {
+                reads_r3 |= r3_live;
+                reads_f1 |= f1_live;
+                r3_live = false;
+                f1_live = false;
+                break;
+            }
+            let mut raw = [0u8; 4];
+            if crate::ir::decode_hex_into(&rec.bytes, &mut raw) != Some(4) {
+                reads_r3 |= r3_live;
+                reads_f1 |= f1_live;
+                r3_live = false;
+                f1_live = false;
+                break;
+            }
+            let word = u32::from_be_bytes(raw);
+            let op = word >> 26;
+            // Branch / call / return / trap instructions
+            if op == 18 {
+                if (word & 1) != 0 {
+                    // Another `bl`: may pass r3/f1 as arg unless already killed; conservatively mark read, then kill.
+                    reads_r3 |= r3_live;
+                    reads_f1 |= f1_live;
+                    r3_live = false;
+                    f1_live = false;
+                    break;
+                } else {
+                    // Unconditional `b`: if it leaves the function (tail call), conservatively keep live return read.
+                    if rec.successors.is_empty()
+                        || !rec
+                            .successors
+                            .iter()
+                            .any(|s| block_by_start.contains_key(s))
+                    {
+                        reads_r3 |= r3_live;
+                        reads_f1 |= f1_live;
+                        r3_live = false;
+                        f1_live = false;
+                        break;
+                    }
+                    continue;
+                }
+            }
+            if op == 19 {
+                let xo = (word >> 1) & 0x3ff;
+                if xo == 16 || xo == 528 {
+                    // `blr`/`bctr`/`bctrl`: return or indirect call may consume live r3/f1.
+                    reads_r3 |= r3_live;
+                    reads_f1 |= f1_live;
+                    r3_live = false;
+                    f1_live = false;
+                    break;
+                }
+                continue;
+            }
+            if op == 17 {
+                // `sc` syscall reads r3 and clobbers r3.
+                reads_r3 |= r3_live;
+                r3_live = false;
+                continue;
+            }
+            let (gr, gw, fr, fw) = ppc_word_regs(word);
+            if r3_live {
+                if (gr & (1 << 3)) != 0 {
+                    reads_r3 = true;
+                    r3_live = false;
+                } else if (gw & (1 << 3)) != 0 {
+                    r3_live = false;
+                }
+            }
+            if f1_live {
+                if (fr & (1 << 1)) != 0 {
+                    reads_f1 = true;
+                    f1_live = false;
+                } else if (fw & (1 << 1)) != 0 {
+                    f1_live = false;
+                }
+            }
+            if !r3_live && !f1_live {
+                break;
+            }
+        }
+        if !r3_live && !f1_live {
+            continue;
+        }
+        if block.successors.is_empty() {
+            // Reached end of block without explicit terminator/return: stay conservative.
+            reads_r3 |= r3_live;
+            reads_f1 |= f1_live;
+            continue;
+        }
+        let state_bits = (u8::from(r3_live)) | (u8::from(f1_live) << 1);
+        for &succ in &block.successors {
+            let Some(&next_idx) = block_by_start.get(&succ) else {
+                reads_r3 |= r3_live;
+                reads_f1 |= f1_live;
+                continue;
+            };
+            let entry = visited.entry(next_idx).or_insert(0);
+            let fresh = state_bits & !*entry;
+            if fresh != 0 {
+                *entry |= fresh;
+                stack.push((next_idx, 0, (fresh & 1) != 0, (fresh & 2) != 0, steps));
+            }
+        }
+    }
+    (reads_r3, reads_f1)
+}
+
+/// Fast callee-side live-in parameter mask (`r3..r10` and `f1..f8`) computed
+/// from a PowerPC64 / Cell PPU `FunctionGraph` without debug info.
+/// Returns `Some((gpr_mask, float_mask, is_tail_forwarder))`.
+fn ppc_callee_param_reads(
+    graph: &crate::analysis::FunctionGraph,
+    save_millicode: &InputMap<u64, crate::power_ir::PowerSaveMillicode>,
+) -> Option<(u16, u8, bool)> {
+    if graph.blocks.is_empty() {
+        return None;
+    }
+    let block_by_start: HashMap<u64, usize> = graph
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(idx, b)| (b.start, idx))
+        .collect();
+    let entry_idx = *block_by_start.get(&graph.entry)?;
+
+    let mut gpr_live_in: u16 = 0; // bits 0..8 -> r3..r10
+    let mut fpr_live_in: u8 = 0; // bits 0..8 -> f1..f8
+    let mut is_tail_forwarder = false;
+
+    // DFS from entry tracking `(block_idx, gpr_written_mask_r3_r10, fpr_written_mask_f1_f8)`.
+    let mut work: Vec<(usize, u16, u8)> = vec![(entry_idx, 0, 0)];
+    let mut seen: HashMap<usize, u32> = HashMap::new();
+    let mut visited_blocks = 0usize;
+
+    while let Some((b_idx, mut g_killed, mut f_killed)) = work.pop() {
+        if visited_blocks >= 32 {
+            break;
+        }
+        visited_blocks += 1;
+        let Some(block) = graph.blocks.get(b_idx) else {
+            continue;
+        };
+        let mut stop = false;
+        for rec in &block.instructions {
+            if rec.size != 4 || rec.bytes.byte_len() != 4 {
+                stop = true;
+                break;
+            }
+            let mut raw = [0u8; 4];
+            if crate::ir::decode_hex_into(&rec.bytes, &mut raw) != Some(4) {
+                stop = true;
+                break;
+            }
+            let word = u32::from_be_bytes(raw);
+            let op = word >> 26;
+            if op == 18 {
+                let li = (((word & 0x03ff_fffc) as i32) << 6) >> 6;
+                let target = if (word & 2) != 0 {
+                    (li as i64) as u64
+                } else {
+                    rec.address.wrapping_add_signed(li as i64)
+                };
+                if (word & 1) != 0 {
+                    if save_millicode.contains_key(&target) {
+                        continue;
+                    }
+                    // Direct call kills all volatile arg regs after it (and may forward unknown args).
+                    if gpr_live_in == 0 && fpr_live_in == 0 {
+                        is_tail_forwarder = true;
+                    }
+                    stop = true;
+                    break;
+                } else if !block_by_start.contains_key(&target) {
+                    // External tail branch `b target`: forwards caller args.
+                    is_tail_forwarder = true;
+                    stop = true;
+                    break;
+                }
+                continue;
+            }
+            if op == 19 {
+                let xo = (word >> 1) & 0x3ff;
+                if xo == 528 {
+                    // `bctr`/`bctrl` kills volatiles.
+                    if gpr_live_in == 0 && fpr_live_in == 0 {
+                        is_tail_forwarder = true;
+                    }
+                    stop = true;
+                    break;
+                }
+                continue;
+            }
+            if op == 17 {
+                // `sc` syscall
+                stop = true;
+                break;
+            }
+            let (gr, gw, fr, fw) = ppc_word_regs(word);
+            let g_r = ((gr >> 3) & 0xff) as u16;
+            let g_w = ((gw >> 3) & 0xff) as u16;
+            let f_r = ((fr >> 1) & 0xff) as u8;
+            let f_w = ((fw >> 1) & 0xff) as u8;
+            gpr_live_in |= g_r & !g_killed;
+            fpr_live_in |= f_r & !f_killed;
+            g_killed |= g_w;
+            f_killed |= f_w;
+            if g_killed == 0xff && f_killed == 0xff {
+                stop = true;
+                break;
+            }
+        }
+        if stop {
+            continue;
+        }
+        let state = (u32::from(g_killed) << 8) | u32::from(f_killed);
+        for &succ in &block.successors {
+            let Some(&next_idx) = block_by_start.get(&succ) else {
+                continue;
+            };
+            if seen.get(&next_idx) != Some(&state) {
+                seen.insert(next_idx, state);
+                work.push((next_idx, g_killed, f_killed));
+            }
+        }
+    }
+    Some((gpr_live_in, fpr_live_in, is_tail_forwarder))
+}
+
 /// The exact table name is an unaliased global ELF function export.
 pub(super) const EXACT_ELF_EXPORT: &str = "elf_function_export";
 
@@ -3909,9 +4513,31 @@ impl CalleeSource for CalleeNames {
         address: u64,
         convention: crate::ir::CallConvention,
     ) -> Option<u8> {
+        if let Some(summary) = self.dwarf_prototypes.get(&address) {
+            return Some(summary.float_mask);
+        }
         self.reads
             .as_ref()?
             .float_argument_reads(address, convention)
+    }
+
+    fn parameter_gpr_mask(&self, callee: &Callee<'_>) -> Option<u16> {
+        if let Callee::Address(address) = *callee
+            && let Some(summary) = self.dwarf_prototypes.get(&address)
+            && !summary.variadic
+        {
+            return Some(summary.gpr_mask);
+        }
+        None
+    }
+
+    fn known_returns_void(&self, callee: &Callee<'_>) -> Option<bool> {
+        if let Callee::Address(address) = *callee
+            && let Some(summary) = self.dwarf_prototypes.get(&address)
+        {
+            return summary.known_void;
+        }
+        None
     }
 
     fn saved_vector_registers(&self, entry: u64) -> Option<u16> {
@@ -4001,10 +4627,10 @@ impl CalleeSource for CalleeNames {
             // A routine a library rule identified has its library's
             // declaration: the parameter count the rule's routine declares.
             Callee::Address(address) => {
-                if let Some(&(parameters, variadic, _)) = self.dwarf_prototypes.get(&address) {
+                if let Some(summary) = self.dwarf_prototypes.get(&address) {
                     return Some(Prototype {
-                        parameters,
-                        variadic,
+                        parameters: summary.parameters,
+                        variadic: summary.variadic,
                         row: calls::DWARF_PROTO_ROW,
                     });
                 }
@@ -4030,9 +4656,9 @@ impl CalleeSource for CalleeNames {
 
     fn returns_void(&self, callee: &Callee<'_>) -> bool {
         if let Callee::Address(address) = *callee
-            && let Some(&(_, _, is_void)) = self.dwarf_prototypes.get(&address)
+            && let Some(summary) = self.dwarf_prototypes.get(&address)
         {
-            return is_void;
+            return summary.returns_void;
         }
         let entry = match *callee {
             Callee::Address(address) => self.functions.get(&address),

@@ -120,6 +120,10 @@ pub(crate) enum FloatConvention {
     /// register. Only the parameter list and the returns read it; this
     /// pass itself runs under rows 74 and 83 only.
     Aapcs32Vfp,
+    /// PowerPC64 ELFv1/ELFv2 and Cell PPU ILP32: `ppc_f1` returns; `ppc_f1` to
+    /// `ppc_f8` (first 8 of `f1..f13`) hold floating-point arguments while
+    /// advancing the positional GPR parameter slot counter.
+    Ppc64,
 }
 
 impl FloatConvention {
@@ -133,6 +137,9 @@ impl FloatConvention {
             CallConvention::GoInternalAmd64 => Some(Self::GoInternalAmd64),
             CallConvention::GoInternalArm64 => Some(Self::GoInternalArm64),
             CallConvention::Aapcs32Vfp => Some(Self::Aapcs32Vfp),
+            CallConvention::Ppc64ElfV1
+            | CallConvention::Ppc64ElfV2
+            | CallConvention::CellPpuIlp32 => Some(Self::Ppc64),
             _ => None,
         }
     }
@@ -150,6 +157,9 @@ impl FloatConvention {
             Self::Aapcs32Vfp => &[
                 "arm_d0", "arm_d1", "arm_d2", "arm_d3", "arm_d4", "arm_d5", "arm_d6", "arm_d7",
             ],
+            Self::Ppc64 => &[
+                "ppc_f1", "ppc_f2", "ppc_f3", "ppc_f4", "ppc_f5", "ppc_f6", "ppc_f7", "ppc_f8",
+            ],
         }
     }
 
@@ -159,6 +169,7 @@ impl FloatConvention {
             Self::MicrosoftX64 | Self::SysVAmd64 | Self::GoInternalAmd64 => "xmm0",
             Self::Aapcs64 | Self::GoInternalArm64 => "v0",
             Self::Aapcs32Vfp => "arm_d0",
+            Self::Ppc64 => "ppc_f1",
         }
     }
 
@@ -169,6 +180,7 @@ impl FloatConvention {
             Self::MicrosoftX64 | Self::SysVAmd64 | Self::GoInternalAmd64 => "rax",
             Self::Aapcs64 | Self::GoInternalArm64 => "x0",
             Self::Aapcs32Vfp => "arm_r0",
+            Self::Ppc64 => "ppc_r3",
         }
     }
 

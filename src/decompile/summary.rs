@@ -104,7 +104,13 @@ impl FunctionSummary {
         let Some(float) = self
             .convention
             .and_then(super::xmm_results::FloatConvention::of)
-            .filter(|float| *float != super::xmm_results::FloatConvention::MicrosoftX64)
+            .filter(|float| {
+                !matches!(
+                    *float,
+                    super::xmm_results::FloatConvention::MicrosoftX64
+                        | super::xmm_results::FloatConvention::Ppc64
+                )
+            })
         else {
             return false;
         };
@@ -597,6 +603,62 @@ pub fn summarize(
                 push_integer(&mut params, index);
             }
             integer_listed = count;
+        } else if float == Some(super::xmm_results::FloatConvention::Ppc64) {
+            // PowerPC64 ELFv1/ELFv2 and Cell PPU ILP32 assign floating-point
+            // parameters sequentially to f1..f13 while also advancing the
+            // positional GPR parameter slot counter r3..r10. Every unread GPR
+            // gap before the last read GPR can therefore be filled in order by
+            // the read f1..f8 registers, and any remaining floats follow after.
+            let float = float.expect("the PowerPC64 branch");
+            let floats: Vec<Option<VarId>> = float
+                .argument_registers()
+                .iter()
+                .map(|root| float_var(root, false))
+                .collect();
+            let float_count = floats
+                .iter()
+                .rposition(Option::is_some)
+                .map_or(0, |last| last + 1);
+            let mut next_float = 0usize;
+            for index in 0..integer_count {
+                let int_used = read[index].is_some_and(|(_, used)| used);
+                if !int_used && next_float < float_count {
+                    let root = float.argument_registers()[next_float];
+                    match floats[next_float] {
+                        Some(var) => params.push(Param {
+                            place: ParamPlace::Register(var),
+                            name: function.var_name(var),
+                            confidence: Confidence::Medium,
+                        }),
+                        None => params.push(Param {
+                            place: ParamPlace::Register(
+                                register(function, root).unwrap_or(VarId::MAX),
+                            ),
+                            name: (*root).to_owned(),
+                            confidence: Confidence::Low,
+                        }),
+                    }
+                    next_float += 1;
+                    continue;
+                }
+                push_integer(&mut params, index);
+            }
+            for index in next_float..float_count {
+                let root = float.argument_registers()[index];
+                match floats[index] {
+                    Some(var) => params.push(Param {
+                        place: ParamPlace::Register(var),
+                        name: function.var_name(var),
+                        confidence: Confidence::Medium,
+                    }),
+                    None => params.push(Param {
+                        place: ParamPlace::Register(register(function, root).unwrap_or(VarId::MAX)),
+                        name: (*root).to_owned(),
+                        confidence: Confidence::Low,
+                    }),
+                }
+            }
+            integer_listed = integer_count;
         } else {
             for index in 0..integer_count {
                 push_integer(&mut params, index);

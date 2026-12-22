@@ -1192,10 +1192,17 @@ impl Lifter {
             return self.prefixed(instruction, pc);
         }
         match word >> 26 {
-            2 | 3 if rt(word) != 31 => {
+            2 | 3 if rt(word) == 31 => {
+                // Unconditional trap immediate (`twi 31, ...` / `tdi 31, ...`).
+                return exact(vec![Effect::Aarch64Trap {
+                    trap: crate::ir::Aarch64TrapKind::Breakpoint,
+                    immediate: (word & 0xffff) as u16,
+                }]);
+            }
+            2 | 3 => {
                 // Conditional trap immediate (`twi`/`tdi`): on the non-trapping
                 // fallthrough path, architectural state is unchanged.
-                return partial(vec![Effect::Nop]);
+                return exact(vec![Effect::Nop]);
             }
             4 => return self.vmx(word, instruction),
             7 => {
@@ -2960,6 +2967,13 @@ impl Lifter {
                     write_loc(Self::cr_bit(2), constant(1, 1)),
                     write_loc(Self::cr_bit(3), read_loc(reg(SO, 0, 1))),
                 ]);
+            }
+            "tw" | "td" | "twu" | "trap" if rt(word) == 31 => {
+                // Unconditional trap (`tw 31, r0, r0` = 0x7fe00008, SNC assert / unreachable).
+                return exact(vec![Effect::Aarch64Trap {
+                    trap: crate::ir::Aarch64TrapKind::Breakpoint,
+                    immediate: 0,
+                }]);
             }
             "tw" | "td" | "twu" | "twlgt" | "twllt" | "tweq" | "twlge" | "twlle" | "twgt"
             | "twlt" | "twge" | "twle" | "twne" | "twlng" | "twnl" | "tdlgt" | "tdllt" | "tdeq"

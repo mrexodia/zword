@@ -556,7 +556,8 @@ fn returned_under(
         RetLoc::Vector(var)
             if (function.var_is(var, "xmm0")
                 || function.var_is(var, "v0")
-                || function.var_is(var, "arm_d0"))
+                || function.var_is(var, "arm_d0")
+                || function.var_is(var, "ppc_f1"))
                 && returned_value(function, var, value) =>
         {
             // The lane itself where the register holds it zero-extended;
@@ -752,6 +753,9 @@ fn vector_lane(
 ) -> Option<(ValueId, super::calls::FloatLane)> {
     if function.var_is(var, "arm_d0") {
         arm32_d0_lane(function, value, 0)
+    } else if function.var_is(var, "ppc_f1") {
+        // PowerPC scalar FPRs are 64-bit IEEE-754 double values in hardware.
+        Some((value, super::calls::FloatLane::Double))
     } else {
         super::calls::float_lane(function, value)
     }

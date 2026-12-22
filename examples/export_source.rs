@@ -430,7 +430,6 @@ fn main() {
     );
     let batch_types = zword::types::present::BatchContext::new(&ann_set);
     callees.set_dwarf_prototypes(&dinfo, &abi);
-    let callees = Arc::new(callees);
     let type_index_secs = t_type_index.elapsed().as_secs_f64();
     eprintln!(
         "[phase 1b] in-memory type index (abi={}): {:.2}s (entries={})",
@@ -636,6 +635,16 @@ fn main() {
         total_jts.load(Ordering::Relaxed),
         (total_funcs as f64) / analysis_secs.max(0.001)
     );
+
+    // Fill in stripped interprocedural summaries for the ~18k non-DWARF functions
+    // (CRT, middleware, SDK) while keeping DWARF prototypes authoritative.
+    let analyzed_pairs: Vec<(u64, zword::analysis::FunctionGraph)> = graphs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, g)| g.as_ref().map(|g| (jobs[i].address, g.clone())))
+        .collect();
+    callees.infer_stripped_summaries(&analyzed_pairs);
+    let callees = Arc::new(callees);
 
     // ------------------------------------------------------------------
     // Phase 3: Parallel Decompilation + Type Application (timed separately)
