@@ -1074,6 +1074,30 @@ fn op31(w: W) -> Option<Insn> {
                 if rt == 0 { b } else { b.i(i64::from(rt)) },
             ));
         }
+        342 | 374 if !rc => {
+            // AltiVec / Cell PPU data stream touch (`dst[t]` / `dstst[t]`).
+            let transient = (rt & 16) != 0;
+            let strm = rt & 3;
+            let name = match (xo, transient) {
+                (342, false) => "dst",
+                (342, true) => "dstt",
+                (374, false) => "dstst",
+                _ => "dststt",
+            };
+            return Some(insn(word, name, B::new().r(ra).r(rb).i(i64::from(strm))));
+        }
+        822 if !rc && ra == 0 && rb == 0 => {
+            // AltiVec / Cell PPU data stream stop (`dss` / `dssall`).
+            return Some(if (rt & 16) != 0 {
+                insn(word, "dssall", B::new())
+            } else {
+                insn(word, "dss", B::new().i(i64::from(rt & 3)))
+            });
+        }
+        310 | 438 if !rc => {
+            let name = if xo == 310 { "eciwx" } else { "ecowx" };
+            return Some(insn(word, name, B::new().r(rt).ra0(ra).r(rb)));
+        }
         598 if !rc => {
             let l = (word >> 21) & 3;
             if word & 0x0390_f800 != 0 {

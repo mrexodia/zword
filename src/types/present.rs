@@ -2062,6 +2062,74 @@ pub fn summary_kept(applied: &Applied, kept: usize) -> Value {
     summary
 }
 
+/// Struct, class, or union type (resolving through qualifiers and typedefs).
+fn is_aggregate(ty: &Ty, resolver: &dyn Resolver, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match ty {
+        Ty::Named {
+            kind: DefKind::Struct | DefKind::Union,
+            ..
+        } => true,
+        Ty::Qualified { ty, .. } => is_aggregate(ty, resolver, depth + 1),
+        Ty::Named {
+            kind: DefKind::Typedef,
+            name,
+        } => resolver
+            .lookup(DefKind::Typedef, name)
+            .and_then(|def| def.target)
+            .is_some_and(|target| is_aggregate(&target, resolver, depth + 1)),
+        _ => false,
+    }
+}
+
+/// 16-byte AltiVec / VMX vector type (as emitted for `DW_AT_GNU_vector`).
+fn is_ppc_vector(ty: &Ty, resolver: &dyn Resolver, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match ty {
+        Ty::Base { name, size: 16, .. } => name.starts_with("__vector"),
+        Ty::Qualified { ty, .. } => is_ppc_vector(ty, resolver, depth + 1),
+        Ty::Named {
+            kind: DefKind::Typedef,
+            name,
+        } => resolver
+            .lookup(DefKind::Typedef, name)
+            .and_then(|def| def.target)
+            .is_some_and(|target| is_ppc_vector(&target, resolver, depth + 1)),
+        _ => false,
+    }
+}
+
+/// PS3 Cell PPU rule: a struct whose sole member is a `float` or `double`
+/// passes in an FPR (while consuming one GPR save-area slot).
+fn is_single_float_struct(ty: &Ty, abi: &Abi, resolver: &dyn Resolver, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match ty {
+        Ty::Qualified { ty, .. } => is_single_float_struct(ty, abi, resolver, depth + 1),
+        Ty::Named {
+            kind: DefKind::Typedef,
+            name,
+        } => resolver
+            .lookup(DefKind::Typedef, name)
+            .and_then(|def| def.target)
+            .is_some_and(|target| is_single_float_struct(&target, abi, resolver, depth + 1)),
+        Ty::Named {
+            kind: DefKind::Struct,
+            name,
+        } => resolver.lookup(DefKind::Struct, name).is_some_and(|def| {
+            def.fields.len() == 1
+                && def.fields[0].bits.is_none()
+                && float_class(&def.fields[0].ty, abi, resolver, depth + 1)
+        }),
+        _ => false,
+    }
+}
+
 /// Floating-point scalar (including typedef'd/qualified float or double).
 fn float_class(ty: &Ty, abi: &Abi, resolver: &dyn Resolver, depth: usize) -> bool {
     if depth > 16 {
@@ -2246,28 +2314,93 @@ impl Context<'_> {
             self.abi.name.starts_with("cell-ppu") || self.abi.name.starts_with("ppc64");
         let positional =
             (self.abi.name.starts_with("win64") && !self.abi.name.contains("arm")) || ppc64_like;
+        let param_regs: Vec<Option<&str>> = value["param_regs"]
+            .as_array()
+            .map(|arr| arr.iter().map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+        let cell_ppu = self.abi.name.starts_with("cell-ppu");
+        let returns_aggregate = cell_ppu
+            && signature
+                .ret
+                .as_ref()
+                .is_some_and(|r| is_aggregate(r, &self.resolvers, 0));
+        let first_in_r4 =
+            cell_ppu && matches!(param_regs.first().copied().flatten(), Some("ppc_r4"));
         let mut next = 0;
         let mut next_float = 0;
+        let mut ppc_slot: usize = usize::from(returns_aggregate || first_in_r4);
         let mut entries: Vec<(String, Ty, Option<String>)> = Vec::new();
         for (index, (param, ty)) in signature.params.iter().enumerate() {
+            let param_name = (!param.is_empty()).then(|| param.clone());
+            // When DWARF explicitly recorded an argument register on PS3 Cell
+            // PPU (e.g. `this` in `ppc_r4` on hidden-return methods, or params
+            // after an omitted unnamed param), trust it directly.
+            if ppc64_like && let Some(explicit_reg) = param_regs.get(index).copied().flatten() {
+                if let Some(n) = explicit_reg
+                    .strip_prefix("ppc_r")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    && (3..=10).contains(&n)
+                {
+                    entries.push((explicit_reg.to_owned(), ty.clone(), param_name));
+                    ppc_slot = (n - 3) + 1;
+                    continue;
+                }
+                if let Some(n) = explicit_reg
+                    .strip_prefix("ppc_f")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    && (1..=13).contains(&n)
+                {
+                    entries.push((explicit_reg.to_owned(), ty.clone(), param_name));
+                    next_float = n;
+                    ppc_slot += 1;
+                    continue;
+                }
+            }
             let integer = integer_class(ty, &self.abi, &self.resolvers, 0);
             let floating = !integer && float_class(ty, &self.abi, &self.resolvers, 0);
             if floating {
                 if let Some(freg) = float_registers.get(next_float) {
-                    entries.push((
-                        (*freg).to_owned(),
-                        ty.clone(),
-                        (!param.is_empty()).then(|| param.clone()),
-                    ));
+                    entries.push(((*freg).to_owned(), ty.clone(), param_name));
                 }
                 next_float += 1;
-                // On PPC64 ELFv1 / Cell PPU ILP32 (and Win64), float params
-                // also consume a positional GPR save-area slot (`index`).
+                ppc_slot += 1;
+                continue;
+            }
+            if ppc64_like {
+                if !integer {
+                    // On PS3 Cell PPU / PPC64 ELFv1:
+                    // - 16-byte `__vector` aligns `slot` to even and uses 2 slots.
+                    // - Single-float/double struct goes in an FPR + 1 slot.
+                    // - Any other by-value aggregate consumes ceil(size/8) slots (min 1).
+                    if is_ppc_vector(ty, &self.resolvers, 0) {
+                        ppc_slot = ((ppc_slot + 1) & !1) + 2;
+                    } else if cell_ppu && is_single_float_struct(ty, &self.abi, &self.resolvers, 0)
+                    {
+                        if let Some(freg) = float_registers.get(next_float) {
+                            entries.push(((*freg).to_owned(), ty.clone(), param_name));
+                        }
+                        next_float += 1;
+                        ppc_slot += 1;
+                    } else if let Some((size, _)) =
+                        layout::size_align(ty, &self.abi, &self.resolvers)
+                    {
+                        ppc_slot += (size.max(1) as usize).div_ceil(8);
+                    } else {
+                        break;
+                    }
+                    continue;
+                }
+                let slot = ppc_slot;
+                ppc_slot += 1;
+                let Some(register) = registers.get(slot) else {
+                    continue;
+                };
+                entries.push(((*register).to_owned(), ty.clone(), param_name));
                 continue;
             }
             let slot = if positional { index } else { next };
             if !integer {
-                if positional && !ppc64_like {
+                if positional {
                     continue;
                 }
                 // A struct passed by value: later positions are unknown.
@@ -2277,11 +2410,7 @@ impl Context<'_> {
             let Some(register) = registers.get(slot) else {
                 break;
             };
-            entries.push((
-                (*register).to_owned(),
-                ty.clone(),
-                (!param.is_empty()).then(|| param.clone()),
-            ));
+            entries.push(((*register).to_owned(), ty.clone(), param_name));
         }
         let params: Vec<(String, Ty)> = entries
             .iter()

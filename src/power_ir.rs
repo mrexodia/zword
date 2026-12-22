@@ -248,11 +248,17 @@ pub(crate) fn scan_save_millicode(image: &crate::image::Image) -> Vec<(u64, Powe
                         (i - 1, false)
                     };
                     let last_w = word_at(last_save_idx);
-                    let (base_reg, fpr) = match last_w {
-                        0xfbe1_fff8 => (1u8, false),  // std r31, -8(r1)
-                        0xfbec_fff8 => (12u8, false), // std r31, -8(r12)
-                        0xdbe1_fff8 => (1u8, true),   // stfd f31, -8(r1)
-                        0xdbec_fff8 => (12u8, true),  // stfd f31, -8(r12)
+                    // Save helpers (`_savegpr0`, `_savegpr1`, `_savefpr`) and
+                    // `bl`-called restore helpers (`_restgpr1`, `_restfpr1` off
+                    // `r12` without LR reload, which return to the caller's
+                    // epilogue right before `b _restfpr_M`).
+                    let (base_reg, fpr, op_hi) = match last_w {
+                        0xfbe1_fff8 => (1u8, false, 62u32 << 26), // std  r31, -8(r1)
+                        0xfbec_fff8 => (12u8, false, 62u32 << 26), // std  r31, -8(r12)
+                        0xdbe1_fff8 => (1u8, true, 54u32 << 26),  // stfd f31, -8(r1)
+                        0xdbec_fff8 => (12u8, true, 54u32 << 26), // stfd f31, -8(r12)
+                        0xebec_fff8 if !saves_lr => (12u8, false, 58u32 << 26), // ld  r31, -8(r12)
+                        0xcbec_fff8 if !saves_lr => (12u8, true, 50u32 << 26), // lfd f31, -8(r12)
                         _ => continue,
                     };
                     let mut reg_num = 31u8;
@@ -276,7 +282,6 @@ pub(crate) fn scan_save_millicode(image: &crate::image::Image) -> Vec<(u64, Powe
                         reg_num -= 1;
                         cur -= 1;
                         let expected_disp = (-8i16 * i16::from(32 - reg_num)) as u16;
-                        let op_hi: u32 = if fpr { 54 << 26 } else { 62 << 26 };
                         let expected = op_hi
                             | (u32::from(reg_num) << 21)
                             | (u32::from(base_reg) << 16)
@@ -695,10 +700,23 @@ impl Lifter {
         });
         self.update_fields(&effects, compared);
         let word = instruction.word;
-        if instruction.len == 4 && word >> 26 == 14 && rt(word) == 11 && ra(word) == 0 {
-            self.last_r11_imm = u32::try_from(i64::from(word as u16 as i16)).ok();
-        } else if instruction.len == 4 && rt(word) == 11 {
-            self.last_r11_imm = None;
+        if instruction.len == 4 {
+            match word >> 26 {
+                14 if rt(word) == 11 && ra(word) == 0 => {
+                    self.last_r11_imm = u32::try_from(i64::from(word as u16 as i16)).ok();
+                }
+                15 if rt(word) == 11 && ra(word) == 0 => {
+                    self.last_r11_imm = Some(u32::from(word as u16) << 16);
+                }
+                24 if ra(word) == 11 && rt(word) == 11 => {
+                    self.last_r11_imm = self.last_r11_imm.map(|v| v | u32::from(word as u16));
+                }
+                16 | 17 | 18 | 19 => self.last_r11_imm = None,
+                _ if rt(word) == 11 || (matches!(word >> 26, 20..=31) && ra(word) == 11) => {
+                    self.last_r11_imm = None;
+                }
+                _ => {}
+            }
         }
         InstructionIr {
             address: record.address,
@@ -1118,22 +1136,26 @@ impl Lifter {
                     go_evidence: None,
                 }])
             }
-            "bcctrl" if rt(word) == 20 => partial(vec![Effect::AbiCall {
-                target: ControlTarget::Indirect {
-                    value: aligned(ctr()),
-                },
-                convention: convention(self.variant),
-                link_address: Some(next),
-                go_evidence: None,
-            }]),
-            "bclrl" if rt(word) == 20 => partial(vec![Effect::AbiCall {
-                target: ControlTarget::Indirect {
-                    value: aligned(lr()),
-                },
-                convention: convention(self.variant),
-                link_address: Some(next),
-                go_evidence: None,
-            }]),
+            "bcctrl" if crate::power::decode::bo_always(rt(word)) => {
+                partial(vec![Effect::AbiCall {
+                    target: ControlTarget::Indirect {
+                        value: aligned(ctr()),
+                    },
+                    convention: convention(self.variant),
+                    link_address: Some(next),
+                    go_evidence: None,
+                }])
+            }
+            "bclrl" if crate::power::decode::bo_always(rt(word)) => {
+                partial(vec![Effect::AbiCall {
+                    target: ControlTarget::Indirect {
+                        value: aligned(lr()),
+                    },
+                    convention: convention(self.variant),
+                    link_address: Some(next),
+                    go_evidence: None,
+                }])
+            }
             "isync" => exact(vec![Effect::Nop]),
             "mcrf" => {
                 let to = 4 * ((word >> 23) & 7) as u8;
@@ -1341,6 +1363,11 @@ impl Lifter {
     }
 
     fn memory_d(&self, word: u32, instruction: &Insn) -> Lifted {
+        // PS3 Cell PPU ABI TOC save/restore boilerplate (`std r2, 0x28(r1)` /
+        // `ld r2, 0x28(r1)`) around indirect calls and PRX stubs.
+        if self.variant == Variant::CellPpu && matches!(word, 0xf841_0028 | 0xe841_0028) {
+            return exact(vec![Effect::Nop]);
+        }
         let (displacement, base) = mem(instruction)?;
         let target = rt(word);
         let address = self.address(base, displacement);
@@ -1400,27 +1427,230 @@ impl Lifter {
         exact(effects)
     }
 
+    // PS3 CellOS LV2 syscall table (names and known argument counts).
     /// Opcode 17 on PS3 Cell LV2: `sc` system call (`r11` = syscall number,
     /// `r3..r10` = arguments, `r3` = return value; preserves callee-saved regs).
     fn cell_lv2_syscall(&self) -> Lifted {
-        let arg_count: u8 = match self.last_r11_imm {
-            Some(147) => 0,                         // sys_time_get_timebase_frequency()
-            Some(41 | 43 | 141 | 142) => 1,         // thread_exit/yield, timer_usleep/sleep
-            Some(100 | 102 | 103 | 145 | 146) => 2, // mutex, time_get_current_time
-            _ => 0,
-        };
-        let mut operands = Vec::with_capacity(1 + usize::from(arg_count));
-        operands.push(self.read(11));
-        for reg_idx in 0..arg_count {
-            operands.push(self.read(3 + reg_idx));
+        if let Some(num) = self.last_r11_imm
+            && let Some((name, arity)) = Self::cell_lv2_syscall_info(num)
+        {
+            let mut operands = Vec::with_capacity(usize::from(arity.unwrap_or(0)));
+            if let Some(n) = arity {
+                for reg_idx in 0..n.min(8) {
+                    operands.push(self.read(3 + reg_idx));
+                }
+            }
+            return exact(vec![Effect::PowerVector {
+                op: name.to_owned(),
+                operands,
+                destination: Some(slice(self.gpr_root(3), 0, self.names.bits)),
+                writes_memory: true,
+                cr6: false,
+            }]);
         }
         exact(vec![Effect::PowerVector {
             op: "lv2_syscall".to_owned(),
-            operands,
+            operands: vec![self.read(11)],
             destination: Some(slice(self.gpr_root(3), 0, self.names.bits)),
-            writes_memory: false,
+            writes_memory: true,
             cr6: false,
         }])
+    }
+
+    /// PS3 CellOS LV2 syscall name and known argument count (when fixed).
+    fn cell_lv2_syscall_info(num: u32) -> Option<(&'static str, Option<u8>)> {
+        Some(match num {
+            // Process
+            1 => ("sys_process_getpid", Some(0)),
+            2 => ("sys_process_wait_for_child", Some(3)),
+            3 => ("sys_process_exit3", Some(1)),
+            4 => ("sys_process_get_status", Some(1)),
+            5 => ("sys_process_detach_child", Some(1)),
+            12 => ("sys_process_get_number_of_object", Some(2)),
+            13 => ("sys_process_get_id", Some(4)),
+            14 => ("sys_process_is_spu_lock_line_reservation_address", Some(2)),
+            18 => ("sys_process_getppid", Some(0)),
+            19 => ("sys_process_kill", Some(1)),
+            22 => ("sys_process_exit", Some(1)),
+            23 => ("sys_process_wait_for_child2", Some(6)),
+            25 => ("sys_process_get_sdk_version", Some(2)),
+            26 => ("sys_process_exit2", Some(1)),
+            30 => ("sys_process_get_paramsfo", Some(1)),
+            31 => ("sys_process_get_ppu_guid", Some(0)),
+            // PPU threads
+            41 => ("sys_ppu_thread_exit", Some(1)),
+            43 => ("sys_ppu_thread_yield", Some(0)),
+            44 => ("sys_ppu_thread_join", Some(2)),
+            45 => ("sys_ppu_thread_detach", Some(1)),
+            46 => ("sys_ppu_thread_get_join_state", Some(1)),
+            47 => ("sys_ppu_thread_set_priority", Some(2)),
+            48 => ("sys_ppu_thread_get_priority", Some(2)),
+            49 => ("sys_ppu_thread_get_stack_information", Some(1)),
+            52 => ("sys_ppu_thread_create", Some(7)),
+            53 => ("sys_ppu_thread_start", Some(1)),
+            56 => ("sys_ppu_thread_rename", Some(2)),
+            57 => ("sys_ppu_thread_recover_page_fault", Some(1)),
+            58 => ("sys_ppu_thread_get_page_fault_context", Some(2)),
+            // Trace, timers, interrupts, event flags
+            70 => ("sys_timer_create", Some(1)),
+            71 => ("sys_timer_destroy", Some(1)),
+            72 => ("sys_timer_get_information", Some(2)),
+            73 => ("sys_timer_start", Some(3)),
+            74 => ("sys_timer_stop", Some(1)),
+            75 => ("sys_timer_connect_event_queue", Some(5)),
+            76 => ("sys_timer_disconnect_event_queue", Some(1)),
+            80 => ("sys_interrupt_tag_create", Some(3)),
+            81 => ("sys_interrupt_tag_destroy", Some(1)),
+            82 => ("sys_event_flag_create", Some(3)),
+            83 => ("sys_event_flag_destroy", Some(1)),
+            84 => ("sys_interrupt_thread_establish", Some(5)),
+            85 => ("sys_event_flag_wait", Some(5)),
+            86 => ("sys_event_flag_trywait", Some(4)),
+            87 => ("sys_event_flag_set", Some(2)),
+            88 => ("sys_interrupt_thread_eoi", Some(0)),
+            89 => ("sys_interrupt_thread_disestablish", Some(2)),
+            // Semaphores, mutexes, conditions, rwlocks
+            90 => ("sys_semaphore_create", Some(4)),
+            91 => ("sys_semaphore_destroy", Some(1)),
+            92 => ("sys_semaphore_wait", Some(2)),
+            93 => ("sys_semaphore_trywait", Some(1)),
+            94 => ("sys_semaphore_post", Some(2)),
+            100 => ("sys_mutex_create", Some(2)),
+            101 => ("sys_mutex_destroy", Some(1)),
+            102 => ("sys_mutex_lock", Some(2)),
+            103 => ("sys_mutex_trylock", Some(1)),
+            104 => ("sys_mutex_unlock", Some(1)),
+            105 => ("sys_cond_create", Some(3)),
+            106 => ("sys_cond_destroy", Some(1)),
+            107 => ("sys_cond_wait", Some(2)),
+            108 => ("sys_cond_signal", Some(1)),
+            109 => ("sys_cond_signal_all", Some(1)),
+            110 => ("sys_cond_signal_to", Some(2)),
+            114 => ("sys_semaphore_get_value", Some(2)),
+            118 => ("sys_event_flag_clear", Some(2)),
+            120 => ("sys_rwlock_create", Some(2)),
+            121 => ("sys_rwlock_destroy", Some(1)),
+            122 => ("sys_rwlock_rlock", Some(2)),
+            123 => ("sys_rwlock_tryrlock", Some(1)),
+            124 => ("sys_rwlock_runlock", Some(1)),
+            125 => ("sys_rwlock_wlock", Some(2)),
+            127 => ("sys_rwlock_wunlock", Some(1)),
+            // Event queues, ports, time
+            128 => ("sys_event_queue_create", Some(4)),
+            129 => ("sys_event_queue_destroy", Some(2)),
+            130 => ("sys_event_queue_receive", Some(3)),
+            131 => ("sys_event_queue_tryreceive", Some(4)),
+            132 => ("sys_event_flag_cancel", Some(2)),
+            133 => ("sys_event_queue_drain", Some(1)),
+            134 => ("sys_event_port_create", Some(3)),
+            135 => ("sys_event_port_destroy", Some(1)),
+            136 => ("sys_event_port_connect_local", Some(2)),
+            137 => ("sys_event_port_disconnect", Some(1)),
+            138 => ("sys_event_port_send", Some(4)),
+            139 => ("sys_event_flag_get", Some(2)),
+            140 => ("sys_event_port_connect_ipc", Some(2)),
+            141 => ("sys_timer_usleep", Some(1)),
+            142 => ("sys_timer_sleep", Some(1)),
+            145 => ("sys_time_get_current_time", Some(2)),
+            146 => ("sys_time_set_current_time", Some(2)),
+            147 => ("sys_time_get_timebase_frequency", Some(0)),
+            148 => ("sys_rwlock_trywlock", Some(1)),
+            // SPU
+            150 => ("sys_spu_create_interrupt_tag", Some(4)),
+            151 => ("sys_spu_set_int_mask", Some(3)),
+            152 => ("sys_spu_get_int_mask", Some(3)),
+            153 => ("sys_spu_set_int_stat", Some(3)),
+            154 => ("sys_spu_get_int_stat", Some(3)),
+            156 => ("sys_spu_image_open", Some(2)),
+            160 => ("sys_spu_create", Some(2)),
+            161 => ("sys_spu_destroy", Some(1)),
+            163 => ("sys_spu_read_puint_mb", Some(2)),
+            165 => ("sys_spu_thread_get_exit_status", Some(2)),
+            166 => ("sys_spu_thread_set_argument", Some(2)),
+            169 => ("sys_spu_initialize", Some(2)),
+            170 => ("sys_spu_thread_group_create", Some(4)),
+            171 => ("sys_spu_thread_group_destroy", Some(1)),
+            172 => ("sys_spu_thread_initialize", Some(6)),
+            173 => ("sys_spu_thread_group_start", Some(1)),
+            174 => ("sys_spu_thread_group_suspend", Some(1)),
+            175 => ("sys_spu_thread_group_resume", Some(1)),
+            176 => ("sys_spu_thread_group_yield", Some(1)),
+            177 => ("sys_spu_thread_group_terminate", Some(2)),
+            178 => ("sys_spu_thread_group_join", Some(3)),
+            179 => ("sys_spu_thread_group_set_priority", Some(2)),
+            180 => ("sys_spu_thread_group_get_priority", Some(2)),
+            181 => ("sys_spu_thread_write_ls", Some(4)),
+            182 => ("sys_spu_thread_read_ls", Some(4)),
+            184 => ("sys_spu_thread_write_snr", Some(3)),
+            185 => ("sys_spu_thread_group_connect_event", Some(3)),
+            186 => ("sys_spu_thread_group_disconnect_event", Some(2)),
+            187 => ("sys_spu_thread_set_spu_cfg", Some(2)),
+            188 => ("sys_spu_thread_get_spu_cfg", Some(2)),
+            190 => ("sys_spu_thread_write_spu_mb", Some(2)),
+            191 => ("sys_spu_thread_connect_event", Some(4)),
+            192 => ("sys_spu_thread_disconnect_event", Some(3)),
+            193 => ("sys_spu_thread_bind_queue", Some(3)),
+            194 => ("sys_spu_thread_unbind_queue", Some(2)),
+            196 => ("sys_spu_set_spu_cfg", Some(2)),
+            197 => ("sys_spu_get_spu_cfg", Some(2)),
+            198 => ("sys_spu_thread_recover_page_fault", Some(1)),
+            199 => ("sys_spu_recover_page_fault", Some(1)),
+            251 => ("sys_spu_thread_group_connect_event_all_threads", Some(4)),
+            252 => ("sys_spu_thread_group_disconnect_event_all_threads", Some(2)),
+            260 => ("sys_spu_image_open_by_fd", Some(3)),
+            // Memory & VM
+            300 => ("sys_vm_memory_map", Some(6)),
+            301 => ("sys_vm_unmap", Some(1)),
+            302 => ("sys_vm_append_memory", Some(2)),
+            303 => ("sys_vm_return_memory", Some(2)),
+            304 => ("sys_vm_lock", Some(2)),
+            305 => ("sys_vm_unlock", Some(2)),
+            306 => ("sys_vm_touch", Some(2)),
+            307 => ("sys_vm_flush", Some(2)),
+            308 => ("sys_vm_invalidate", Some(2)),
+            309 => ("sys_vm_store", Some(2)),
+            310 => ("sys_vm_sync", Some(2)),
+            311 => ("sys_vm_test", Some(3)),
+            312 => ("sys_vm_get_statistics", Some(2)),
+            324 => ("sys_memory_container_create", Some(2)),
+            325 => ("sys_memory_container_destroy", Some(1)),
+            330 => ("sys_mmapper_allocate_address", Some(4)),
+            331 => ("sys_mmapper_free_address", Some(1)),
+            337 => ("sys_mmapper_search_and_map", Some(4)),
+            343 => ("sys_memory_container_get_size", Some(2)),
+            348 => ("sys_memory_allocate", Some(3)),
+            349 => ("sys_memory_free", Some(1)),
+            350 => ("sys_memory_allocate_from_container", Some(4)),
+            351 => ("sys_memory_get_page_attribute", Some(2)),
+            352 => ("sys_memory_get_user_memory_size", Some(1)),
+            // TTY
+            402 => ("sys_tty_read", Some(4)),
+            403 => ("sys_tty_write", Some(4)),
+            // PRX
+            461 => ("sys_prx_get_module_id_by_address", Some(1)),
+            482 => ("sys_prx_stop_module", Some(3)),
+            // Filesystem
+            801 => ("sys_fs_open", Some(6)),
+            802 => ("sys_fs_read", Some(4)),
+            803 => ("sys_fs_write", Some(4)),
+            804 => ("sys_fs_close", Some(1)),
+            805 => ("sys_fs_opendir", Some(2)),
+            806 => ("sys_fs_readdir", Some(3)),
+            807 => ("sys_fs_closedir", Some(1)),
+            808 => ("sys_fs_stat", Some(2)),
+            809 => ("sys_fs_fstat", Some(2)),
+            810 => ("sys_fs_link", Some(2)),
+            811 => ("sys_fs_mkdir", Some(2)),
+            812 => ("sys_fs_rename", Some(2)),
+            813 => ("sys_fs_rmdir", Some(1)),
+            814 => ("sys_fs_unlink", Some(1)),
+            815 => ("sys_fs_utime", Some(2)),
+            818 => ("sys_fs_lseek", Some(4)),
+            820 => ("sys_fs_fsync", Some(1)),
+            831 => ("sys_fs_truncate", Some(2)),
+            832 => ("sys_fs_ftruncate", Some(2)),
+            _ => return None,
+        })
     }
 
     /// 32-bit and 64-bit floating-point loads and stores (`lfs[u]`, `lfd[u]`,
@@ -2112,6 +2342,22 @@ impl Lifter {
                 });
                 exact(vec![self.write(t, self.widen(value, false))])
             }
+            "mfocrf" => {
+                // Move from one CR field selected by FXM (bits 12..19; bit 7-k selects CRk).
+                let fields = (word >> 12) & 255;
+                let value = (0..32_u8)
+                    .filter(|&bit| fields & (0x80 >> (bit / 4)) != 0)
+                    .fold(constant(0, 32), |acc, bit| {
+                        let placed = binary(
+                            BinaryOp::ShiftLeft,
+                            extend(read_loc(Self::cr_bit(bit)), 32, false),
+                            constant(u64::from(31 - bit), 32),
+                            32,
+                        );
+                        binary(BinaryOp::Or, acc, placed, 32)
+                    });
+                exact(vec![self.write(t, self.widen(value, false))])
+            }
             "mtcr" | "mtcrf" | "mtocrf" => {
                 let fields = (word >> 12) & 255;
                 let source = self.read32(t);
@@ -2285,8 +2531,10 @@ impl Lifter {
             "mtspr" if ((word >> 16) & 31) | (((word >> 11) & 31) << 5) == 256 => {
                 exact(vec![write_loc(reg(VRSAVE, 0, 32), self.read32(t))])
             }
-            "sync" | "lwsync" | "eieio" | "dcbt" | "dcbtst" | "dcbf" | "dcbst" | "icbi" => {
-                // Ordering and cache hints change no register or memory
+            "sync" | "lwsync" | "ptesync" | "eieio" | "dcbt" | "dcbtst" | "dcbf" | "dcbfl"
+            | "dcbflp" | "dcbst" | "icbi" | "dcba" | "dst" | "dstt" | "dstst" | "dststt"
+            | "dss" | "dssall" => {
+                // Ordering and cache/stream hints change no register or memory
                 // value of a single thread.
                 exact(vec![Effect::Nop])
             }

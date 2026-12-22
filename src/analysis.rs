@@ -446,10 +446,16 @@ fn power_restore_millicode_end<S: CodeSource + ?Sized>(source: &S, start: u64) -
 
 fn power_return_site(instruction: &DecodedInstruction, rest: &[u8], address: u64) -> Option<u64> {
     const MAX_SCAN: usize = 16 * 1024;
-    let DecodedInstruction::Power(compact) = instruction else {
-        return None;
+    let (variant, word) = match instruction {
+        DecodedInstruction::Power(compact) => (compact.variant, compact.words[0]),
+        DecodedInstruction::Cell(Some(_), 4, crate::cell_decode::CellIsa::Ppu)
+            if rest.len() >= 4 =>
+        {
+            let v = crate::power::Variant::CellPpu;
+            (v, v.word(rest[..4].try_into().expect("four bytes")))
+        }
+        _ => return None,
     };
-    let word = compact.words[0];
     // bclr: primary 19, XO 16, LK clear, BH zero, BO not "always".
     if word >> 26 != 19
         || (word >> 1) & 0x3ff != 16
@@ -462,9 +468,7 @@ fn power_return_site(instruction: &DecodedInstruction, rest: &[u8], address: u64
     rest.chunks_exact(4)
         .take(MAX_SCAN / 4)
         .skip(1)
-        .position(|chunk| {
-            compact.variant.word(chunk.try_into().expect("four bytes")) == 0x4e80_0020
-        })
+        .position(|chunk| variant.word(chunk.try_into().expect("four bytes")) == 0x4e80_0020)
         .map(|index| address.wrapping_add(4 * (index as u64 + 1)))
 }
 

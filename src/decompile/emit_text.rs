@@ -4754,10 +4754,30 @@ impl Printer<'_> {
                          {integer_bits}{zero}_frac{fractional_bits}_{round}{suffix}"
                     )
                 }
+                Effect::PowerFloat {
+                    op: crate::ir::PowerFloatOp::Select,
+                    ..
+                } if args.len() == 3 => {
+                    // `fsel fT, fA, fC, fB` -> `(a >= 0.0 ? c : b)` (NaN picks b).
+                    line.text.push('(');
+                    self.operand(line, args[0], TERNARY + 1);
+                    line.text.push_str(" >= 0.0 ? ");
+                    self.operand(line, args[1], TERNARY + 1);
+                    line.text.push_str(" : ");
+                    self.operand(line, args[2], TERNARY + 1);
+                    line.text.push(')');
+                    return;
+                }
                 Effect::PowerFloat { op, single, .. } => {
                     format!("__{}", op.mnemonic(*single))
                 }
-                Effect::PowerVector { op, .. } => format!("__ppc_{op}"),
+                Effect::PowerVector { op, .. } => {
+                    if op.starts_with("sys_") {
+                        op.clone()
+                    } else {
+                        format!("__ppc_{op}")
+                    }
+                }
                 other => format!("__{}{suffix}", label(other)),
             };
             self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);

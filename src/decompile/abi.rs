@@ -848,14 +848,17 @@ pub static PPC64_ELFV1: AbiModel = AbiModel {
     ..PPC64_ELFV2
 };
 
-/// PlayStation 3 Cell OS PPU ILP32 ABI: ELFv1's 64-bit GPRs/FPRs and 48-byte
-/// linkage area with a 32-bit pointer/long data model (`DataModel::Ilp32`).
+/// PlayStation 3 Cell OS PPU ILP32 ABI: ELFv1's 64-bit GPRs/FPRs, 48-byte
+/// linkage area + 64-byte `r3..r10` home area (9th argument at `0x70 = 112`),
+/// scalar `r3`/`f1` returns (structs always return via hidden pointer in `r3`),
+/// and 32-bit pointers/longs (`DataModel::Ilp32`).
 pub static CELL_PPU_ILP32: AbiModel = AbiModel {
     id: AbiId::CellPpuIlp32,
     name: "cell_ppu_ilp32",
     data_model: DataModel::Ilp32,
+    int_ret: &["ppc_r3"],
     extra_inputs: &[],
-    stack_arg_base: 48,
+    stack_arg_base: 112,
     ..PPC64_ELFV2
 };
 

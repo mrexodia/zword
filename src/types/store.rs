@@ -990,6 +990,14 @@ pub fn annotation_set_from_debug_info(
         }
         let mut val = signature_to_json(Some(&func.name), &func.signature, DEBUG_INFO);
         val["debug_file"] = json!(EMBEDDED_DEBUG_REF);
+        let param_regs: Vec<Option<String>> = func
+            .params
+            .iter()
+            .map(|p| dwarf_param_register(abi, &p.location))
+            .collect();
+        if param_regs.iter().any(Option::is_some) {
+            val["param_regs"] = json!(param_regs);
+        }
         let mut slots = Vec::new();
         for variable in func.params.iter().chain(&func.locals) {
             if let Some((offset, _)) = super::debug::entry_slot(abi, &variable.location)
@@ -1028,6 +1036,30 @@ pub fn annotation_set_from_debug_info(
         ));
     }
     AnnotationSet::from_raw_entries(raw)
+}
+
+fn dwarf_param_register(abi: &Abi, location: &super::model::Location) -> Option<String> {
+    let super::model::Location::Register { name } = location else {
+        return None;
+    };
+    if abi.name.starts_with("cell-ppu") || abi.name.starts_with("ppc64") {
+        if let Some(n) = name.strip_prefix('r').and_then(|s| s.parse::<u8>().ok())
+            && (3..=10).contains(&n)
+        {
+            return Some(format!("ppc_r{n}"));
+        }
+        if let Some(n) = name.strip_prefix('f').and_then(|s| s.parse::<u8>().ok())
+            && (1..=13).contains(&n)
+        {
+            return Some(format!("ppc_f{n}"));
+        }
+        if let Some(n) = name.strip_prefix('v').and_then(|s| s.parse::<u8>().ok())
+            && (2..=13).contains(&n)
+        {
+            return Some(format!("ppc_v{n}"));
+        }
+    }
+    None
 }
 
 /// Fill a definition's field sizes for the reply.
