@@ -159,7 +159,7 @@ pub struct FunctionSsa {
 }
 
 /// Result of lifting a function directly from an [`crate::image::Image`] to
-/// normalized SSA without formatting disassembly text or rendering pseudocode.
+/// normalized IR + SSA without formatting disassembly text or rendering pseudocode.
 #[derive(Debug, Clone)]
 pub struct FastSsaResult {
     pub entry: u64,
@@ -167,6 +167,7 @@ pub struct FastSsaResult {
     pub ir_exact_count: usize,
     pub ir_partial_count: usize,
     pub ir_opaque_count: usize,
+    pub ir: FunctionIr,
     pub ssa: FunctionSsa,
 }
 
@@ -192,6 +193,7 @@ pub fn lift_function_to_ssa(
         ir_exact_count,
         ir_partial_count,
         ir_opaque_count,
+        ir,
         ssa,
     })
 }
