@@ -27,14 +27,24 @@ pub const TYPEDEF: &str = "type.typedef";
 pub const SIGNATURE: &str = "type.function_signature";
 pub const VARIABLE: &str = "type.variable";
 pub const GLOBAL: &str = "type.global";
+pub const COMPILE_UNIT: &str = "type.compile_unit";
 pub const DEBUG_FILE: &str = "type.debug_file";
 pub const CONFIG: &str = "type.config";
 /// The one key of [`CONFIG`].
 pub const CONFIG_KEY: &str = "abi";
 
 /// Every kind this track writes.
-pub const KINDS: [&str; 9] = [
-    STRUCT, UNION, ENUM, TYPEDEF, SIGNATURE, VARIABLE, GLOBAL, DEBUG_FILE, CONFIG,
+pub const KINDS: [&str; 10] = [
+    STRUCT,
+    UNION,
+    ENUM,
+    TYPEDEF,
+    SIGNATURE,
+    VARIABLE,
+    GLOBAL,
+    COMPILE_UNIT,
+    DEBUG_FILE,
+    CONFIG,
 ];
 
 pub const DECLARED: &str = "declared";
@@ -466,6 +476,18 @@ pub fn def_to_json(
         value.insert("type".into(), ty_to_json(target));
         value.insert("c".into(), json!(c::render(target, "")));
     }
+    if !def.virtual_bases.is_empty() {
+        value.insert("virtual_bases".into(), json!(def.virtual_bases));
+    }
+    if let Some(src) = &def.source_file {
+        value.insert("source_file".into(), json!(src));
+    }
+    if let Some(line) = def.decl_line {
+        value.insert("decl_line".into(), json!(line));
+    }
+    if let Some(cu) = &def.compile_unit {
+        value.insert("compile_unit".into(), json!(cu));
+    }
     if let Some(file) = debug_file {
         value.insert("debug_file".into(), json!(file));
     }
@@ -675,6 +697,10 @@ pub fn abi_by_name(name: &str) -> Option<Abi> {
         Abi::WIN32_X86,
         Abi::SYSV_I386,
         Abi::AAPCS32,
+        Abi::CELL_PPU_ILP32,
+        Abi::PPC64_BE,
+        Abi::PPC64_LE,
+        Abi::PPC32_BE,
     ]
     .into_iter()
     .find(|abi| abi.name == name)
@@ -715,6 +741,10 @@ pub fn abi_for(format: &str, architecture: &str) -> Option<(Abi, Platform)> {
         ("elf", "aarch64") => (Abi::AAPCS64, Platform::Posix),
         ("elf", _) if x86 => (Abi::SYSV_I386, Platform::Posix),
         ("elf", _) if arm32 => (Abi::AAPCS32, Platform::Posix),
+        ("elf", crate::power::CELL_PPU_ARCHITECTURE) => (Abi::CELL_PPU_ILP32, Platform::Posix),
+        ("elf", crate::power::PPC64_ARCHITECTURE) => (Abi::PPC64_BE, Platform::Posix),
+        ("elf", crate::power::PPC64LE_ARCHITECTURE) => (Abi::PPC64_LE, Platform::Posix),
+        ("elf", crate::power::PPC32_ARCHITECTURE) => (Abi::PPC32_BE, Platform::Posix),
         ("macho", "aarch64") => (Abi::APPLE_ARM64, Platform::Apple),
         ("macho", "x86_64") => (Abi::SYSV_X86_64, Platform::Apple),
         _ => return None,
@@ -870,6 +900,7 @@ pub fn stack_pointer(abi: &Abi) -> &'static str {
     match abi.name {
         "sysv-x86_64" | "win64" => "rsp",
         "win32-x86" | "sysv-i386" => "esp",
+        "cell-ppu-ilp32" | "ppc64-be" | "ppc64-le" | "ppc32-be" => "ppc_r1",
         _ => "sp",
     }
 }
@@ -883,8 +914,120 @@ pub fn argument_registers(abi: &Abi) -> &'static [&'static str] {
             &["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"]
         }
         "aapcs32" => &["r0", "r1", "r2", "r3"],
+        "cell-ppu-ilp32" | "ppc64-be" | "ppc64-le" | "ppc32-be" => &[
+            "ppc_r3", "ppc_r4", "ppc_r5", "ppc_r6", "ppc_r7", "ppc_r8", "ppc_r9", "ppc_r10",
+        ],
         _ => &[],
     }
+}
+
+/// Floating-point argument registers in order, as the pseudocode names them.
+pub fn float_argument_registers(abi: &Abi) -> &'static [&'static str] {
+    match abi.name {
+        "cell-ppu-ilp32" | "ppc64-be" | "ppc64-le" => &[
+            "ppc_f1", "ppc_f2", "ppc_f3", "ppc_f4", "ppc_f5", "ppc_f6", "ppc_f7", "ppc_f8",
+            "ppc_f9", "ppc_f10", "ppc_f11", "ppc_f12", "ppc_f13",
+        ],
+        "ppc32-be" => &[
+            "ppc_f1", "ppc_f2", "ppc_f3", "ppc_f4", "ppc_f5", "ppc_f6", "ppc_f7", "ppc_f8",
+        ],
+        _ => &[],
+    }
+}
+
+/// Builds a complete in-memory [`AnnotationSet`] directly from parsed
+/// [`super::model::DebugInfo`] (every struct/class/union/enum/typedef, every
+/// function signature + frame slots, and every global) for batch type
+/// application without disk I/O or single-revision byte caps.
+pub fn annotation_set_from_debug_info(
+    info: &super::model::DebugInfo,
+    abi: &Abi,
+    platform: Platform,
+    format: &str,
+    architecture: &str,
+) -> AnnotationSet {
+    struct MapResolver<'a> {
+        defs: HashMap<(DefKind, &'a str), &'a TypeDef>,
+    }
+    impl Resolver for MapResolver<'_> {
+        fn lookup(&self, kind: DefKind, name: &str) -> Option<TypeDef> {
+            self.defs.get(&(kind, name)).map(|d| (*d).clone())
+        }
+    }
+    let resolver = MapResolver {
+        defs: info
+            .types
+            .iter()
+            .map(|d| ((d.kind, d.name.as_str()), d))
+            .collect(),
+    };
+    const EMBEDDED_DEBUG_SHA: &str =
+        "0000000000000000000000000000000000000000000000000000000000000001";
+    const EMBEDDED_DEBUG_REF: &str = "0000000000000000";
+    let mut raw: Vec<(&'static str, String, Value)> =
+        Vec::with_capacity(info.types.len() + info.functions.len() + info.globals.len() + 2);
+    raw.push((
+        CONFIG,
+        CONFIG_KEY.to_owned(),
+        config_value(abi, platform, format, architecture),
+    ));
+    raw.push((
+        DEBUG_FILE,
+        EMBEDDED_DEBUG_SHA.to_owned(),
+        json!({"format": "dwarf", "path": "(in-memory debug info)"}),
+    ));
+    for def in &info.types {
+        if def.name.is_empty() {
+            continue;
+        }
+        let mut val = def_to_json(def, DEBUG_INFO, abi, &resolver, None);
+        val["debug_file"] = json!(EMBEDDED_DEBUG_REF);
+        raw.push((def_kind_name(def.kind), def.name.clone(), pack(val)));
+    }
+    for func in &info.functions {
+        if func.low == 0 {
+            continue;
+        }
+        let mut val = signature_to_json(Some(&func.name), &func.signature, DEBUG_INFO);
+        val["debug_file"] = json!(EMBEDDED_DEBUG_REF);
+        let mut slots = Vec::new();
+        for variable in func.params.iter().chain(&func.locals) {
+            if let Some((offset, _)) = super::debug::entry_slot(abi, &variable.location)
+                && !variable.name.is_empty()
+            {
+                slots.push(json!({
+                    "offset": offset,
+                    "name": variable.name,
+                    "type": ty_to_json(&variable.ty),
+                }));
+            }
+        }
+        if !slots.is_empty() {
+            val["slots"] = json!(slots);
+        }
+        raw.push((
+            SIGNATURE,
+            crate::annotations::address_key(func.low),
+            pack(val),
+        ));
+    }
+    for global in &info.globals {
+        if global.address == 0 {
+            continue;
+        }
+        let val = json!({
+            "source": DEBUG_INFO,
+            "debug_file": EMBEDDED_DEBUG_REF,
+            "name": global.name,
+            "type": ty_to_json(&global.ty),
+        });
+        raw.push((
+            GLOBAL,
+            crate::annotations::address_key(global.address),
+            pack(val),
+        ));
+    }
+    AnnotationSet::from_raw_entries(raw)
 }
 
 /// Fill a definition's field sizes for the reply.

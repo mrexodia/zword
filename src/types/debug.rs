@@ -91,9 +91,12 @@ fn admit_section(
     }
     true
 }
-/// Bytes of edits one import writes (the annotation revision bound is 64
-/// MiB; the rest is framing).
-const MAX_IMPORT_BYTES: usize = 56 * 1024 * 1024;
+/// Bytes of edits one import writes across chunked revisions (within
+/// `annotations::MAX_SET_BYTES` = 256 MiB).
+const MAX_IMPORT_BYTES: usize = 200 * 1024 * 1024;
+/// Maximum serialized edit bytes written in a single annotation revision
+/// (strictly below `annotations::MAX_REVISION_BYTES` = 64 MiB).
+const MAX_CHUNK_BYTES: usize = 48 * 1024 * 1024;
 /// Value bytes of one entry before it is slimmed.
 const SLIM_VALUE_BYTES: usize = annotations::MAX_VALUE_BYTES - 1024;
 /// Problems shown in a reply.
@@ -243,7 +246,7 @@ struct ElfDwarf<'a> {
     problems: Vec<String>,
 }
 
-const DWARF_SECTIONS: [&str; 9] = [
+const DWARF_SECTIONS: [&str; 10] = [
     ".debug_info",
     ".debug_abbrev",
     ".debug_str",
@@ -253,6 +256,7 @@ const DWARF_SECTIONS: [&str; 9] = [
     ".debug_ranges",
     ".debug_rnglists",
     ".debug_types",
+    ".debug_line",
 ];
 
 fn elf_dwarf(data: &CachedFile) -> Result<ElfDwarf<'_>> {
@@ -262,6 +266,8 @@ fn elf_dwarf(data: &CachedFile) -> Result<ElfDwarf<'_>> {
         object::Architecture::I386 => dwarf::Arch::X86,
         object::Architecture::Aarch64 => dwarf::Arch::Aarch64,
         object::Architecture::Arm => dwarf::Arch::Arm,
+        object::Architecture::PowerPc64 => dwarf::Arch::PowerPc64,
+        object::Architecture::PowerPc => dwarf::Arch::PowerPc32,
         _ => dwarf::Arch::Other,
     };
     let mut out = ElfDwarf {
@@ -328,6 +334,7 @@ fn max_expansion(stored: usize) -> u64 {
 /// The import of one debug file, ready to write.
 struct Import {
     edits: Vec<Edit>,
+    edit_sizes: Vec<usize>,
     bytes: usize,
     counts: HashMap<&'static str, usize>,
     skipped_declared: usize,
@@ -367,8 +374,10 @@ impl Import {
             self.truncated = true;
             return false;
         }
-        self.bytes += size + key.len() + 64;
+        let entry_bytes = size + key.len() + 64;
+        self.bytes += entry_bytes;
         *self.counts.entry(kind).or_default() += 1;
+        self.edit_sizes.push(entry_bytes);
         self.edits.push(Edit::set(kind, key, store::pack(value)));
         true
     }
@@ -404,7 +413,7 @@ fn location_json(location: &Location) -> Value {
 /// A frame location as an offset from the stack pointer at entry, when
 /// the base allows it: the canonical frame address always; the frame
 /// pointer under the standard prologue (`push rbp; mov rbp, rsp`).
-fn entry_slot(abi: &Abi, location: &Location) -> Option<(i64, &'static str)> {
+pub(crate) fn entry_slot(abi: &Abi, location: &Location) -> Option<(i64, &'static str)> {
     let Location::Frame { base, offset } = location else {
         return None;
     };
@@ -414,6 +423,9 @@ fn entry_slot(abi: &Abi, location: &Location) -> Option<(i64, &'static str)> {
         ("sysv-i386" | "win32-x86", "cfa") => Some((offset.checked_add(4)?, "cfa")),
         ("sysv-i386", "ebp") => Some((offset.checked_sub(4)?, "ebp")),
         ("aapcs64" | "apple-arm64" | "aapcs32", "cfa") => Some((*offset, "cfa")),
+        ("cell-ppu-ilp32" | "ppc64-be" | "ppc64-le" | "ppc32-be", "cfa" | "r1") => {
+            Some((*offset, "cfa"))
+        }
         _ => None,
     }
 }
@@ -440,11 +452,16 @@ fn convert(
             .map(|def| ((def.kind, def.name.as_str()), def))
             .collect(),
     };
+    let cap = functions.len()
+        + public_functions.len()
+        + globals.len()
+        + info.types.len()
+        + info.compile_units.len()
+        + 3;
     let mut import = Import {
         // Every item is at most one edit; the caller adds three.
-        edits: Vec::with_capacity(
-            functions.len() + public_functions.len() + globals.len() + info.types.len() + 3,
-        ),
+        edits: Vec::with_capacity(cap),
+        edit_sizes: Vec::with_capacity(cap),
         bytes: 0,
         counts: HashMap::new(),
         skipped_declared: 0,
@@ -487,6 +504,72 @@ fn convert(
         Keep::Matched => import.skipped_matched += 1,
         Keep::Write => {}
     };
+    // Types and compile-unit object clusters FIRST so every struct/class/union/
+    // enum/typedef and source-file cluster is guaranteed to persist even on
+    // massive C++ binaries with 75k+ functions.
+    for def in &info.types {
+        if import.truncated {
+            break;
+        }
+        let kind = store::def_kind_name(def.kind);
+        let kept = keep(kind, &def.name);
+        if kept != Keep::Write {
+            skip(&mut import, kept);
+            continue;
+        }
+        let mut value =
+            store::def_to_json(def, store::DEBUG_INFO, abi, &resolver, Some(debug_file));
+        mark(&mut value);
+        if !import.push(kind, def.name.clone(), value) {
+            break;
+        }
+    }
+    for (cu_idx, cu) in info.compile_units.iter().enumerate() {
+        if import.truncated {
+            break;
+        }
+        let key = if cu.name.is_empty() {
+            format!("cu_{cu_idx}")
+        } else if cu.name.len() > annotations::MAX_KEY_BYTES {
+            let mut end = annotations::MAX_KEY_BYTES;
+            while end > 0 && !cu.name.is_char_boundary(end) {
+                end -= 1;
+            }
+            cu.name[..end].to_owned()
+        } else {
+            cu.name.clone()
+        };
+        let kept = keep(store::COMPILE_UNIT, &key);
+        if kept != Keep::Write {
+            skip(&mut import, kept);
+            continue;
+        }
+        let mut value = json!({
+            "source": store::DEBUG_INFO,
+            "name": cu.name,
+            "function_count": cu.functions.len(),
+            "type_count": cu.types.len(),
+            "source_files": cu.source_files,
+            "functions": cu.functions.iter().map(|a| format!("0x{a:x}")).collect::<Vec<_>>(),
+            "debug_file": debug_file,
+        });
+        if let Some(dir) = &cu.comp_dir {
+            value["comp_dir"] = json!(dir);
+        }
+        if let Some(prod) = &cu.producer {
+            value["producer"] = json!(prod);
+        }
+        if let Some(lo) = cu.low_pc {
+            value["low_pc"] = json!(format!("0x{lo:x}"));
+        }
+        if let Some(hi) = cu.high_pc {
+            value["high_pc"] = json!(format!("0x{hi:x}"));
+        }
+        mark(&mut value);
+        if !import.push(store::COMPILE_UNIT, key, value) {
+            break;
+        }
+    }
     for function in functions {
         if import.truncated {
             break;
@@ -520,6 +603,15 @@ fn convert(
         }
         if let Some(high) = function.high {
             value["end"] = json!(format!("0x{high:x}"));
+        }
+        if let Some(src) = &function.source_file {
+            value["source_file"] = json!(src);
+        }
+        if let Some(line) = function.decl_line {
+            value["decl_line"] = json!(line);
+        }
+        if let Some(cu) = &function.compile_unit {
+            value["compile_unit"] = json!(cu);
         }
         if let Some(params) = value["params"].as_array_mut() {
             for (row, param) in params.iter_mut().zip(&function.params) {
@@ -626,25 +718,6 @@ fn convert(
         }
         mark(&mut value);
         if !import.push(store::GLOBAL, key, value) {
-            break;
-        }
-    }
-    // Types last: when the import reaches its bound, functions and globals
-    // (names and prototypes) are what an agent needs first.
-    for def in &info.types {
-        if import.truncated {
-            break;
-        }
-        let kind = store::def_kind_name(def.kind);
-        let kept = keep(kind, &def.name);
-        if kept != Keep::Write {
-            skip(&mut import, kept);
-            continue;
-        }
-        let mut value =
-            store::def_to_json(def, store::DEBUG_INFO, abi, &resolver, Some(debug_file));
-        mark(&mut value);
-        if !import.push(kind, def.name.clone(), value) {
             break;
         }
     }
@@ -882,6 +955,7 @@ pub fn load_debug_info_with_display(
                 ranges: get(".debug_ranges"),
                 rnglists: get(".debug_rnglists"),
                 types: get(".debug_types"),
+                line: get(".debug_line"),
             };
             let info = dwarf::read(&sections, elf.little_endian, elf.arch, &limits);
             (info, file_identity, elf.problems)
@@ -923,6 +997,7 @@ pub fn load_debug_info_with_display(
         "public_prototypes": info.public_functions.iter().filter(|f| f.signature.is_some()).count(),
         "globals": info.globals.len(),
         "variables": info.functions.iter().map(|f| f.params.len() + f.locals.len()).sum::<usize>(),
+        "compile_units": info.compile_units.len(),
         "units": info.units,
         "units_failed": info.units_failed,
     });
@@ -1009,7 +1084,9 @@ pub fn load_debug_info_with_display(
     let info_format = info.format;
     drop(info);
     let mut edits = import.edits;
+    let mut edit_sizes = import.edit_sizes;
     edits.push(Edit::set(store::DEBUG_FILE, sha256.clone(), file_entry));
+    edit_sizes.push(4096);
     if own {
         // The binary's own DWARF was imported once: a decompile does not
         // import it again after its entries are removed (see
@@ -1019,6 +1096,7 @@ pub fn load_debug_info_with_display(
             super::embedded::MARKER_KEY,
             json!({"format": info_format, "path": "(the binary itself)"}),
         ));
+        edit_sizes.push(256);
     }
     edits.push(Edit::set(
         store::CONFIG,
@@ -1030,13 +1108,39 @@ pub fn load_debug_info_with_display(
             &target.architecture,
         ),
     ));
-    // The batch moves into the store: a large import is held once.
-    let applied = annotations::apply_owned(
-        session.root,
-        session.binary_id,
-        edits,
-        &tools::options(writer),
-    )?;
+    edit_sizes.push(256);
+    // Apply in bounded revision chunks (each <= MAX_CHUNK_BYTES < 64 MiB) so
+    // huge DWARF imports (e.g. 121 MB `.debug_info`) persist every struct,
+    // compile unit, and function without hitting the single-revision cap.
+    let mut base_options = tools::options(writer);
+    let mut applied = Applied::Unchanged {
+        revision: 0,
+        outcomes: Vec::new(),
+    };
+    let mut chunk: Vec<Edit> = Vec::new();
+    let mut chunk_bytes: usize = 0;
+    let total_edits = edits.len();
+    for (idx, (edit, est)) in edits.into_iter().zip(edit_sizes).enumerate() {
+        if !chunk.is_empty() && chunk_bytes + est > MAX_CHUNK_BYTES {
+            let batch = std::mem::take(&mut chunk);
+            chunk_bytes = 0;
+            applied =
+                annotations::apply_owned(session.root, session.binary_id, batch, &base_options)?;
+            match applied {
+                Applied::Applied { revision, .. } | Applied::Unchanged { revision, .. } => {
+                    base_options.expected_revision = Some(revision);
+                }
+                _ => break,
+            }
+        }
+        chunk_bytes += est;
+        chunk.push(edit);
+        if idx + 1 == total_edits && !chunk.is_empty() {
+            let batch = std::mem::take(&mut chunk);
+            applied =
+                annotations::apply_owned(session.root, session.binary_id, batch, &base_options)?;
+        }
+    }
     let (status, revision) = match &applied {
         Applied::Applied { revision, .. } => {
             (if partial { "partial" } else { "applied" }, *revision)

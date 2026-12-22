@@ -297,6 +297,89 @@ struct ArmName {
     annotated: bool,
 }
 
+/// Applies non-overlapping [`LineEdit`]s onto `lines`, returning rewritten text.
+pub fn render_lines(lines: &[SourceLine], edits: &[Vec<LineEdit>]) -> Vec<String> {
+    lines
+        .iter()
+        .enumerate()
+        .map(|(i, line)| {
+            let Some(line_edits) = edits.get(i) else {
+                return line.text.clone();
+            };
+            if line_edits.is_empty() {
+                return line.text.clone();
+            }
+            let mut out = String::with_capacity(line.text.len() + 32);
+            let mut last = 0usize;
+            for edit in line_edits {
+                if edit.start < last
+                    || edit.start > edit.end
+                    || edit.end > line.text.len()
+                    || !line.text.is_char_boundary(edit.start)
+                    || !line.text.is_char_boundary(edit.end)
+                {
+                    continue;
+                }
+                out.push_str(&line.text[last..edit.start]);
+                out.push_str(&crate::ident::display_text(&edit.text));
+                last = edit.end;
+            }
+            out.push_str(&line.text[last..]);
+            out
+        })
+        .collect()
+}
+
+/// Pre-indexed, `Sync` context for lock-free parallel type application across
+/// tens of thousands of functions (e.g. full-binary source exports).
+pub struct BatchContext<'a> {
+    set: &'a AnnotationSet,
+    abi: Abi,
+    platform: Platform,
+    globals: Arc<GlobalIndex>,
+}
+
+impl<'a> BatchContext<'a> {
+    pub fn new(set: &'a AnnotationSet) -> Option<Self> {
+        if !has_types(set) {
+            return None;
+        }
+        let (abi, platform) = store::config_of(set).unwrap_or((Abi::SYSV_X86_64, Platform::Posix));
+        let resolvers = Resolvers::new(set, &abi, platform);
+        let globals = globals(set, &abi, &resolvers);
+        Some(Self {
+            set,
+            abi,
+            platform,
+            globals,
+        })
+    }
+
+    /// Applies saved types (structs, signatures, params, stack slots, globals)
+    /// to one function without touching the shared `AnnotationSet` memo lock.
+    pub fn apply(
+        &self,
+        entry: u64,
+        lines: &[SourceLine],
+        definitions: &[SourceLine],
+        whole_function: bool,
+    ) -> Option<Applied> {
+        apply_inner(
+            self.set,
+            self.abi.clone(),
+            self.platform,
+            Arc::clone(&self.globals),
+            entry,
+            "",
+            lines,
+            definitions,
+            whole_function,
+            false,
+            false,
+        )
+    }
+}
+
 struct Context<'a> {
     set: &'a AnnotationSet,
     abi: Abi,
@@ -1479,6 +1562,36 @@ fn apply_page(
     let (abi, platform) = store::config_of(set).unwrap_or((Abi::SYSV_X86_64, Platform::Posix));
     let resolvers = Resolvers::new(set, &abi, platform);
     let globals = globals(set, &abi, &resolvers);
+    apply_inner(
+        set,
+        abi,
+        platform,
+        globals,
+        entry,
+        artifact,
+        lines,
+        definitions,
+        whole_function,
+        native_arm_names,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_inner(
+    set: &AnnotationSet,
+    abi: Abi,
+    platform: Platform,
+    globals: Arc<GlobalIndex>,
+    entry: u64,
+    artifact: &str,
+    lines: &[SourceLine],
+    definitions: &[SourceLine],
+    whole_function: bool,
+    native_arm_names: bool,
+    use_memo: bool,
+) -> Option<Applied> {
+    let resolvers = Resolvers::new(set, &abi, platform);
     let pointer_size = u64::from(abi.pointer_size);
     // A variable's or a signature parameter's subscripts and steps count
     // in the elements the stored declaration gives it.
@@ -1492,13 +1605,14 @@ fn apply_page(
     } else {
         HashMap::new()
     };
+    let stack_pointer = store::stack_pointer(&abi);
     let mut context = Context {
         set,
         abi,
         resolvers,
         entry,
         artifact,
-        stack_pointer: store::stack_pointer(&abi),
+        stack_pointer,
         native_arm_names,
         arm_names: Vec::new(),
         vars: HashMap::new(),
@@ -1550,19 +1664,27 @@ fn apply_page(
         fields_kept: Vec::new(),
         fields_kept_count: 0,
     };
-    // The function's signature and typed variables, read once per set
-    // revision and decompilation artifact.
-    // (The set is immutable: what it says of a function is kept with it.)
-    let loaded = set.memo(&format!("types.loaded/{entry:x}/{artifact}"), || {
+    let loaded = if use_memo {
+        set.memo(&format!("types.loaded/{entry:x}/{artifact}"), || {
+            let (signature, withheld) = context.load_signature(lines);
+            context.load_variables();
+            Loaded {
+                signature,
+                withheld,
+                vars: std::mem::take(&mut context.vars),
+                slots: std::mem::take(&mut context.slots),
+            }
+        })
+    } else {
         let (signature, withheld) = context.load_signature(lines);
         context.load_variables();
-        Loaded {
+        Arc::new(Loaded {
             signature,
             withheld,
             vars: std::mem::take(&mut context.vars),
             slots: std::mem::take(&mut context.slots),
-        }
-    });
+        })
+    };
     context.vars = loaded.vars.clone();
     context.slots = loaded.slots.clone();
     // The first page read may contain only a recursive call. Decide the
@@ -1591,13 +1713,13 @@ fn apply_page(
     }
     // The header line the prototype replaces, found before planning: the
     // parameters whose type it shows are planned like applied variables.
-    let header = signature.as_ref().and_then(|(name, sig, _)| {
+    let header = signature.as_ref().and_then(|(name, sig, source)| {
         if context.signature_withheld {
             return None;
         }
         lines.iter().enumerate().find_map(|(index, line)| {
             context
-                .header(line, name.as_deref(), sig)
+                .header(line, name.as_deref(), sig, source)
                 .map(|edit| (index, edit))
         })
     });
@@ -1671,11 +1793,10 @@ fn apply_page(
             "decl": c::render_signature(name.as_deref().unwrap_or("f"), sig),
             "source": source,
         });
-        // The header is rewritten only when the pseudocode has the
-        // signature's parameter count; a caller that set the signature can
-        // tell whether the text shows it.
-        if !header_done {
-            summary["signature"]["header_rewritten"] = json!(false);
+        // Report whether the header was rewritten (always for DEBUG_INFO, and
+        // on failure for other sources; IMPORTED sets it explicitly below).
+        if !header_done || source == store::DEBUG_INFO {
+            summary["signature"]["header_rewritten"] = json!(header_done);
         }
         if context.signature_withheld {
             let reason = arm_reason.unwrap_or(
@@ -1910,6 +2031,25 @@ pub fn summary_kept(applied: &Applied, kept: usize) -> Value {
     summary
 }
 
+/// Floating-point scalar (including typedef'd/qualified float or double).
+fn float_class(ty: &Ty, abi: &Abi, resolver: &dyn Resolver, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match ty {
+        Ty::Base { encoding, size, .. } => *encoding == Encoding::Float && *size <= 8,
+        Ty::Qualified { ty, .. } => float_class(ty, abi, resolver, depth + 1),
+        Ty::Named {
+            kind: DefKind::Typedef,
+            name,
+        } => resolver
+            .lookup(DefKind::Typedef, name)
+            .and_then(|def| def.target)
+            .is_some_and(|target| float_class(&target, abi, resolver, depth + 1)),
+        _ => false,
+    }
+}
+
 /// Integer, pointer or enum: passed in an integer argument register.
 fn integer_class(ty: &Ty, abi: &Abi, resolver: &dyn Resolver, depth: usize) -> bool {
     if depth > 16 {
@@ -2070,24 +2210,33 @@ impl Context<'_> {
         let name = entry.value["name"].as_str().map(str::to_owned);
         // Parameters by argument register.
         let registers = store::argument_registers(&self.abi);
-        let positional = self.abi.name.starts_with("win64") && !self.abi.name.contains("arm");
+        let float_registers = store::float_argument_registers(&self.abi);
+        let ppc64_like =
+            self.abi.name.starts_with("cell-ppu") || self.abi.name.starts_with("ppc64");
+        let positional =
+            (self.abi.name.starts_with("win64") && !self.abi.name.contains("arm")) || ppc64_like;
         let mut next = 0;
+        let mut next_float = 0;
         let mut entries: Vec<(String, Ty, Option<String>)> = Vec::new();
         for (index, (param, ty)) in signature.params.iter().enumerate() {
             let integer = integer_class(ty, &self.abi, &self.resolvers, 0);
+            let floating = !integer && float_class(ty, &self.abi, &self.resolvers, 0);
+            if floating {
+                if let Some(freg) = float_registers.get(next_float) {
+                    entries.push((
+                        (*freg).to_owned(),
+                        ty.clone(),
+                        (!param.is_empty()).then(|| param.clone()),
+                    ));
+                }
+                next_float += 1;
+                // On PPC64 ELFv1 / Cell PPU ILP32 (and Win64), float params
+                // also consume a positional GPR save-area slot (`index`).
+                continue;
+            }
             let slot = if positional { index } else { next };
             if !integer {
-                if positional {
-                    continue;
-                }
-                let floating = matches!(
-                    ty,
-                    Ty::Base {
-                        encoding: Encoding::Float,
-                        ..
-                    }
-                );
-                if floating {
+                if positional && !ppc64_like {
                     continue;
                 }
                 // A struct passed by value: later positions are unknown.
@@ -2411,6 +2560,7 @@ impl Context<'_> {
         line: &SourceLine,
         name: Option<&str>,
         sig: &Signature,
+        source: &str,
     ) -> Option<LineEdit> {
         let function = line.tokens.iter().find(|token| {
             token.kind == TokenKind::Function
@@ -2521,12 +2671,18 @@ impl Context<'_> {
             let returns_function = sig.ret.as_ref().is_some_and(|ret| {
                 matches!(self.strip(ret), Ty::Pointer { ref to, .. } if matches!(self.strip(to), Ty::Function(_)))
             });
-            // A function the binary names keeps its header: its symbol
-            // (a mangled C++ name states every parameter) is evidence of
-            // the count that a prototype of another count contradicts.
+            // A function the binary names keeps its header unless the
+            // prototype itself comes from observed debug info (DWARF/PDB)
+            // of this binary: inferred extra registers are trimmed cleanly.
             let unnamed = token_text(&line.text, function)
                 .is_some_and(|text| text == format!("sub_{:x}", self.entry));
-            if !in_order || !integers || sig.variadic || returns_function || !unnamed {
+            let debug_info = source == store::DEBUG_INFO;
+            if !in_order
+                || !integers
+                || sig.variadic
+                || returns_function
+                || (!unnamed && !debug_info)
+            {
                 return None;
             }
         }

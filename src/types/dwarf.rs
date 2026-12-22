@@ -15,8 +15,8 @@
 //! across units.
 
 use crate::types::model::{
-    DebugInfo, DebugLimits, DefKind, Encoding, Field, Function, Global, Location, MAX_MEMBERS,
-    MAX_NAME_BYTES, MAX_TYPE_DEPTH, Signature, Ty, TypeDef, Variable,
+    CompileUnit, DebugInfo, DebugLimits, DefKind, Encoding, Field, Function, Global, Location,
+    MAX_MEMBERS, MAX_NAME_BYTES, MAX_TYPE_DEPTH, Signature, Ty, TypeDef, Variable,
 };
 use std::collections::HashMap;
 
@@ -34,6 +34,8 @@ pub struct Sections<'a> {
     pub rnglists: Option<&'a [u8]>,
     /// DWARF 4 `.debug_types`.
     pub types: Option<&'a [u8]>,
+    /// `.debug_line` (for CU source-file tables and `DW_AT_decl_file`).
+    pub line: Option<&'a [u8]>,
 }
 
 /// The target architecture, for register names.
@@ -43,8 +45,27 @@ pub enum Arch {
     X86,
     Aarch64,
     Arm,
+    PowerPc64,
+    PowerPc32,
     Other,
 }
+
+const PPC_R: [&str; 32] = [
+    "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14",
+    "r15", "r16", "r17", "r18", "r19", "r20", "r21", "r22", "r23", "r24", "r25", "r26", "r27",
+    "r28", "r29", "r30", "r31",
+];
+const PPC_F: [&str; 32] = [
+    "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13", "f14",
+    "f15", "f16", "f17", "f18", "f19", "f20", "f21", "f22", "f23", "f24", "f25", "f26", "f27",
+    "f28", "f29", "f30", "f31",
+];
+const PPC_V: [&str; 32] = [
+    "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14",
+    "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27",
+    "v28", "v29", "v30", "v31",
+];
+const PPC_CR: [&str; 8] = ["cr0", "cr1", "cr2", "cr3", "cr4", "cr5", "cr6", "cr7"];
 
 const X86_64_REGS: [&str; 33] = [
     "rax", "rdx", "rcx", "rbx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12", "r13",
@@ -95,6 +116,19 @@ pub fn register_name(arch: Arch, number: u16) -> Option<&'static str> {
         Arch::Arm => match n {
             0..=15 => ARM_R.get(n).copied(),
             256..=287 => ARM_D.get(n - 256).copied(),
+            _ => None,
+        },
+        Arch::PowerPc64 | Arch::PowerPc32 => match n {
+            0..=31 => PPC_R.get(n).copied(),
+            32..=63 => PPC_F.get(n - 32).copied(),
+            64 => Some("cr"),
+            65 => Some("lr"),
+            66 => Some("ctr"),
+            68..=75 => PPC_CR.get(n - 68).copied(),
+            76 => Some("xer"),
+            77..=108 => PPC_V.get(n - 77).copied(),
+            109 => Some("vrsave"),
+            1124..=1155 => PPC_V.get(n - 1124).copied(),
             _ => None,
         },
         Arch::Other => None,
@@ -181,21 +215,28 @@ mod at {
     pub const BYTE_SIZE: u16 = 0x0b;
     pub const BIT_OFFSET: u16 = 0x0c;
     pub const BIT_SIZE: u16 = 0x0d;
+    pub const STMT_LIST: u16 = 0x10;
     pub const LOW_PC: u16 = 0x11;
     pub const HIGH_PC: u16 = 0x12;
+    pub const COMP_DIR: u16 = 0x1b;
     pub const CONST_VALUE: u16 = 0x1c;
+    pub const CONTAINING_TYPE: u16 = 0x1d;
     pub const LOWER_BOUND: u16 = 0x22;
+    pub const PRODUCER: u16 = 0x25;
     pub const UPPER_BOUND: u16 = 0x2f;
     pub const ABSTRACT_ORIGIN: u16 = 0x31;
     pub const CALLING_CONVENTION: u16 = 0x36;
     pub const COUNT: u16 = 0x37;
     pub const DATA_MEMBER_LOCATION: u16 = 0x38;
+    pub const DECL_FILE: u16 = 0x3a;
+    pub const DECL_LINE: u16 = 0x3b;
     pub const DECLARATION: u16 = 0x3c;
     pub const ENCODING: u16 = 0x3e;
     pub const EXTERNAL: u16 = 0x3f;
     pub const FRAME_BASE: u16 = 0x40;
     pub const SPECIFICATION: u16 = 0x47;
     pub const TYPE: u16 = 0x49;
+    pub const VIRTUALITY: u16 = 0x4c;
     pub const ENTRY_PC: u16 = 0x52;
     pub const RANGES: u16 = 0x55;
     pub const DATA_BIT_OFFSET: u16 = 0x6b;
@@ -207,6 +248,7 @@ mod at {
     pub const DWO_NAME: u16 = 0x76;
     pub const ALIGNMENT: u16 = 0x88;
     pub const MIPS_LINKAGE_NAME: u16 = 0x2007;
+    pub const GNU_VECTOR: u16 = 0x2107;
     pub const GNU_DWO_NAME: u16 = 0x2130;
     pub const GNU_RANGES_BASE: u16 = 0x2132;
     pub const GNU_ADDR_BASE: u16 = 0x2133;
@@ -1321,6 +1363,8 @@ struct RawFunc {
     locals: Vec<RawVar>,
     frame_base: FrameBase,
     vars_cut: bool,
+    decl_file: Option<u64>,
+    decl_line: Option<u32>,
 }
 
 enum Bits {
@@ -1356,8 +1400,11 @@ struct RawDef {
     decl: bool,
     fields: Vec<RawField>,
     enumerators: Vec<(String, Attr<'static>)>,
+    virtual_bases: Vec<Option<RefOrSig>>,
     target: Option<RefOrSig>,
     cut: bool,
+    decl_file: Option<u64>,
+    decl_line: Option<u32>,
 }
 
 struct RawGlobal {
@@ -1366,6 +1413,8 @@ struct RawGlobal {
     chain: Option<DieRef>,
     ty: Option<RefOrSig>,
     address: u64,
+    decl_file: Option<u64>,
+    decl_line: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -1462,6 +1511,9 @@ struct Ctx<'a, 'l> {
     funcs: Vec<RawFunc>,
     defs: Vec<RawDef>,
     globals: Vec<RawGlobal>,
+    // current compile-unit metadata & `.debug_line` file table (1-based index -> path)
+    cu_info: Option<CompileUnit>,
+    cu_files: Vec<String>,
     // merging
     def_index: HashMap<(DefKind, String), Vec<usize>>,
     anon_index: HashMap<String, String>,
@@ -1503,6 +1555,7 @@ pub fn read(
     cut(".debug_ranges", &mut s.ranges, &mut out);
     cut(".debug_rnglists", &mut s.rnglists, &mut out);
     cut(".debug_types", &mut s.types, &mut out);
+    cut(".debug_line", &mut s.line, &mut out);
 
     if s.info.is_none() && s.types.is_none() {
         out.problem("no .debug_info section");
@@ -1539,6 +1592,8 @@ pub fn read(
         funcs: Vec::new(),
         defs: Vec::new(),
         globals: Vec::new(),
+        cu_info: None,
+        cu_files: Vec::new(),
         def_index: HashMap::new(),
         anon_index: HashMap::new(),
         seen_funcs: HashMap::new(),
@@ -1818,6 +1873,8 @@ impl<'a, 'l> Ctx<'a, 'l> {
         self.funcs.clear();
         self.defs.clear();
         self.globals.clear();
+        self.cu_info = None;
+        self.cu_files.clear();
         self.scope_names.clear();
         self.memo.clear();
         self.unit_ty_budget = (u.end - u.die_start)
@@ -1974,6 +2031,36 @@ impl<'a, 'l> Ctx<'a, 'l> {
         match tg {
             tag::COMPILE_UNIT | tag::PARTIAL_UNIT | tag::TYPE_UNIT => {
                 frame.top = true;
+                if tg == tag::COMPILE_UNIT {
+                    let name = self.rd.name(u, attrs, at::NAME).unwrap_or_default();
+                    let comp_dir = self.rd.name(u, attrs, at::COMP_DIR);
+                    let producer = self.rd.name(u, attrs, at::PRODUCER);
+                    let (low_pc, high_pc) = match self.rd.code_range(u, attrs) {
+                        Some((lo, hi)) => (Some(lo), hi),
+                        None => (None, None),
+                    };
+                    let stmt_list = find(attrs, at::STMT_LIST).and_then(|a| match a.val {
+                        Val::SecOff(v) | Val::U(v) => Some(v as usize),
+                        _ => None,
+                    });
+                    self.cu_files = stmt_list
+                        .and_then(|off| {
+                            self.rd.s.line.map(|sec| {
+                                parse_line_files(sec, off, self.rd.le, comp_dir.as_deref())
+                            })
+                        })
+                        .unwrap_or_default();
+                    self.cu_info = Some(CompileUnit {
+                        name,
+                        comp_dir,
+                        producer,
+                        low_pc,
+                        high_pc,
+                        source_files: self.cu_files.clone(),
+                        functions: Vec::new(),
+                        types: Vec::new(),
+                    });
+                }
             }
             tag::NAMESPACE => {
                 let n = self
@@ -2048,8 +2135,13 @@ impl<'a, 'l> Ctx<'a, 'l> {
                     decl,
                     fields: Vec::new(),
                     enumerators: Vec::new(),
+                    virtual_bases: Vec::new(),
                     target,
                     cut: false,
+                    decl_file: find(attrs, at::DECL_FILE).and_then(const_u),
+                    decl_line: find(attrs, at::DECL_LINE)
+                        .and_then(const_u)
+                        .and_then(|v| u32::try_from(v).ok()),
                 });
                 if kind != DefKind::Typedef {
                     frame.def = Some(self.defs.len() - 1);
@@ -2075,6 +2167,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                     return frame;
                 }
                 let Some(di) = parent.def else { return frame };
+                let mut complex_loc = false;
                 let offset = match find(attrs, at::DATA_MEMBER_LOCATION) {
                     None => 0,
                     Some(a) => match a.val {
@@ -2085,14 +2178,32 @@ impl<'a, 'l> Ctx<'a, 'l> {
                             match r.u8() {
                                 Ok(op::PLUS_UCONST) => match r.uleb() {
                                     Ok(v) if r.at_end() => v,
-                                    _ => 0,
+                                    _ => {
+                                        complex_loc = true;
+                                        0
+                                    }
                                 },
-                                _ => 0,
+                                _ => {
+                                    complex_loc = true;
+                                    0
+                                }
                             }
                         }
                         _ => 0,
                     },
                 };
+                if tg == tag::INHERITANCE
+                    && (complex_loc
+                        || find(attrs, at::VIRTUALITY)
+                            .and_then(const_u)
+                            .is_some_and(|v| v != 0))
+                {
+                    let def = &mut self.defs[di];
+                    if def.virtual_bases.len() < MAX_MEMBERS {
+                        def.virtual_bases.push(ref_of(attrs, at::TYPE));
+                    }
+                    return frame;
+                }
                 let bit_size = find(attrs, at::BIT_SIZE)
                     .and_then(const_u)
                     .and_then(|v| u32::try_from(v).ok());
@@ -2220,6 +2331,10 @@ impl<'a, 'l> Ctx<'a, 'l> {
                             locals: Vec::new(),
                             frame_base: frame_base(&self.rd, attrs),
                             vars_cut: false,
+                            decl_file: find(attrs, at::DECL_FILE).and_then(const_u),
+                            decl_line: find(attrs, at::DECL_LINE)
+                                .and_then(const_u)
+                                .and_then(|v| u32::try_from(v).ok()),
                         });
                         frame.func = Some(self.funcs.len() - 1);
                         frame.direct = true;
@@ -2285,6 +2400,10 @@ impl<'a, 'l> Ctx<'a, 'l> {
                         chain,
                         ty: ref_of(attrs, at::TYPE),
                         address,
+                        decl_file: find(attrs, at::DECL_FILE).and_then(const_u),
+                        decl_line: find(attrs, at::DECL_LINE)
+                            .and_then(const_u)
+                            .and_then(|v| u32::try_from(v).ok()),
                     });
                 }
             }
@@ -2492,6 +2611,25 @@ impl<'a, 'l> Ctx<'a, 'l> {
                         size,
                     };
                 }
+                if has_flag(a, at::GNU_VECTOR) {
+                    let elem_size = self.type_size(inner, depth + 1);
+                    let total = size
+                        .or_else(|| {
+                            counts
+                                .first()
+                                .copied()
+                                .flatten()
+                                .zip(elem_size)
+                                .map(|(n, e)| n.saturating_mul(e))
+                        })
+                        .unwrap_or(16);
+                    let elem_name = crate::types::c::render(&elem, "");
+                    return Ty::Base {
+                        name: format!("__vector {elem_name}"),
+                        size: u32::try_from(total).unwrap_or(16),
+                        encoding: Encoding::Other,
+                    };
+                }
                 let mut t = elem;
                 for c in counts.into_iter().rev() {
                     t = Ty::Array {
@@ -2527,10 +2665,23 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 }
                 Ty::Function(Box::new(sig))
             }
-            tag::PTR_TO_MEMBER_TYPE => Ty::Unknown {
-                reason: "pointer to member".into(),
-                size,
-            },
+            tag::PTR_TO_MEMBER_TYPE => {
+                let class_ty =
+                    ref_of(a, at::CONTAINING_TYPE).map(|r| self.ty_opt(Some(r), depth + 1));
+                let member_ty = inner.map(|r| self.ty_opt(Some(r), depth + 1));
+                let reason = match (class_ty, member_ty) {
+                    (Some(c), Some(m)) => format!(
+                        "pointer to member ({} {}::*)",
+                        crate::types::c::render(&m, ""),
+                        crate::types::c::render(&c, "")
+                    ),
+                    _ => "pointer to member".into(),
+                };
+                Ty::Unknown {
+                    reason,
+                    size: size.or(Some(u.addr_size as u64)),
+                }
+            }
             tag::UNSPECIFIED_TYPE => {
                 let name = self.rd.name(u, a, at::NAME).unwrap_or_default();
                 if name == "decltype(nullptr)" || name == "nullptr_t" || name == "std::nullptr_t" {
@@ -2738,6 +2889,19 @@ impl<'a, 'l> Ctx<'a, 'l> {
                     } => {
                         let bs = byte_size.or_else(|| self.type_size(f.ty, 0));
                         match bs {
+                            Some(bs) if !self.rd.le && bs > 0 && bs <= 16 => {
+                                // Big-endian DWARF 2/3: `bit_offset` counts from the MSB
+                                // of the `bs`-byte storage unit starting at `unit`. Keep
+                                // `unit` exact so unaligned/packed big-endian units are
+                                // never rounded down to a different word boundary.
+                                let ub = bs as i128 * 8;
+                                let lsb = ub - bit_offset as i128 - size as i128;
+                                if lsb >= 0 && lsb + size as i128 <= ub {
+                                    (unit, Some((lsb as u32, size)))
+                                } else {
+                                    place_bits(unit as i128 * 8 + lsb, size, Some(bs))
+                                }
+                            }
                             Some(bs) => {
                                 let total = unit as i128 * 8 + bs as i128 * 8
                                     - bit_offset as i128
@@ -2755,6 +2919,13 @@ impl<'a, 'l> Ctx<'a, 'l> {
                     bits,
                 });
             }
+            for vb in rd.virtual_bases {
+                let vb_ty = self.ty_opt(vb, 0);
+                td.virtual_bases.push(crate::types::c::render(&vb_ty, ""));
+            }
+            td.source_file = self.resolve_decl_file(rd.decl_file);
+            td.decl_line = rd.decl_line;
+            td.compile_unit = self.cu_name();
             resolved.push(td);
         }
 
@@ -2804,6 +2975,9 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 params,
                 locals,
                 external: f.external || ci.external,
+                source_file: self.resolve_decl_file(f.decl_file),
+                decl_line: f.decl_line,
+                compile_unit: self.cu_name(),
             });
         }
 
@@ -2827,6 +3001,9 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 linkage_name,
                 address: g.address,
                 ty,
+                source_file: self.resolve_decl_file(g.decl_file),
+                decl_line: g.decl_line,
+                compile_unit: self.cu_name(),
             });
         }
 
@@ -2842,6 +3019,9 @@ impl<'a, 'l> Ctx<'a, 'l> {
         let anon_key = |td: &TypeDef| {
             let mut k = td.clone();
             k.name.clear();
+            k.compile_unit = None;
+            k.source_file = None;
+            k.decl_line = None;
             format!("{k:?}")
         };
         for _ in 0..MAX_TYPE_DEPTH {
@@ -2902,12 +3082,17 @@ impl<'a, 'l> Ctx<'a, 'l> {
             }
         }
 
+        let mut cu_types = Vec::new();
         for (i, td) in resolved.into_iter().enumerate() {
             if drop[i] {
                 continue;
             }
+            if !td.anonymous && !td.declaration_only {
+                cu_types.push(td.name.clone());
+            }
             self.add_def(td, u);
         }
+        let mut cu_funcs = Vec::new();
         for f in out_funcs {
             if self
                 .seen_funcs
@@ -2919,6 +3104,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
             if !self.room() {
                 break;
             }
+            cu_funcs.push(f.low);
             self.out.functions.push(f);
         }
         for g in out_globals {
@@ -2934,6 +3120,26 @@ impl<'a, 'l> Ctx<'a, 'l> {
             }
             self.out.globals.push(g);
         }
+        if let Some(mut cu) = self.cu_info.take() {
+            cu.functions = cu_funcs;
+            cu.types = cu_types;
+            self.out.compile_units.push(cu);
+        }
+    }
+
+    fn cu_name(&self) -> Option<String> {
+        self.cu_info
+            .as_ref()
+            .filter(|cu| !cu.name.is_empty())
+            .map(|cu| cu.name.clone())
+    }
+
+    fn resolve_decl_file(&self, file_index: Option<u64>) -> Option<String> {
+        let idx = file_index.and_then(|v| usize::try_from(v).ok())?;
+        if idx == 0 {
+            return None;
+        }
+        self.cu_files.get(idx - 1).cloned()
     }
 
     fn room(&mut self) -> bool {
@@ -3049,6 +3255,117 @@ fn subrange_count(a: &[Attr]) -> Option<u64> {
     } else {
         u64::try_from(n).ok()
     }
+}
+
+/// Parses the directory and file tables of one DWARF 2–4 `.debug_line` program
+/// header starting at `offset`. Returns 0-based entries corresponding to
+/// 1-based `DW_AT_decl_file` indices.
+fn parse_line_files(sec: &[u8], offset: usize, le: bool, comp_dir: Option<&str>) -> Vec<String> {
+    const MAX_LINE_FILES: usize = 8192;
+    if offset >= sec.len() {
+        return Vec::new();
+    }
+    let mut r = Rd::new(sec, offset, le);
+    let Ok(first) = r.u32() else {
+        return Vec::new();
+    };
+    let dwarf64 = first == 0xffff_ffff;
+    let Ok(unit_len) = (if dwarf64 {
+        r.u64()
+    } else {
+        Ok(u64::from(first))
+    }) else {
+        return Vec::new();
+    };
+    let unit_end = r.pos.saturating_add(unit_len as usize).min(sec.len());
+    let Ok(version) = r.u16() else {
+        return Vec::new();
+    };
+    if !(2..=4).contains(&version) {
+        return Vec::new();
+    }
+    let Ok(header_len) = r.offset(dwarf64) else {
+        return Vec::new();
+    };
+    let header_end = r.pos.saturating_add(header_len as usize).min(unit_end);
+    // min_insn_len, [max_ops_per_insn], default_is_stmt, line_base, line_range, opcode_base
+    if r.u8().is_err() {
+        return Vec::new();
+    }
+    if version >= 4 && r.u8().is_err() {
+        return Vec::new();
+    }
+    if r.u8().is_err() || r.u8().is_err() || r.u8().is_err() {
+        return Vec::new();
+    }
+    let Ok(opcode_base) = r.u8() else {
+        return Vec::new();
+    };
+    let std_ops = usize::from(opcode_base.saturating_sub(1));
+    if r.pos.saturating_add(std_ops) > header_end {
+        return Vec::new();
+    }
+    r.pos += std_ops;
+
+    let mut dirs: Vec<String> = Vec::new();
+    while r.pos < header_end {
+        let Ok(bytes) = r.cstr() else {
+            return Vec::new();
+        };
+        if bytes.is_empty() {
+            break;
+        }
+        if dirs.len() < MAX_LINE_FILES {
+            dirs.push(String::from_utf8_lossy(bytes).into_owned());
+        }
+    }
+
+    let is_abs = |p: &str| {
+        p.starts_with('/')
+            || p.starts_with('\\')
+            || (p.len() >= 3
+                && p.as_bytes()[0].is_ascii_alphabetic()
+                && p.as_bytes()[1] == b':'
+                && matches!(p.as_bytes()[2], b'/' | b'\\'))
+    };
+    let mut files: Vec<String> = Vec::new();
+    while r.pos < header_end && files.len() < MAX_LINE_FILES {
+        let Ok(bytes) = r.cstr() else {
+            break;
+        };
+        if bytes.is_empty() {
+            break;
+        }
+        let Ok(dir_idx) = r.uleb() else {
+            break;
+        };
+        if r.uleb().is_err() || r.uleb().is_err() {
+            break;
+        }
+        let name = String::from_utf8_lossy(bytes);
+        let full = if is_abs(&name) {
+            name.into_owned()
+        } else {
+            let dir = if dir_idx == 0 {
+                comp_dir
+            } else {
+                dirs.get(dir_idx as usize - 1).map(String::as_str)
+            };
+            match dir {
+                Some(d) if !d.is_empty() => {
+                    let sep = if d.ends_with('/') || d.ends_with('\\') {
+                        ""
+                    } else {
+                        "/"
+                    };
+                    format!("{d}{sep}{name}")
+                }
+                _ => name.into_owned(),
+            }
+        };
+        files.push(full);
+    }
+    files
 }
 
 /// Place a bitfield given its absolute bit offset (LSB-relative within
@@ -3208,6 +3525,7 @@ mod tests {
                 ranges: self.get(".debug_ranges"),
                 rnglists: self.get(".debug_rnglists"),
                 types: self.get(".debug_types"),
+                line: self.get(".debug_line"),
             }
         }
 
@@ -3217,6 +3535,8 @@ mod tests {
                 3 => Arch::X86,
                 183 => Arch::Aarch64,
                 40 => Arch::Arm,
+                21 => Arch::PowerPc64,
+                20 => Arch::PowerPc32,
                 _ => Arch::Other,
             }
         }

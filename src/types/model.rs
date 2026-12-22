@@ -10,8 +10,9 @@ pub const MAX_TYPE_DEPTH: usize = 32;
 /// Fields of one struct or union, enumerators of one enum, parameters of one
 /// function type.
 pub const MAX_MEMBERS: usize = 4096;
-/// Bytes of one identifier.
-pub const MAX_NAME_BYTES: usize = 256;
+/// Bytes of one identifier (fits within `annotations::MAX_KEY_BYTES` = 512
+/// while keeping long C++ template instantiations intact).
+pub const MAX_NAME_BYTES: usize = 512;
 /// Problems kept per result; later ones are only counted.
 pub const MAX_PROBLEMS: usize = 256;
 
@@ -96,6 +97,44 @@ impl Abi {
         align_8: 8,
         wchar_size: 4,
         big_endian: false,
+    };
+    /// PlayStation 3 Cell OS PPU ILP32 ABI (SNC / GCC): big-endian, 32-bit
+    /// pointers and `long`, 64-bit `long double`, 2-byte `wchar_t`.
+    pub const CELL_PPU_ILP32: Abi = Abi {
+        name: "cell-ppu-ilp32",
+        pointer_size: 4,
+        long_size: 4,
+        long_double: (8, 8),
+        align_8: 8,
+        wchar_size: 2,
+        big_endian: true,
+    };
+    pub const PPC64_BE: Abi = Abi {
+        name: "ppc64-be",
+        pointer_size: 8,
+        long_size: 8,
+        long_double: (16, 16),
+        align_8: 8,
+        wchar_size: 4,
+        big_endian: true,
+    };
+    pub const PPC64_LE: Abi = Abi {
+        name: "ppc64-le",
+        pointer_size: 8,
+        long_size: 8,
+        long_double: (16, 16),
+        align_8: 8,
+        wchar_size: 4,
+        big_endian: false,
+    };
+    pub const PPC32_BE: Abi = Abi {
+        name: "ppc32-be",
+        pointer_size: 4,
+        long_size: 4,
+        long_double: (16, 16),
+        align_8: 8,
+        wchar_size: 4,
+        big_endian: true,
     };
 }
 
@@ -234,6 +273,15 @@ pub struct TypeDef {
     /// `#pragma pack(n)` or `__attribute__((packed))` (1) in force, when the
     /// producer knows it.
     pub pack: Option<u32>,
+    /// Virtual base class names when DWARF describes virtual inheritance
+    /// (resolved via vtable offset at runtime rather than a fixed byte offset).
+    pub virtual_bases: Vec<String>,
+    /// Source file path from DWARF (`DW_AT_decl_file` + `.debug_line`) when known.
+    pub source_file: Option<String>,
+    /// Declaration line number from DWARF (`DW_AT_decl_line`) when known.
+    pub decl_line: Option<u32>,
+    /// Compile unit / object source file (`DW_TAG_compile_unit` `DW_AT_name`).
+    pub compile_unit: Option<String>,
 }
 
 impl TypeDef {
@@ -249,6 +297,10 @@ impl TypeDef {
             target: None,
             declaration_only: false,
             pack: None,
+            virtual_bases: Vec::new(),
+            source_file: None,
+            decl_line: None,
+            compile_unit: None,
         }
     }
 }
@@ -297,6 +349,12 @@ pub struct Function {
     pub locals: Vec<Variable>,
     /// The function is external (visible outside its unit).
     pub external: bool,
+    /// Source file path from DWARF (`DW_AT_decl_file` + `.debug_line`) when known.
+    pub source_file: Option<String>,
+    /// Declaration line number from DWARF (`DW_AT_decl_line`) when known.
+    pub decl_line: Option<u32>,
+    /// Compile unit / object source file (`DW_TAG_compile_unit` `DW_AT_name`).
+    pub compile_unit: Option<String>,
 }
 
 /// A function a debug file names only by a public symbol: a PDB `S_PUB32`
@@ -331,6 +389,26 @@ pub struct Global {
     pub linkage_name: Option<String>,
     pub address: u64,
     pub ty: Ty,
+    /// Source file path from DWARF (`DW_AT_decl_file` + `.debug_line`) when known.
+    pub source_file: Option<String>,
+    /// Declaration line number from DWARF (`DW_AT_decl_line`) when known.
+    pub decl_line: Option<u32>,
+    /// Compile unit / object source file (`DW_TAG_compile_unit` `DW_AT_name`).
+    pub compile_unit: Option<String>,
+}
+
+/// One DWARF compile unit / object cluster: its source path, build directory,
+/// address range, `.debug_line` header/source files, and clustered functions & types.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CompileUnit {
+    pub name: String,
+    pub comp_dir: Option<String>,
+    pub producer: Option<String>,
+    pub low_pc: Option<u64>,
+    pub high_pc: Option<u64>,
+    pub source_files: Vec<String>,
+    pub functions: Vec<u64>,
+    pub types: Vec<String>,
 }
 
 /// Facts that tie a debug file to an image.
@@ -363,6 +441,9 @@ pub struct DebugInfo {
     /// read from decorated names.
     pub public_functions: Vec<PublicFunction>,
     pub globals: Vec<Global>,
+    /// DWARF compile-unit / object clusters with source file tables and
+    /// per-object function & type membership.
+    pub compile_units: Vec<CompileUnit>,
     /// Compilation units (DWARF) or modules (PDB) read, and how many could
     /// not be read.
     pub units: usize,
