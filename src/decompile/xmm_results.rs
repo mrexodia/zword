@@ -1633,18 +1633,28 @@ pub(crate) fn hidden(
     observed: Observed,
 ) -> Vec<Hidden> {
     let arguments = convention.arguments();
-    let index: BTreeMap<u64, usize> = ir
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(position, block)| (block.start, position))
-        .collect();
+    let sorted = ir.blocks.is_sorted_by_key(|b| b.start);
+    let fallback_index: Option<BTreeMap<u64, usize>> = (!sorted).then(|| {
+        ir.blocks
+            .iter()
+            .enumerate()
+            .map(|(position, block)| (block.start, position))
+            .collect()
+    });
+    let block_index = |addr: u64| -> Option<usize> {
+        if let Some(map) = &fallback_index {
+            map.get(&addr).copied()
+        } else {
+            let pos = ir.blocks.partition_point(|b| b.start < addr);
+            (pos < ir.blocks.len() && ir.blocks[pos].start == addr).then_some(pos)
+        }
+    };
     let exit_code = |block: &crate::ir::IrBlock| {
         let Some(last) = block.instructions.last() else {
             return Exit::Other;
         };
         let leaves = |target: &ControlTarget| match target {
-            ControlTarget::Direct { address } => !index.contains_key(address),
+            ControlTarget::Direct { address } => block_index(*address).is_none(),
             _ => block.successors.is_empty(),
         };
         if last.effects.iter().any(|effect| {
@@ -1813,7 +1823,7 @@ pub(crate) fn hidden(
             block
                 .successors
                 .iter()
-                .filter_map(|start| index.get(start).copied())
+                .filter_map(|start| block_index(*start))
                 .collect()
         })
         .collect();

@@ -592,6 +592,126 @@ pub fn run(graph: &FunctionGraph, context: &Context) -> Output {
     run_with(graph, context, &NoCallees)
 }
 
+/// Decompile a batch of function graphs across `workers` threads using a
+/// lock-free atomic work queue, preserving input order and producing
+/// bit-identical [`Decompilation`] outputs to sequential [`run`] calls while
+/// releasing intermediate IR/SSA/Emitted artifacts on each worker thread.
+pub fn decompile_batch_parallel(
+    graphs: &[FunctionGraph],
+    context: &Context,
+    workers: usize,
+) -> Vec<Decompilation> {
+    if graphs.is_empty() {
+        return Vec::new();
+    }
+    let threads = workers.max(1).min(graphs.len());
+    if threads == 1 {
+        return graphs
+            .iter()
+            .map(|g| run(g, context).decompilation)
+            .collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut slots: Vec<Option<Decompilation>> = (0..graphs.len()).map(|_| None).collect();
+    let chunks: Vec<Vec<(usize, Decompilation)>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let next_ref = &next;
+            handles.push(s.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= graphs.len() {
+                        break;
+                    }
+                    local.push((idx, run(&graphs[idx], context).decompilation));
+                }
+                local
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("decompile worker panicked"))
+            .collect()
+    });
+    for local in chunks {
+        for (idx, out) in local {
+            slots[idx] = Some(out);
+        }
+    }
+    slots
+        .into_iter()
+        .map(|o| o.expect("every graph decompiled"))
+        .collect()
+}
+
+/// Analyze CFGs (no assembly text) and decompile a batch of function entry
+/// addresses in parallel across `workers` threads, preserving input order and
+/// producing bit-identical [`Decompilation`] outputs while releasing each
+/// function's intermediate `FunctionGraph`/`FunctionIr`/`PrunedSsa` on the
+/// worker thread.
+pub fn analyze_and_decompile_parallel(
+    image: &crate::image::Image,
+    entries: &[u64],
+    limits: crate::analysis::Limits,
+    context: &Context,
+    workers: usize,
+) -> Vec<anyhow::Result<Decompilation>> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let threads = workers.max(1).min(entries.len());
+    if threads == 1 {
+        return entries
+            .iter()
+            .map(|&addr| {
+                let graph = crate::analysis::analyze_function_no_text(image, addr, limits, None)?;
+                Ok(run_owned(graph, context).decompilation)
+            })
+            .collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut slots: Vec<Option<anyhow::Result<Decompilation>>> =
+        (0..entries.len()).map(|_| None).collect();
+    let chunks: Vec<Vec<(usize, anyhow::Result<Decompilation>)>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let next_ref = &next;
+            handles.push(s.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= entries.len() {
+                        break;
+                    }
+                    let res = crate::analysis::analyze_function_no_text(
+                        image,
+                        entries[idx],
+                        limits,
+                        None,
+                    )
+                    .map(|graph| run_owned(graph, context).decompilation);
+                    local.push((idx, res));
+                }
+                local
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("analyze_and_decompile worker panicked"))
+            .collect()
+    });
+    for local in chunks {
+        for (idx, out) in local {
+            slots[idx] = Some(out);
+        }
+    }
+    slots
+        .into_iter()
+        .map(|o| o.expect("every entry processed"))
+        .collect()
+}
+
 /// As `run`, with names and prototypes of callees from `callees`; see
 /// `run_owned_with`.
 pub fn run_with(graph: &FunctionGraph, context: &Context, callees: &dyn CalleeSource) -> Output {

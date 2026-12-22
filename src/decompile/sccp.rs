@@ -10,8 +10,6 @@
 //! that constant, a branch on a constant becomes a jump, and blocks no edge
 //! reaches are removed with their instructions recorded as never executed.
 
-use std::collections::HashSet;
-
 use super::dom;
 use super::eval::mips_divide;
 use super::hir::{
@@ -60,13 +58,39 @@ struct Solver<'a> {
     /// Blocks whose branch tests a value.
     branches: IdMap<ValueId, Vec<BlockId>>,
     executable: Vec<bool>,
-    // Pairs the input chooses: the randomly keyed hasher (`id_hash`).
-    edges: HashSet<(BlockId, BlockId)>,
+    /// Flat CSR array of executable `(block -> succ)` edges aligned with each
+    /// block's `succs` slice (`succ_offsets[block] + succ_index`), replacing
+    /// `HashSet<(BlockId, BlockId)>` with O(1) indexed access.
+    succ_offsets: Vec<u32>,
+    edge_exec: Vec<bool>,
     flow: Vec<(BlockId, BlockId)>,
     pending: Vec<ValueId>,
 }
 
 impl Solver<'_> {
+    #[inline]
+    fn edge_is_exec(&self, from: BlockId, to: BlockId) -> bool {
+        let base = self.succ_offsets[from as usize] as usize;
+        for (i, &succ) in self.function.blocks[from as usize].succs.iter().enumerate() {
+            if succ == to && self.edge_exec[base + i] {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn mark_edge_exec(&mut self, from: BlockId, to: BlockId) -> bool {
+        let base = self.succ_offsets[from as usize] as usize;
+        let mut newly = false;
+        for (i, &succ) in self.function.blocks[from as usize].succs.iter().enumerate() {
+            if succ == to && !std::mem::replace(&mut self.edge_exec[base + i], true) {
+                newly = true;
+            }
+        }
+        newly
+    }
+
     fn of(&self, id: ValueId) -> Lattice {
         self.lattice[id as usize]
     }
@@ -98,7 +122,7 @@ impl Solver<'_> {
             Op::Phi { inputs, .. } => {
                 let mut result = Lattice::Unseen;
                 for &(from, input) in inputs.iter() {
-                    if self.edges.contains(&(from, block)) {
+                    if self.edge_is_exec(from, block) {
                         result = meet(result, self.of(input));
                     }
                 }
@@ -230,7 +254,7 @@ impl Solver<'_> {
         };
         budget.spend(targets.len() as u64 + 1)?;
         for &target in targets {
-            if self.edges.insert((block, target)) {
+            if self.mark_edge_exec(block, target) {
                 self.flow.push((block, target));
             }
         }
@@ -312,6 +336,13 @@ pub fn run(function: &mut Function, budget: &mut Budget) -> Result<Outcome, Limi
             next[operand as usize] += 1;
         });
     }
+    let mut succ_offsets = Vec::with_capacity(blocks + 1);
+    let mut total_succs = 0u32;
+    for block in &function.blocks {
+        succ_offsets.push(total_succs);
+        total_succs += block.succs.len() as u32;
+    }
+    succ_offsets.push(total_succs);
     let mut solver = Solver {
         function,
         lattice,
@@ -320,7 +351,8 @@ pub fn run(function: &mut Function, budget: &mut Budget) -> Result<Outcome, Limi
         users,
         branches,
         executable: vec![false; blocks],
-        edges: HashSet::new(),
+        succ_offsets,
+        edge_exec: vec![false; total_succs as usize],
         flow: Vec::new(),
         pending: Vec::new(),
     };
@@ -328,50 +360,71 @@ pub fn run(function: &mut Function, budget: &mut Budget) -> Result<Outcome, Limi
     let Solver {
         lattice,
         executable,
-        edges,
+        succ_offsets,
+        edge_exec,
         ..
     } = solver;
 
-    // Dominators of the folded graph are computed before anything is
-    // changed, so a cap leaves the function untouched.
-    let mut folded: Vec<Option<BlockId>> = vec![None; blocks];
-    let mut successors: Vec<dom::Edges> = Vec::with_capacity(blocks);
+    // Fast check: verify no executable branch has an unseen condition and see
+    // whether any block became unreachable or any branch folded to a constant.
+    let mut any_folded = false;
+    let mut all_exec = true;
     for (index, block) in function.blocks.iter().enumerate() {
-        let index = index as BlockId;
-        if !executable[index as usize] {
-            successors.push(dom::Edges::new());
+        if !executable[index] {
+            all_exec = false;
             continue;
         }
-        if let Terminator::Branch { cond, .. } = &block.term
-            && lattice[*cond as usize] == Lattice::Unseen
-        {
-            // A block that runs tests a value nothing was learned about:
-            // the function is not in the form this pass relies on.
-            return Ok(Outcome::default());
+        if let Terminator::Branch { cond, .. } = &block.term {
+            match lattice[*cond as usize] {
+                Lattice::Unseen => return Ok(Outcome::default()),
+                Lattice::Constant(_) => any_folded = true,
+                Lattice::Varies => {}
+            }
         }
-        if let Terminator::Branch { cond, then_, else_ } = &block.term
-            && let Lattice::Constant(constant) = lattice[*cond as usize]
-        {
-            let target = if constant == 1 { *then_ } else { *else_ };
-            folded[index as usize] = Some(target);
-            successors.push(smallvec::smallvec![target]);
-            continue;
+    }
+    let mut folded: Vec<Option<BlockId>> = Vec::new();
+    let mut successors: Vec<dom::Edges> = Vec::new();
+    let order: Vec<BlockId>;
+    let mut remap: Vec<u32> = Vec::new();
+    let cfg_changes = if !all_exec || any_folded {
+        folded = vec![None; blocks];
+        successors = Vec::with_capacity(blocks);
+        for (index, block) in function.blocks.iter().enumerate() {
+            let index = index as BlockId;
+            if !executable[index as usize] {
+                successors.push(dom::Edges::new());
+                continue;
+            }
+            if let Terminator::Branch { cond, then_, else_ } = &block.term
+                && let Lattice::Constant(constant) = lattice[*cond as usize]
+            {
+                let target = if constant == 1 { *then_ } else { *else_ };
+                folded[index as usize] = Some(target);
+                successors.push(smallvec::smallvec![target]);
+                continue;
+            }
+            let base = succ_offsets[index as usize] as usize;
+            successors.push(
+                block
+                    .succs
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| edge_exec[base + i])
+                    .map(|(_, &target)| target)
+                    .collect(),
+            );
         }
-        successors.push(
-            block
-                .succs
-                .iter()
-                .copied()
-                .filter(|&target| edges.contains(&(index, target)))
-                .collect(),
-        );
-    }
-    let order = dom::reverse_postorder_by(blocks, |node| &successors[node], 0, budget)?;
-    let mut remap = vec![u32::MAX; blocks];
-    for (position, &old) in order.iter().enumerate() {
-        remap[old as usize] = position as u32;
-    }
-    let cfg_changes = order.len() != blocks || folded.iter().any(Option::is_some);
+        order = dom::reverse_postorder_by(blocks, |node| &successors[node], 0, budget)?;
+        remap = vec![u32::MAX; blocks];
+        for (position, &old) in order.iter().enumerate() {
+            remap[old as usize] = position as u32;
+        }
+        order.len() != blocks || any_folded
+    } else {
+        // Every block executed and no branch folded; blocks are already in RPO.
+        order = (0..blocks as BlockId).collect();
+        false
+    };
     let mut new_successors: Vec<dom::Edges> = Vec::new();
     let mut new_predecessors: Vec<dom::Edges> = Vec::new();
     let mut tree = None;
@@ -427,7 +480,13 @@ pub fn run(function: &mut Function, budget: &mut Budget) -> Result<Outcome, Limi
             match &value.op {
                 Op::Phi { inputs, .. } => {
                     for &(from, input) in inputs.iter() {
-                        if edges.contains(&(from, old)) {
+                        let base = succ_offsets[from as usize] as usize;
+                        if function.blocks[from as usize]
+                            .succs
+                            .iter()
+                            .enumerate()
+                            .any(|(i, &s)| s == old && edge_exec[base + i])
+                        {
                             consumed.push(input);
                         }
                     }
@@ -580,13 +639,13 @@ pub fn fold_read_only(function: &mut Function, read: &dyn Fn(u64, u16) -> Option
     folded
 }
 
-/// Pairs of identifiers are paired by the analysed binary, so a map keyed
-/// by them keeps the randomly keyed default hasher (`id_hash`).
+/// Executable edges live in a flat CSR `Vec<bool>` aligned with each block's
+/// `succs` slice, eliminating hash-collision DoS entirely.
 #[cfg(test)]
 #[test]
-fn executable_edges_keep_the_default_hasher() {
+fn executable_edges_use_dense_csr_table() {
     fn check(solver: &Solver<'_>) {
-        super::id_hash::randomly_keyed_set(&solver.edges);
+        let _: &[bool] = &solver.edge_exec;
     }
     let _: fn(&Solver<'_>) = check;
 }

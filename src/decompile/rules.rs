@@ -28,6 +28,7 @@ use super::simplify::{Action, Cx};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Phi,
+    /// Applies to every `Op::Bin` operator (`FOLD_BINARY`, `COMMUTE_CONSTANT`).
     Bin,
     Not,
     Neg,
@@ -42,15 +43,37 @@ pub enum Kind {
     /// A result of an intrinsic.
     Result,
     Add,
+    Sub,
+    Mul,
+    Xor,
+    And,
+    Or,
+    Shift,
 }
 
 /// One past the index of the last kind.
-pub const KIND_COUNT: usize = Kind::Add as usize + 1;
+pub const KIND_COUNT: usize = Kind::Shift as usize + 1;
 
 pub fn kind_of(op: &Op) -> Option<Kind> {
     Some(match op {
         Op::Phi { .. } => Kind::Phi,
         Op::Bin(BinaryOp::Add, ..) => Kind::Add,
+        Op::Bin(BinaryOp::Subtract, ..) => Kind::Sub,
+        Op::Bin(BinaryOp::Multiply, ..) => Kind::Mul,
+        Op::Bin(BinaryOp::Xor, ..) => Kind::Xor,
+        Op::Bin(BinaryOp::And, ..) => Kind::And,
+        Op::Bin(BinaryOp::Or, ..) => Kind::Or,
+        Op::Bin(
+            BinaryOp::ShiftLeft
+            | BinaryOp::ShiftRight
+            | BinaryOp::ShiftArithmeticRight
+            | BinaryOp::RotateLeft
+            | BinaryOp::RotateRight
+            | BinaryOp::X86ShiftLeft
+            | BinaryOp::X86ShiftRight
+            | BinaryOp::X86ShiftArithmeticRight,
+            ..,
+        ) => Kind::Shift,
         Op::Bin(..) => Kind::Bin,
         Op::Not(_) => Kind::Not,
         Op::Neg(_) => Kind::Neg,
@@ -177,26 +200,26 @@ pub static RULES: &[Rule] = &[
     rule!(PHI_TRIVIAL, Phi, phi_trivial),
     rule!(FOLD_BINARY, Bin, fold_binary_constants),
     rule!(COMMUTE_CONSTANT, Bin, commute_constant),
-    rule!(ADD_ZERO, Bin, add_zero),
-    rule!(SUB_ZERO, Bin, sub_zero),
-    rule!(SUB_SELF, Bin, sub_self),
-    rule!(SUB_CONSTANT, Bin, sub_constant),
-    rule!(ADD_ADD_CONSTANT, Bin, add_add_constant),
+    rule!(ADD_ZERO, Add, add_zero),
+    rule!(SUB_ZERO, Sub, sub_zero),
+    rule!(SUB_SELF, Sub, sub_self),
+    rule!(SUB_CONSTANT, Sub, sub_constant),
+    rule!(ADD_ADD_CONSTANT, Add, add_add_constant),
     rule!(MBA_ADD, Add, mba_add),
     rule!(MBA_CARRY_ADD, Add, mba_carry_add),
-    rule!(XOR_SELF, Bin, xor_self),
-    rule!(XOR_ZERO, Bin, xor_zero),
-    rule!(AND_SELF, Bin, and_self),
-    rule!(OR_SELF, Bin, or_self),
-    rule!(AND_ZERO, Bin, and_zero),
-    rule!(AND_ONES, Bin, and_ones),
-    rule!(AND_ZERO_EXTENDED, Bin, and_zero_extended),
-    rule!(OR_ZERO, Bin, or_zero),
-    rule!(OR_ONES, Bin, or_ones),
-    rule!(MUL_ONE, Bin, mul_one),
-    rule!(MUL_ZERO, Bin, mul_zero),
-    rule!(SHIFT_ZERO_COUNT, Bin, shift_zero_count),
-    rule!(X86_SHIFT_CONSTANT_COUNT, Bin, x86_shift_constant_count),
+    rule!(XOR_SELF, Xor, xor_self),
+    rule!(XOR_ZERO, Xor, xor_zero),
+    rule!(AND_SELF, And, and_self),
+    rule!(OR_SELF, Or, or_self),
+    rule!(AND_ZERO, And, and_zero),
+    rule!(AND_ONES, And, and_ones),
+    rule!(AND_ZERO_EXTENDED, And, and_zero_extended),
+    rule!(OR_ZERO, Or, or_zero),
+    rule!(OR_ONES, Or, or_ones),
+    rule!(MUL_ONE, Mul, mul_one),
+    rule!(MUL_ZERO, Mul, mul_zero),
+    rule!(SHIFT_ZERO_COUNT, Shift, shift_zero_count),
+    rule!(X86_SHIFT_CONSTANT_COUNT, Shift, x86_shift_constant_count),
     rule!(FOLD_NOT, Not, fold_not),
     rule!(NOT_NOT, Not, not_not),
     rule!(FOLD_NEG, Neg, fold_neg),

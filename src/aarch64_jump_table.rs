@@ -87,6 +87,14 @@ pub(crate) fn infer_all(
     {
         return Vec::new();
     }
+    if !graph.blocks.iter().any(|block| {
+        block
+            .instructions
+            .last()
+            .is_some_and(|insn| insn.flow == "indirect_branch")
+    }) {
+        return Vec::new();
+    }
     let blocks = BlockLookup::new(&graph.blocks);
     graph
         .blocks

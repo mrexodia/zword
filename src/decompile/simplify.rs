@@ -308,6 +308,7 @@ fn store_at(spilled: &mut Vec<Candidates>, entry: Entry<'_, Key, Slot>, candidat
     }
 }
 
+#[inline(always)]
 fn find_in(forward: &mut [ValueId], mut id: ValueId) -> ValueId {
     // Path halving: every step shortens the chain for later lookups.
     while forward[id as usize] != id {
@@ -351,7 +352,17 @@ fn rule_buckets(options: &Options) -> &'static RuleBuckets {
             {
                 buckets[kind_index(rule.kind)].push(rule);
                 if rule.kind == Kind::Bin {
-                    buckets[kind_index(Kind::Add)].push(rule);
+                    for spec in [
+                        Kind::Add,
+                        Kind::Sub,
+                        Kind::Mul,
+                        Kind::Xor,
+                        Kind::And,
+                        Kind::Or,
+                        Kind::Shift,
+                    ] {
+                        buckets[kind_index(spec)].push(rule);
+                    }
                 }
             }
         }
@@ -424,7 +435,7 @@ impl<'a> Cx<'a> {
         let mut dom_enter = vec![NONE; blocks];
         let mut dom_leave = vec![0u32; blocks];
         let mut clock = 0u32;
-        let mut stack: Vec<(u32, usize)> = Vec::new();
+        let mut stack: Vec<(u32, usize)> = Vec::with_capacity(blocks.min(64));
         if blocks > 0 {
             dom_enter[0] = 0;
             stack.push((0, 0));
@@ -514,15 +525,18 @@ impl<'a> Cx<'a> {
     // What rules read.
 
     /// The value that stands for `id` now.
+    #[inline]
     pub fn find(&mut self, id: ValueId) -> ValueId {
         find_in(&mut self.forward, id)
     }
 
+    #[inline]
     pub fn bits(&mut self, id: ValueId) -> u16 {
         let id = self.find(id);
         self.function.values[id as usize].bits
     }
 
+    #[inline]
     pub fn class(&mut self, id: ValueId) -> Class {
         let id = self.find(id);
         self.function.values[id as usize].class
@@ -567,6 +581,7 @@ impl<'a> Cx<'a> {
     }
 
     /// The value of an integer constant, within its width.
+    #[inline]
     pub fn constant(&mut self, id: ValueId) -> Option<u128> {
         let id = self.find(id);
         let value = &self.function.values[id as usize];
@@ -578,6 +593,7 @@ impl<'a> Cx<'a> {
         }
     }
 
+    #[inline]
     pub fn bin(&mut self, id: ValueId) -> Option<(BinaryOp, ValueId, ValueId)> {
         let id = self.find(id);
         let operation = &self.function.values[id as usize].op;
@@ -924,17 +940,107 @@ impl<'a> Cx<'a> {
         listed(&self.spilled, *self.table.get(key)?)
     }
 
+    /// Fast zero-clone value-numbering key directly from `self.function.values[v]`.
+    fn key_of_value(&mut self, v: ValueId) -> Option<Key> {
+        let value = &self.function.values[v as usize];
+        let (bits, class, origin) = (value.bits, value.class, value.origin);
+        let shape = match &value.op {
+            Op::Bin(op, a, b) => {
+                let (op, a, b) = (*op, *a, *b);
+                let (mut a, mut b) = (self.canonical(a), self.canonical(b));
+                if rules::commutative(op) && b < a {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                Shape::Bin(op as u8, a, b)
+            }
+            Op::Not(x) => {
+                let x = *x;
+                Shape::Not(self.canonical(x))
+            }
+            Op::Neg(x) => {
+                let x = *x;
+                Shape::Neg(self.canonical(x))
+            }
+            Op::Ext { signed, v: x } => {
+                let (signed, x) = (*signed, *x);
+                Shape::Ext(signed, self.canonical(x))
+            }
+            Op::Extract { lo, v: x } => {
+                let (lo, x) = (*lo, *x);
+                Shape::Extract(lo, self.canonical(x))
+            }
+            Op::Insert { lo, into, v: x } => {
+                let (lo, into, x) = (*lo, *into, *x);
+                Shape::Insert(lo, self.canonical(into), self.canonical(x))
+            }
+            Op::Flags {
+                rule,
+                op,
+                a,
+                b,
+                prev,
+            } => {
+                let (rule, op, a, b, prev) = (*rule, *op, *a, *b, *prev);
+                let prev = prev.map(|p| self.canonical(p));
+                Shape::Flags(
+                    flag_rule_index(rule),
+                    op as u8,
+                    self.canonical(a),
+                    self.canonical(b),
+                    prev,
+                )
+            }
+            Op::FlagBit { which, flags } => {
+                let (which, flags) = (*which, *flags);
+                Shape::FlagBit(which, self.canonical(flags))
+            }
+            Op::Cond { cc, flags } => {
+                let (cc, flags) = (*cc, *flags);
+                Shape::Cond(cc, self.canonical(flags))
+            }
+            Op::Cmp { pred, a, b } => {
+                let (pred, a, b) = (*pred, *a, *b);
+                let (mut a, mut b) = (self.canonical(a), self.canonical(b));
+                if matches!(pred, Pred::Eq | Pred::Ne) && b < a {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                Shape::Cmp(pred, a, b)
+            }
+            Op::FloatCmp { pred, compare } => {
+                let (pred, compare) = (*pred, *compare);
+                Shape::FloatCmp(pred, self.canonical(compare))
+            }
+            Op::Select { c, t, f } => {
+                let (c, t, f) = (*c, *t, *f);
+                Shape::Select(self.canonical(c), self.canonical(t), self.canonical(f))
+            }
+            Op::Load { mem, addr } => {
+                let (mem, addr) = (*mem, *addr);
+                if self.function.origins.members(origin).len() != 1 {
+                    return None;
+                }
+                Shape::Load(self.canonical(mem), self.canonical(addr), origin)
+            }
+            Op::Result { of, index } => {
+                let (of, index) = (*of, *index);
+                Shape::Result(self.canonical(of), index)
+            }
+            Op::Intrinsic { name, args } if self.numbered_intrinsic(*name) => {
+                let name = *name;
+                let raw: smallvec::SmallVec<[ValueId; 6]> = args.iter().copied().collect();
+                let args: Box<[Operand]> = raw.into_iter().map(|arg| self.canonical(arg)).collect();
+                let next = self.arg_lists.len() as u32;
+                Shape::Intrinsic(name, *self.arg_lists.entry(args).or_insert(next))
+            }
+            _ => return None,
+        };
+        Some(Key { shape, bits, class })
+    }
+
     /// Replace `v` by an equal value computed earlier on every path to it,
     /// or remember it for the values that follow.
     fn number(&mut self, v: ValueId) {
-        let value = &self.function.values[v as usize];
-        let (bits, class, origin) = (value.bits, value.class, value.origin);
-        let op = match &value.op {
-            Op::Intrinsic { name, .. } if !self.numbered_intrinsic(*name) => return,
-            Op::Intrinsic { .. } => value.op.clone(),
-            _ => self.op(v),
-        };
-        let Some(key) = self.key(&op, bits, class, origin) else {
+        let Some(key) = self.key_of_value(v) else {
             return;
         };
         // One lookup finds the key's list and the place to store it again.
