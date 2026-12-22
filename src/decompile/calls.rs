@@ -783,6 +783,21 @@ pub trait CalleeSource {
         None
     }
 
+    /// Fixed PowerPC64 / Cell PPU TOC pointer (`r2`), when known from the image.
+    fn power_toc(&self) -> Option<u64> {
+        None
+    }
+
+    /// Big-endian 32-bit constant from a static PowerPC `.got`/`.toc` slot.
+    fn power_toc_slot_u32(&self, _address: u64) -> Option<u32> {
+        None
+    }
+
+    /// Big-endian 64-bit constant from a static PowerPC `.got`/`.toc` slot.
+    fn power_toc_slot_u64(&self, _address: u64) -> Option<u64> {
+        None
+    }
+
     /// Semantic row 98 only (`itanium_names`). `shown` is the name this
     /// source printed for `which` and it is still a mangled Itanium name:
     /// the answer is the decoded spelling of the table's own name
@@ -5505,6 +5520,9 @@ pub(crate) fn printf_string_arguments(name: &str, text: &str) -> Option<Vec<bool
 /// The reserved prototype row of a declaration from
 /// `library_types::declared`, below the entry rows.
 pub(crate) const DECLARED_ROW: u32 = u32::MAX - 6;
+
+/// Reserved prototype row for debug-info (DWARF/PDB) callee arities.
+pub(crate) const DWARF_PROTO_ROW: u32 = u32::MAX - 7;
 
 /// The documented declaration of the system library function a call goes
 /// to, when the prototype database has none: the callee must be an import

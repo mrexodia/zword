@@ -2000,13 +2000,23 @@ impl Machine {
                 bits,
                 signed: sign,
             } => {
+                let is_ppc = destination.root.starts_with("ppc_");
                 let quotient = match (self.value(dividend)?, self.value(divisor)?) {
-                    (Some(dividend), Some(divisor)) => Some(aarch64_divide(
-                        dividend & mask(*bits),
-                        divisor & mask(*bits),
-                        *bits,
-                        *sign,
-                    )),
+                    (Some(dividend), Some(divisor)) => {
+                        let d = dividend & mask(*bits);
+                        let v = divisor & mask(*bits);
+                        let min_signed = 1u128 << (*bits - 1);
+                        let ppc_undef =
+                            is_ppc && (v == 0 || (*sign && d == min_signed && v == mask(*bits)));
+                        if ppc_undef {
+                            // PowerPC divd/divdu/divw/divwu leave RT undefined on
+                            // divide-by-zero and signed MIN / -1: never fold to
+                            // AArch64's 0 / INT_MIN result.
+                            None
+                        } else {
+                            Some(aarch64_divide(d, v, *bits, *sign))
+                        }
+                    }
                     _ => None,
                 };
                 self.stage_register(staged, index, destination, quotient, *bits == 32)?;

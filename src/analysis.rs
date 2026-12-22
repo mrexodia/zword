@@ -444,7 +444,14 @@ fn power_restore_millicode_end<S: CodeSource + ?Sized>(source: &S, start: u64) -
     None
 }
 
-fn power_return_site(instruction: &DecodedInstruction, rest: &[u8], address: u64) -> Option<u64> {
+fn power_return_site(
+    source: &impl CodeSource,
+    instruction: &DecodedInstruction,
+    rest: &[u8],
+    address: u64,
+    entry: u64,
+    read_end: u64,
+) -> Option<u64> {
     const MAX_SCAN: usize = 16 * 1024;
     let (variant, word) = match instruction {
         DecodedInstruction::Power(compact) => (compact.variant, compact.words[0]),
@@ -465,11 +472,38 @@ fn power_return_site(instruction: &DecodedInstruction, rest: &[u8], address: u64
     {
         return None;
     }
-    rest.chunks_exact(4)
+    // 1. Scan forward within the current function slice.
+    if let Some(index) = rest
+        .chunks_exact(4)
         .take(MAX_SCAN / 4)
         .skip(1)
         .position(|chunk| variant.word(chunk.try_into().expect("four bytes")) == 0x4e80_0020)
-        .map(|index| address.wrapping_add(4 * (index as u64 + 1)))
+    {
+        return Some(address.wrapping_add(4 * (index as u64 + 1)));
+    }
+    // 2. Scan backward from the function entry to `address` for an earlier `blr`.
+    if entry < address {
+        let span = (address - entry).min(MAX_SCAN as u64) as usize;
+        let start = address - span as u64;
+        if let Ok(before) = source.read_code(start, span)
+            && let Some(index) = before.chunks_exact(4).rposition(|chunk| {
+                variant.word(chunk.try_into().expect("four bytes")) == 0x4e80_0020
+            })
+        {
+            return Some(start.wrapping_add(4 * index as u64));
+        }
+    }
+    // 3. Function has only conditional returns and tail branches (no plain `blr`
+    // inside its symbol bounds): borrow the nearest `blr` in the same mapped code
+    // segment, which is stateless and semantically identical to the taken path.
+    if let Ok(after) = source.read_code(read_end, MAX_SCAN)
+        && let Some(index) = after
+            .chunks_exact(4)
+            .position(|chunk| variant.word(chunk.try_into().expect("four bytes")) == 0x4e80_0020)
+    {
+        return Some(read_end.wrapping_add(4 * index as u64));
+    }
+    None
 }
 
 /// The ARM32 mode the image's own metadata gives `address`: mapping and
@@ -8288,7 +8322,14 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                             if let Some(target) = instruction
                                 .direct_target(current)
                                 .or_else(|| {
-                                    power_return_site(&instruction, &bytes[position..], current)
+                                    power_return_site(
+                                        source,
+                                        &instruction,
+                                        &bytes[position..],
+                                        current,
+                                        entry,
+                                        read_end,
+                                    )
                                 })
                                 .or_else(|| {
                                     arm32_return_site(source, &instruction, current, read_end)

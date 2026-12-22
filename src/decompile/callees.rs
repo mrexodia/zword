@@ -923,6 +923,11 @@ pub struct CalleeNames {
     /// prints stay as they were.
     msvc_x64_helpers: InputMap<u64, calls::MsvcX64Helper>,
     power_save_millicode: InputMap<u64, crate::power_ir::PowerSaveMillicode>,
+    power_toc: Option<u64>,
+    power_got: Option<(u64, Vec<u8>)>,
+    /// Debug-info callee prototypes keyed by function entry address:
+    /// `(int_param_slots, variadic, returns_void)`.
+    dwarf_prototypes: InputMap<u64, (u8, bool, bool)>,
     /// Import slots of data objects (ELF `STT_OBJECT` imports): the slot
     /// holds the variable's address, so a call through the pointer the
     /// variable holds is a call through the variable.
@@ -3102,6 +3107,139 @@ impl CalleeNames {
         self.len() == 0
     }
 
+    /// Supplies DWARF/PDB callee arities and void-return facts so call-site
+    /// argument recovery uses exact parameter counts instead of guessing
+    /// incoming registers.
+    pub fn set_dwarf_prototypes(
+        &mut self,
+        debug: &crate::types::model::DebugInfo,
+        abi: &crate::types::model::Abi,
+    ) {
+        use crate::types::model::{DefKind, Location, Ty, TypeDef};
+
+        let mut defs: HashMap<(DefKind, &str), &TypeDef> =
+            HashMap::with_capacity(debug.types.len());
+        for def in &debug.types {
+            defs.entry((def.kind, def.name.as_str())).or_insert(def);
+        }
+
+        fn resolve_ty<'a>(
+            ty: &'a Ty,
+            defs: &HashMap<(DefKind, &str), &'a TypeDef>,
+            depth: usize,
+        ) -> &'a Ty {
+            if depth > 16 {
+                return ty;
+            }
+            match ty {
+                Ty::Qualified { ty, .. } => resolve_ty(ty, defs, depth + 1),
+                Ty::Named {
+                    kind: DefKind::Typedef,
+                    name,
+                } => defs
+                    .get(&(DefKind::Typedef, name.as_str()))
+                    .and_then(|d| d.target.as_ref())
+                    .map_or(ty, |t| resolve_ty(t, defs, depth + 1)),
+                _ => ty,
+            }
+        }
+
+        fn is_agg(ty: &Ty, defs: &HashMap<(DefKind, &str), &TypeDef>) -> bool {
+            matches!(
+                resolve_ty(ty, defs, 0),
+                Ty::Named {
+                    kind: DefKind::Struct | DefKind::Union,
+                    ..
+                }
+            )
+        }
+
+        fn is_vec16(ty: &Ty, defs: &HashMap<(DefKind, &str), &TypeDef>) -> bool {
+            matches!(
+                resolve_ty(ty, defs, 0),
+                Ty::Base { name, size: 16, .. } if name.starts_with("__vector")
+            )
+        }
+
+        fn agg_size(ty: &Ty, defs: &HashMap<(DefKind, &str), &TypeDef>) -> Option<u64> {
+            match resolve_ty(ty, defs, 0) {
+                Ty::Named {
+                    kind: kind @ (DefKind::Struct | DefKind::Union),
+                    name,
+                } => defs.get(&(*kind, name.as_str())).and_then(|d| d.size),
+                _ => None,
+            }
+        }
+
+        let cell_ppu = abi.name == "cell-ppu-ilp32";
+        let positional_slots =
+            cell_ppu || abi.name.starts_with("ppc64") || abi.name.starts_with("win64");
+
+        let mut rows: Vec<(u64, (u8, bool, bool))> = Vec::with_capacity(debug.functions.len());
+        for func in &debug.functions {
+            if func.low == 0 {
+                continue;
+            }
+            let returns_agg = cell_ppu
+                && func
+                    .signature
+                    .ret
+                    .as_ref()
+                    .is_some_and(|r| is_agg(r, &defs));
+            let snc_sret_trap = cell_ppu
+                && matches!(
+                    func.params.first().map(|p| &p.location),
+                    Some(Location::Register { name }) if name == "r4"
+                );
+            let hidden_ret = returns_agg || snc_sret_trap;
+            let mut slots: usize = usize::from(hidden_ret);
+            for param in &func.params {
+                if let Location::Register { name: reg } = &param.location
+                    && let Some(rest) = reg.strip_prefix('r')
+                    && let Ok(n) = rest.parse::<usize>()
+                    && (3..=10).contains(&n)
+                {
+                    slots = slots.max((n - 3) + 1);
+                    continue;
+                }
+                let resolved = resolve_ty(&param.ty, &defs, 0);
+                if is_vec16(resolved, &defs) {
+                    if cell_ppu {
+                        slots = (slots + 1) & !1;
+                        slots += 2;
+                    } else {
+                        slots += 1;
+                    }
+                } else if is_agg(resolved, &defs) {
+                    let sz = agg_size(resolved, &defs).unwrap_or(8);
+                    slots += (sz as usize).max(1).div_ceil(8);
+                } else if matches!(
+                    resolved,
+                    Ty::Base {
+                        encoding: crate::types::model::Encoding::Float,
+                        ..
+                    }
+                ) {
+                    if positional_slots {
+                        slots += 1;
+                    }
+                } else {
+                    slots += 1;
+                }
+            }
+            let is_void = !hidden_ret
+                && matches!(
+                    func.signature.ret.as_ref().map(|r| resolve_ty(r, &defs, 0)),
+                    None | Some(Ty::Void)
+                );
+            rows.push((
+                func.low,
+                (slots.min(32) as u8, func.signature.variadic, is_void),
+            ));
+        }
+        self.dwarf_prototypes = rows.into_iter().collect();
+    }
+
     /// The name of the function or stub that starts at `address`, and where
     /// it was read.
     pub fn function(&self, address: u64) -> Option<(&str, NameSource)> {
@@ -3216,6 +3354,8 @@ impl CalleeNames {
             }
             "elf" | "macho" => {
                 builder.power_save_millicode = crate::power_ir::scan_save_millicode(image);
+                builder.power_toc = image.power_toc();
+                builder.power_got = image.power_got_region();
                 match tables {
                     Some(tables) => {
                         builder.symbols(image, tables);
@@ -3598,6 +3738,24 @@ impl CalleeSource for CalleeNames {
         self.power_save_millicode.get(&address).copied()
     }
 
+    fn power_toc(&self) -> Option<u64> {
+        self.power_toc
+    }
+
+    fn power_toc_slot_u32(&self, address: u64) -> Option<u32> {
+        let (base, bytes) = self.power_got.as_ref()?;
+        let off = usize::try_from(address.checked_sub(*base)?).ok()?;
+        let slice = bytes.get(off..off + 4)?;
+        Some(u32::from_be_bytes(slice.try_into().ok()?))
+    }
+
+    fn power_toc_slot_u64(&self, address: u64) -> Option<u64> {
+        let (base, bytes) = self.power_got.as_ref()?;
+        let off = usize::try_from(address.checked_sub(*base)?).ok()?;
+        let slice = bytes.get(off..off + 8)?;
+        Some(u64::from_be_bytes(slice.try_into().ok()?))
+    }
+
     fn objc_arc_register(&self, address: u64) -> Option<ObjcArcRegister> {
         let entry = self.functions.get(&address)?;
         if entry.source != NameSource::ImportStub {
@@ -3843,6 +4001,13 @@ impl CalleeSource for CalleeNames {
             // A routine a library rule identified has its library's
             // declaration: the parameter count the rule's routine declares.
             Callee::Address(address) => {
+                if let Some(&(parameters, variadic, _)) = self.dwarf_prototypes.get(&address) {
+                    return Some(Prototype {
+                        parameters,
+                        variadic,
+                        row: calls::DWARF_PROTO_ROW,
+                    });
+                }
                 let entry = self.functions.get(&address)?;
                 if entry.source != NameSource::Identified {
                     return self.library_prototype(entry);
@@ -3864,6 +4029,11 @@ impl CalleeSource for CalleeNames {
     }
 
     fn returns_void(&self, callee: &Callee<'_>) -> bool {
+        if let Callee::Address(address) = *callee
+            && let Some(&(_, _, is_void)) = self.dwarf_prototypes.get(&address)
+        {
+            return is_void;
+        }
         let entry = match *callee {
             Callee::Address(address) => self.functions.get(&address),
             Callee::Slot(slot) => self.slots.get(&slot),
@@ -5144,6 +5314,8 @@ struct Builder {
     /// Recognised Microsoft x64 run-time routines, by address.
     msvc_x64_helpers: Vec<(u64, calls::MsvcX64Helper)>,
     power_save_millicode: Vec<(u64, crate::power_ir::PowerSaveMillicode)>,
+    power_toc: Option<u64>,
+    power_got: Option<(u64, Vec<u8>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -6779,6 +6951,9 @@ impl Builder {
             pe32_thunks: self.pe32_thunks.into_iter().collect(),
             msvc_x64_helpers: self.msvc_x64_helpers.into_iter().collect(),
             power_save_millicode: self.power_save_millicode.into_iter().collect(),
+            power_toc: self.power_toc,
+            power_got: self.power_got,
+            dwarf_prototypes: InputMap::default(),
             data_slots: named(self.data_slots, data_slot_names),
             data_extents,
             data_exports: named(self.export_data, export_names),

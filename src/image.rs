@@ -4039,6 +4039,29 @@ impl Image {
         })
     }
 
+    /// Static PowerPC64 / Cell OS PPU `.got` / `.toc` bytes (for constant-folding
+    /// TOC-relative pointer loads in static executables).
+    pub(crate) fn power_got_region(&self) -> Option<(u64, Vec<u8>)> {
+        if self.info.format != "elf"
+            || self.info.architecture != crate::power::CELL_PPU_ARCHITECTURE
+        {
+            return None;
+        }
+        let file = self.file.lock().ok()?;
+        let cache = object::read::ReadCache::new(file.try_clone().ok()?);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let object = object::File::parse(&bounded).ok()?;
+        let section = object
+            .sections()
+            .find(|s| matches!(s.name_bytes().ok(), Some(b".got" | b".toc")))?;
+        let base = section.address();
+        let data = section.data().ok()?;
+        if data.is_empty() || data.len() > 8 * 1024 * 1024 {
+            return None;
+        }
+        Some((base, data.to_vec()))
+    }
+
     /// MIPS32/MIPS64: the value non-PIC code finds in `$gp` (and PIC code
     /// computes): the `_gp` symbol, else the `.got` address plus 0x7ff0 (the
     /// SYSV MIPS ABI's convention). Inferred from the tables; `None` without

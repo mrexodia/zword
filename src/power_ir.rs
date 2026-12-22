@@ -324,6 +324,415 @@ pub(crate) fn rewrite_save_millicode_calls(
     }
 }
 
+fn ppc_gpr_index(root: &str) -> Option<usize> {
+    let rest = root.strip_prefix("ppc_r")?;
+    let n: usize = rest.parse().ok()?;
+    (n < 32).then_some(n)
+}
+
+fn substitute_toc_in_ea(ea: &mut EffectiveAddress, toc: u64, const_regs: &[Option<u64>; 32]) {
+    let Some(base_slice) = ea.base.as_ref() else {
+        return;
+    };
+    let Some(idx) = ppc_gpr_index(base_slice.root.as_str()) else {
+        return;
+    };
+    let base_val = if idx == 2 { Some(toc) } else { const_regs[idx] };
+    let Some(base_val) = base_val else {
+        return;
+    };
+    let addr = base_val.wrapping_add_signed(ea.displacement);
+    ea.base = None;
+    if ea.index.is_none() {
+        ea.displacement = 0;
+        ea.absolute = Some(addr);
+    } else {
+        ea.displacement = addr as i64;
+    }
+}
+
+fn substitute_toc_in_value(
+    value: &mut Value,
+    toc: u64,
+    const_regs: &[Option<u64>; 32],
+    read_u32: &impl Fn(u64) -> Option<u32>,
+    read_u64: &impl Fn(u64) -> Option<u64>,
+) {
+    match value {
+        Value::Read { location } => match location.as_mut() {
+            Location::Register { slice } => {
+                if slice.root.as_str() == "ppc_r2" && slice.low_bit == 0 {
+                    *value = constant(toc, u16::from(slice.bits));
+                }
+            }
+            Location::Memory { address, .. } => {
+                substitute_toc_in_ea(address, toc, const_regs);
+            }
+        },
+        Value::ReadMemoryLanes { address, .. } => {
+            substitute_toc_in_ea(address, toc, const_regs);
+        }
+        Value::Address { address, bits } => {
+            substitute_toc_in_ea(address, toc, const_regs);
+            if let Some(abs) = address.absolute {
+                *value = constant(abs, *bits);
+            }
+        }
+        Value::Binary {
+            op,
+            left,
+            right,
+            bits,
+        } => {
+            substitute_toc_in_value(left, toc, const_regs, read_u32, read_u64);
+            substitute_toc_in_value(right, toc, const_regs, read_u32, read_u64);
+            if *op == BinaryOp::Add
+                && let (Value::Constant { value: a, .. }, Value::Constant { value: b, .. }) =
+                    (left.as_ref(), right.as_ref())
+            {
+                let sum = a.wrapping_add(*b);
+                let masked = if *bits == 32 { sum & 0xffff_ffff } else { sum };
+                *value = constant(masked, *bits);
+            }
+        }
+        Value::CountLeadingZeros { value: inner, .. }
+        | Value::RepeatLane { value: inner, .. }
+        | Value::PackedShiftLeft { value: inner, .. } => {
+            substitute_toc_in_value(inner, toc, const_regs, read_u32, read_u64);
+        }
+        Value::ByteSwap {
+            value: inner,
+            bits,
+            lane_bits,
+        } => {
+            substitute_toc_in_value(inner, toc, const_regs, read_u32, read_u64);
+            // Fold big-endian static `.got` / `.toc` pointer loads directly
+            // into exact address constants.
+            if *bits == *lane_bits
+                && let Value::Read { location } = inner.as_ref()
+                && let Location::Memory {
+                    address,
+                    bits: mem_bits,
+                } = location.as_ref()
+                && *mem_bits == *bits
+                && let Some(slot) = address.absolute
+            {
+                if *bits == 32
+                    && let Some(v) = read_u32(slot)
+                {
+                    *value = constant(u64::from(v), 32);
+                } else if *bits == 64
+                    && let Some(v) = read_u64(slot)
+                {
+                    *value = constant(v, 64);
+                }
+            }
+        }
+        Value::Extend {
+            value: inner,
+            bits,
+            signed,
+        } => {
+            substitute_toc_in_value(inner, toc, const_regs, read_u32, read_u64);
+            if let Value::Constant {
+                value: v,
+                bits: src_bits,
+            } = inner.as_ref()
+            {
+                let ext = if *signed {
+                    match *src_bits {
+                        8 => (*v as u8 as i8 as i64) as u64,
+                        16 => (*v as u16 as i16 as i64) as u64,
+                        32 => (*v as u32 as i32 as i64) as u64,
+                        _ => *v,
+                    }
+                } else {
+                    *v
+                };
+                *value = constant(ext, *bits);
+            }
+        }
+        Value::MultiplyHigh { left, right, .. }
+        | Value::MipsDivide { left, right, .. }
+        | Value::PackedBinary { left, right, .. } => {
+            substitute_toc_in_value(left, toc, const_regs, read_u32, read_u64);
+            substitute_toc_in_value(right, toc, const_regs, read_u32, read_u64);
+        }
+        Value::Select {
+            condition,
+            when_true,
+            when_false,
+            ..
+        } => {
+            if let crate::ir::SelectCondition::Compare { operands, .. } = condition {
+                substitute_toc_in_value(&mut operands[0], toc, const_regs, read_u32, read_u64);
+                substitute_toc_in_value(&mut operands[1], toc, const_regs, read_u32, read_u64);
+            }
+            substitute_toc_in_value(when_true, toc, const_regs, read_u32, read_u64);
+            substitute_toc_in_value(when_false, toc, const_regs, read_u32, read_u64);
+        }
+        Value::Constant { .. } => {}
+        _ => {}
+    }
+}
+
+/// Resolves fixed-TOC (`ppc_r2`) addresses and static `.got`/`.toc` pointer
+/// slots in a Cell PPU `FunctionIr`, turning `*(uint32_t*)(ppc_r2 + disp)`
+/// into exact target constants (globals, strings, vtables, float literals)
+/// and eliding descriptor TOC reloads (`lwz r2, 4(rX)` before `bctrl`).
+pub(crate) fn resolve_cell_ppu_toc(
+    ir: &mut crate::ir::FunctionIr,
+    toc: u64,
+    read_u32: impl Fn(u64) -> Option<u32>,
+    read_u64: impl Fn(u64) -> Option<u64>,
+) {
+    for block in &mut ir.blocks {
+        let mut const_regs: [Option<u64>; 32] = [None; 32];
+        const_regs[2] = Some(toc);
+        for insn in &mut block.instructions {
+            // Descriptor indirect calls reload `ppc_r2` right before `bctrl`
+            // (paired with elided `std/ld r2, 0x28(r1)`). In a static executable
+            // TOC is constant, so elide the dead descriptor reload of `ppc_r2`.
+            let writes_only_r2 = !insn.effects.is_empty()
+                && insn.effects.iter().all(|e| {
+                    matches!(
+                        e,
+                        Effect::Write {
+                            destination: Location::Register { slice },
+                            ..
+                        } if slice.root.as_str() == "ppc_r2"
+                    )
+                });
+            if writes_only_r2 {
+                insn.effects = vec![Effect::Nop];
+                continue;
+            }
+            for eff in &mut insn.effects {
+                match eff {
+                    Effect::Write {
+                        destination, value, ..
+                    } => {
+                        substitute_toc_in_value(value, toc, &const_regs, &read_u32, &read_u64);
+                        if let Location::Memory { address, .. } = destination {
+                            substitute_toc_in_ea(address, toc, &const_regs);
+                        }
+                        if let Location::Register { slice } = destination
+                            && let Some(idx) = ppc_gpr_index(slice.root.as_str())
+                        {
+                            if idx == 2 {
+                                const_regs[2] = Some(toc);
+                            } else if let Value::Constant { value: v, .. } = value {
+                                const_regs[idx] = Some(*v);
+                            } else {
+                                const_regs[idx] = None;
+                            }
+                        }
+                    }
+                    Effect::PowerFloat { operands, .. } | Effect::PowerVector { operands, .. } => {
+                        for op in operands {
+                            substitute_toc_in_value(op, toc, &const_regs, &read_u32, &read_u64);
+                        }
+                    }
+                    Effect::AbiCall { .. } => {
+                        // Calls preserve r14..r31 + r1/r2/r13; invalidate volatile r0, r3..r12.
+                        const_regs[0] = None;
+                        for r in &mut const_regs[3..=12] {
+                            *r = None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn value_reads_reg(value: &Value, root: &str) -> bool {
+    match value {
+        Value::Read { location } => match location.as_ref() {
+            Location::Register { slice } => slice.root.as_str() == root,
+            Location::Memory { address, .. } => {
+                address
+                    .base
+                    .as_ref()
+                    .is_some_and(|s| s.root.as_str() == root)
+                    || address
+                        .index
+                        .as_ref()
+                        .is_some_and(|s| s.root.as_str() == root)
+            }
+        },
+        Value::ReadMemoryLanes { address, .. } | Value::Address { address, .. } => {
+            address
+                .base
+                .as_ref()
+                .is_some_and(|s| s.root.as_str() == root)
+                || address
+                    .index
+                    .as_ref()
+                    .is_some_and(|s| s.root.as_str() == root)
+        }
+        Value::Extend { value: v, .. }
+        | Value::ByteSwap { value: v, .. }
+        | Value::CountLeadingZeros { value: v, .. }
+        | Value::RepeatLane { value: v, .. }
+        | Value::PackedShiftLeft { value: v, .. } => value_reads_reg(v, root),
+        Value::Binary { left, right, .. }
+        | Value::MultiplyHigh { left, right, .. }
+        | Value::MipsDivide { left, right, .. }
+        | Value::PackedBinary { left, right, .. } => {
+            value_reads_reg(left, root) || value_reads_reg(right, root)
+        }
+        Value::Select {
+            condition,
+            when_true,
+            when_false,
+            ..
+        } => {
+            let cond_reads = match condition {
+                crate::ir::SelectCondition::Compare { operands, .. } => {
+                    value_reads_reg(&operands[0], root) || value_reads_reg(&operands[1], root)
+                }
+                _ => false,
+            };
+            cond_reads || value_reads_reg(when_true, root) || value_reads_reg(when_false, root)
+        }
+        _ => false,
+    }
+}
+
+/// Extracts `(dest_gpr_idx, src_value)` from a single-effect `cntlzw rA, rS`
+/// (`rA = Extend(CountLeadingZeros(src, 32), 64, false)`).
+fn match_cntlzw_write(effects: &[Effect]) -> Option<(usize, Value)> {
+    let [
+        Effect::Write {
+            destination: Location::Register { slice: dest },
+            value:
+                Value::Extend {
+                    value: inner,
+                    bits: 64,
+                    signed: false,
+                },
+            ..
+        },
+    ] = effects
+    else {
+        return None;
+    };
+    let Value::CountLeadingZeros {
+        value: src,
+        bits: 32,
+    } = inner.as_ref()
+    else {
+        return None;
+    };
+    Some((ppc_gpr_index(dest.root.as_str())?, src.as_ref().clone()))
+}
+
+/// Extracts `(dest_gpr_idx, src_gpr_idx)` from a single-effect `srwi rB, rA, 5`
+/// (`rlwinm rB, rA, 27, 31, 31`).
+fn match_srwi5_write(effects: &[Effect]) -> Option<(usize, usize)> {
+    let [
+        Effect::Write {
+            destination: Location::Register { slice: dest },
+            value:
+                Value::Extend {
+                    value: inner,
+                    bits: 64,
+                    signed: false,
+                },
+            ..
+        },
+    ] = effects
+    else {
+        return None;
+    };
+    let Value::Binary {
+        op: BinaryOp::And,
+        left,
+        right,
+        bits: 32,
+    } = inner.as_ref()
+    else {
+        return None;
+    };
+    if !matches!(right.as_ref(), Value::Constant { value: 1, .. }) {
+        return None;
+    }
+    let Value::Binary {
+        op: BinaryOp::RotateLeft,
+        left: src,
+        right: amount,
+        bits: 32,
+    } = left.as_ref()
+    else {
+        return None;
+    };
+    if !matches!(amount.as_ref(), Value::Constant { value: 27, .. }) {
+        return None;
+    }
+    let Value::Read { location } = src.as_ref() else {
+        return None;
+    };
+    let Location::Register { slice: s } = location.as_ref() else {
+        return None;
+    };
+    Some((
+        ppc_gpr_index(dest.root.as_str())?,
+        ppc_gpr_index(s.root.as_str())?,
+    ))
+}
+
+/// Folds canonical branchless PowerPC `cntlzw rA, rS; srwi rB, rA, 5` into
+/// `(rS == 0)`, soundly handling both `rB == rA` (including `cntlzw r6, r6;
+/// srwi r6, r6, 5`) and `rB != rA` (when `rA` does not overwrite `rS`).
+fn fold_block_idioms(instructions: &mut [InstructionIr]) {
+    let len = instructions.len();
+    let mut i = 0;
+    while i + 1 < len {
+        if let Some((clz_dst, orig_src)) = match_cntlzw_write(&instructions[i].effects)
+            && let Some((srwi_dst, srwi_src)) = match_srwi5_write(&instructions[i + 1].effects)
+            && srwi_src == clz_dst
+        {
+            let eq_zero = Value::Select {
+                condition: crate::ir::SelectCondition::Compare {
+                    predicate: crate::ir::MipsPredicate::Eq,
+                    operands: Box::new([orig_src.clone(), constant(0, 32)]),
+                },
+                when_true: Box::new(constant(1, 64)),
+                when_false: Box::new(constant(0, 64)),
+                bits: 64,
+            };
+            if srwi_dst == clz_dst {
+                // `cntlzw rA, rS; srwi rA, rA, 5`: `rA` is dead after `i+1`,
+                // so evaluate `orig_src == 0` at `i` (before `rA` overwrites
+                // `rS` when `rA == rS`) and elide `i+1`.
+                if let [Effect::Write { value, .. }] = instructions[i].effects.as_mut_slice() {
+                    *value = eq_zero;
+                }
+                instructions[i + 1].effects = vec![Effect::Nop];
+                i += 2;
+                continue;
+            } else if !value_reads_reg(&orig_src, NAMES64.gpr[clz_dst]) {
+                // `rB != rA` and `rA` did not clobber `rS`: rewrite `i+1`
+                // directly while preserving `rA` in case it is still live.
+                if let [Effect::Write { value, .. }] = instructions[i + 1].effects.as_mut_slice() {
+                    *value = eq_zero;
+                }
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+pub(crate) fn fold_power_idioms(ir: &mut crate::ir::FunctionIr) {
+    for block in &mut ir.blocks {
+        fold_block_idioms(&mut block.instructions);
+    }
+}
+
 /// Lift every record of a block in order. `entry` is the function's entry
 /// address: on 64-bit ELFv2 code, r12 holds it there by the ABI.
 pub(crate) fn lift_block(block: &Block, variant: Variant, entry: u64) -> Vec<InstructionIr> {
@@ -1396,7 +1805,18 @@ impl Lifter {
             "stb" | "stbu" => effects.push(self.store(address.clone(), 8, source(8), false)),
             "sth" | "sthu" => effects.push(self.store(address.clone(), 16, source(16), false)),
             "std" | "stdu" if self.bits == 64 => {
-                effects.push(self.store(address.clone(), 64, source(64), false))
+                // On PS3 Cell PPU, `stdu r1, -frame(r1)` allocates the stack
+                // frame and writes the ABI backchain pointer to `[new_sp]`.
+                // Emit only the SP update so every frame prologue isn't
+                // polluted with `*(uint64_t*)(ppc_r1 - frame) = ppc_r1;`.
+                if !(instruction.mnemonic == "stdu"
+                    && self.variant == Variant::CellPpu
+                    && target == 1
+                    && base == 1
+                    && displacement < 0)
+                {
+                    effects.push(self.store(address.clone(), 64, source(64), false));
+                }
             }
             _ => return None,
         }
@@ -1859,13 +2279,26 @@ impl Lifter {
                 destination: Some(dst),
                 cr_field: cr1,
             }]),
-            "fctiw" | "fctiwz" => exact(vec![Effect::PowerFloat {
-                op: PowerFloatOp::ToSignedInt32,
-                single: false,
-                operands: vec![f(b)],
-                destination: Some(dst),
-                cr_field: cr1,
-            }]),
+            // DECR-1400A [HW]: Cell PPU sign-extends the 32-bit signed result
+            // into bits 0..31 of the 64-bit FPR (`EXTS32((int32)FRB)`); generic
+            // PowerPC leaves bits 0..31 undefined (`Partial`).
+            "fctiw" | "fctiwz" => {
+                let status = if self.variant == Variant::CellPpu {
+                    LiftStatus::Exact
+                } else {
+                    LiftStatus::Partial
+                };
+                Some((
+                    status,
+                    vec![Effect::PowerFloat {
+                        op: PowerFloatOp::ToSignedInt32,
+                        single: false,
+                        operands: vec![f(b)],
+                        destination: Some(dst),
+                        cr_field: cr1,
+                    }],
+                ))
+            }
             "fctiwu" | "fctiwuz" => exact(vec![Effect::PowerFloat {
                 op: PowerFloatOp::ToUnsignedInt32,
                 single: false,
@@ -2181,8 +2614,11 @@ impl Lifter {
                 signed: m == "mulhd",
             }),
             "mulhw" | "mulhwu" => {
-                // The high word of the 64-bit product; on 64-bit code the
-                // upper half of RT is undefined (partial).
+                // High 32 bits of the 64-bit product. DECR-1400A [HW] / Cell PPU:
+                // `mulhw` sign-extends the 32-bit high word to 64 bits
+                // (`ArithmeticShiftRight`), while `mulhwu` zero-extends it
+                // (`ShiftRight`). Generic 64-bit PowerPC leaves bits 0..31
+                // architecturally undefined (`Partial`).
                 let signed = m == "mulhw";
                 let product = binary(
                     BinaryOp::Multiply,
@@ -2190,7 +2626,12 @@ impl Lifter {
                     extend(self.read32(b), 64, signed),
                     64,
                 );
-                let high = binary(BinaryOp::ShiftRight, product, constant(32, 64), 64);
+                let shift_op = if signed {
+                    BinaryOp::ShiftArithmeticRight
+                } else {
+                    BinaryOp::ShiftRight
+                };
+                let high = binary(shift_op, product, constant(32, 64), 64);
                 let value = if bits == 32 {
                     // A Binary keeps the low `bits` of its result: the
                     // high word, truncated to the 32-bit register.
@@ -2201,7 +2642,7 @@ impl Lifter {
                 if rc {
                     return None;
                 }
-                let status = if bits == 32 {
+                let status = if bits == 32 || self.variant == Variant::CellPpu {
                     LiftStatus::Exact
                 } else {
                     LiftStatus::Partial
@@ -2918,6 +3359,62 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn decr1400a_mulhw_sign_extends_mulhwu_zero_extends_and_cntlzw_self_overwrite_folds_soundly() {
+        // mulhw r3, r4, r5 = 0x7c64_2896; mulhwu r3, r4, r5 = 0x7c64_2816
+        let lifted = lift_words(
+            Variant::CellPpu,
+            &[(0x7c64_2896, "next"), (0x7c64_2816, "next")],
+        );
+        assert_eq!(lifted[0].status, LiftStatus::Exact);
+        assert!(matches!(
+            &lifted[0].effects[0],
+            Effect::Write {
+                value: Value::Binary {
+                    op: BinaryOp::ShiftArithmeticRight,
+                    ..
+                },
+                ..
+            }
+        ));
+        assert_eq!(lifted[1].status, LiftStatus::Exact);
+        assert!(matches!(
+            &lifted[1].effects[0],
+            Effect::Write {
+                value: Value::Binary {
+                    op: BinaryOp::ShiftRight,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // cntlzw r6, r6 = 0x7cc6_0034; srwi r6, r6, 5 (rlwinm r6, r6, 27, 31, 31) = 0x54c6_dffe
+        let mut insns = lift_words(
+            Variant::CellPpu,
+            &[(0x7cc6_0034, "next"), (0x54c6_dffe, "next")],
+        );
+        fold_block_idioms(&mut insns);
+        assert!(matches!(
+            &insns[0].effects[0],
+            Effect::Write {
+                value: Value::Select {
+                    condition: crate::ir::SelectCondition::Compare {
+                        predicate: crate::ir::MipsPredicate::Eq,
+                        ..
+                    },
+                    ..
+                },
+                ..
+            }
+        ));
+        assert_eq!(insns[1].effects, vec![Effect::Nop]);
+    }
+
+    #[test]
+    fn sc_is_opaque_on_generic_ppc64le() {
         // sc (system call) stays explicit opaque and named, not guessed.
         let lifted = lift_words(Variant::Ppc64Le, &[(0x4400_0002, "next")]);
         assert_eq!(lifted[0].status, LiftStatus::Opaque);

@@ -358,10 +358,8 @@ fn main() {
     let t_open = Instant::now();
     let img = Arc::new(zword::image::Image::open(&elf_path).expect("zword Image::open failed"));
     let parent = elf_path.parent().unwrap_or_else(|| Path::new("."));
-    let callees = Arc::new(zword::decompile::callees::CalleeNames::build(
-        &img,
-        Some((parent, elf_path.as_path())),
-    ));
+    let mut callees =
+        zword::decompile::callees::CalleeNames::build(&img, Some((parent, elf_path.as_path())));
     let file_bytes = fs::read(&elf_path).expect("read elf failed");
     let open_secs = t_open.elapsed().as_secs_f64();
     eprintln!(
@@ -431,6 +429,8 @@ fn main() {
         &img.info.architecture,
     );
     let batch_types = zword::types::present::BatchContext::new(&ann_set);
+    callees.set_dwarf_prototypes(&dinfo, &abi);
+    let callees = Arc::new(callees);
     let type_index_secs = t_type_index.elapsed().as_secs_f64();
     eprintln!(
         "[phase 1b] in-memory type index (abi={}): {:.2}s (entries={})",

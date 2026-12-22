@@ -1951,6 +1951,15 @@ fn native_forked(
         crate::power_ir::rewrite_save_millicode_calls(&mut ir, |address| {
             callees.power_save_millicode(address)
         });
+        if let Some(toc) = callees.power_toc() {
+            crate::power_ir::resolve_cell_ppu_toc(
+                &mut ir,
+                toc,
+                |address| callees.power_toc_slot_u32(address),
+                |address| callees.power_toc_slot_u64(address),
+            );
+        }
+        crate::power_ir::fold_power_idioms(&mut ir);
     }
     // An ARM32 image that declares the hard-float AAPCS32 passes
     // floating-point arguments in D0-D7 at its calls.
