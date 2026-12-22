@@ -1000,11 +1000,12 @@ pub fn annotation_set_from_debug_info(
         }
         let mut slots = Vec::new();
         for variable in func.params.iter().chain(&func.locals) {
-            if let Some((offset, _)) = super::debug::entry_slot(abi, &variable.location)
+            if let Some((offset, base)) = super::debug::entry_slot(abi, &variable.location)
                 && !variable.name.is_empty()
             {
                 slots.push(json!({
                     "offset": offset,
+                    "base": base,
                     "name": variable.name,
                     "type": ty_to_json(&variable.ty),
                 }));

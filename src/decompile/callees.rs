@@ -3400,7 +3400,7 @@ impl CalleeNames {
             } else {
                 0
             };
-            if is_tail_forwarder && parameters == 0 && float_mask == 0 && known_void.is_none() {
+            if is_tail_forwarder && parameters == 0 && float_mask == 0 {
                 continue;
             }
             inferred.push((
@@ -4296,7 +4296,7 @@ fn ppc_callee_param_reads(
             }
             if op == 19 {
                 let xo = (word >> 1) & 0x3ff;
-                if xo == 528 && (word & 1) != 0 {
+                if xo == 528 {
                     if b_idx == entry_idx && gg == 0 && gf == 0 {
                         is_tail_forwarder = true;
                     }

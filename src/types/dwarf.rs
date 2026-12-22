@@ -36,6 +36,8 @@ pub struct Sections<'a> {
     pub types: Option<&'a [u8]>,
     /// `.debug_line` (for CU source-file tables and `DW_AT_decl_file`).
     pub line: Option<&'a [u8]>,
+    /// DWARF 2–4 `.debug_loc` location lists.
+    pub loc: Option<&'a [u8]>,
 }
 
 /// The target architecture, for register names.
@@ -1253,28 +1255,7 @@ fn frame_base(rd: &Reader, attrs: &[Attr]) -> FrameBase {
     if r.at_end() { fb } else { FrameBase::Unknown }
 }
 
-fn location(rd: &Reader, u: &Unit, attrs: &[Attr], fb: &FrameBase) -> Location {
-    let Some(a) = find(attrs, at::LOCATION) else {
-        return Location::None;
-    };
-    let b = match a.val {
-        Val::Block(b) => b,
-        Val::SecOff(_) | Val::LocX(_) => {
-            return Location::Complex {
-                what: "location list".into(),
-            };
-        }
-        Val::U(_) if u.version < 4 && (a.form == form::DATA4 || a.form == form::DATA8) => {
-            return Location::Complex {
-                what: "location list".into(),
-            };
-        }
-        _ => {
-            return Location::Complex {
-                what: "unreadable location".into(),
-            };
-        }
-    };
+fn decode_location_expr(rd: &Reader, u: &Unit, b: &[u8], fb: &FrameBase) -> Location {
     if b.is_empty() {
         return Location::None;
     }
@@ -1337,6 +1318,143 @@ fn location(rd: &Reader, u: &Unit, attrs: &[Attr], fb: &FrameBase) -> Location {
         _ => return complex(),
     };
     if r.at_end() { loc } else { complex() }
+}
+
+fn location_from_debug_loc(
+    rd: &Reader,
+    u: &Unit,
+    sec_off: u64,
+    fb: &FrameBase,
+    func_low: Option<u64>,
+    is_param: bool,
+) -> Location {
+    const MAX_LOC_ENTRIES: usize = 256;
+    let Some(sec) = rd.s.loc else {
+        return Location::Complex {
+            what: "location list".into(),
+        };
+    };
+    let Ok(off) = usize::try_from(sec_off) else {
+        return Location::Complex {
+            what: "location list".into(),
+        };
+    };
+    let addr_sz = usize::from(u.addr_size);
+    if !(addr_sz == 4 || addr_sz == 8) || off >= sec.len() {
+        return Location::Complex {
+            what: "location list".into(),
+        };
+    }
+    let end_marker = if addr_sz == 8 {
+        u64::MAX
+    } else {
+        u64::from(u32::MAX)
+    };
+    let mut r = Rd::new(sec, off, rd.le);
+    let mut base = u.base_addr.unwrap_or(0);
+    let mut entry_reg: Option<Location> = None;
+    let mut first_reg: Option<Location> = None;
+    let mut frame_loc: Option<Location> = None;
+    let mut frame_conflict = false;
+    let mut static_loc: Option<Location> = None;
+
+    for _ in 0..MAX_LOC_ENTRIES {
+        let (Ok(start), Ok(end)) = (r.un(addr_sz), r.un(addr_sz)) else {
+            break;
+        };
+        if start == 0 && end == 0 {
+            break;
+        }
+        if start == end_marker {
+            base = end;
+            continue;
+        }
+        let Ok(len) = r.u16() else {
+            break;
+        };
+        let Ok(expr) = r.take(usize::from(len)) else {
+            break;
+        };
+        let loc = decode_location_expr(rd, u, expr, fb);
+        let abs_start = base.wrapping_add(start);
+        let abs_end = base.wrapping_add(end);
+        match &loc {
+            Location::Register { .. } if is_param => {
+                if first_reg.is_none() {
+                    first_reg = Some(loc.clone());
+                }
+                if entry_reg.is_none()
+                    && let Some(fl) = func_low
+                    && ((abs_start <= fl && fl < abs_end)
+                        || (abs_start >= fl && abs_start <= fl.saturating_add(0x40)))
+                {
+                    entry_reg = Some(loc);
+                }
+            }
+            Location::Frame { .. } => match &frame_loc {
+                None => frame_loc = Some(loc),
+                Some(prev) if prev != &loc => frame_conflict = true,
+                _ => {}
+            },
+            Location::Static { .. } => {
+                if static_loc.is_none() {
+                    static_loc = Some(loc);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if is_param {
+        if let Some(reg) = entry_reg {
+            return reg;
+        }
+        if !frame_conflict && let Some(fl) = frame_loc {
+            return fl;
+        }
+        // Only fall back to `first_reg` when no function entry was given.
+        if func_low.is_none()
+            && let Some(reg) = first_reg
+        {
+            return reg;
+        }
+    } else {
+        if !frame_conflict && let Some(fl) = frame_loc {
+            return fl;
+        }
+        if let Some(sl) = static_loc {
+            return sl;
+        }
+    }
+    Location::Complex {
+        what: "location list".into(),
+    }
+}
+
+fn location(
+    rd: &Reader,
+    u: &Unit,
+    attrs: &[Attr],
+    fb: &FrameBase,
+    func_low: Option<u64>,
+    is_param: bool,
+) -> Location {
+    let Some(a) = find(attrs, at::LOCATION) else {
+        return Location::None;
+    };
+    match a.val {
+        Val::Block(b) => decode_location_expr(rd, u, b, fb),
+        Val::SecOff(off) => location_from_debug_loc(rd, u, off, fb, func_low, is_param),
+        Val::U(off) if u.version < 4 && (a.form == form::DATA4 || a.form == form::DATA8) => {
+            location_from_debug_loc(rd, u, off, fb, func_low, is_param)
+        }
+        Val::LocX(_) => Location::Complex {
+            what: "location list".into(),
+        },
+        _ => Location::Complex {
+            what: "unreadable location".into(),
+        },
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2356,7 +2474,15 @@ impl<'a, 'l> Ctx<'a, 'l> {
                         return frame;
                     }
                     let fb = self.funcs[fi].frame_base.clone();
-                    let loc = location(&self.rd, u, attrs, &fb);
+                    let func_low = Some(self.funcs[fi].low);
+                    let loc = location(
+                        &self.rd,
+                        u,
+                        attrs,
+                        &fb,
+                        func_low,
+                        tg == tag::FORMAL_PARAMETER,
+                    );
                     let origin =
                         ref_of(attrs, at::ABSTRACT_ORIGIN).and_then(|r| self.rd.resolve_ref(r));
                     let v = RawVar {
@@ -2383,10 +2509,11 @@ impl<'a, 'l> Ctx<'a, 'l> {
                     if !parent.top || has_flag(attrs, at::DECLARATION) {
                         return frame;
                     }
-                    let address = match location(&self.rd, u, attrs, &FrameBase::Unknown) {
-                        Location::Static { address } => address,
-                        _ => return frame,
-                    };
+                    let address =
+                        match location(&self.rd, u, attrs, &FrameBase::Unknown, None, false) {
+                            Location::Static { address } => address,
+                            _ => return frame,
+                        };
                     let chain = ref_of(attrs, at::SPECIFICATION)
                         .or_else(|| ref_of(attrs, at::ABSTRACT_ORIGIN))
                         .and_then(|r| self.rd.resolve_ref(r));
@@ -3083,14 +3210,37 @@ impl<'a, 'l> Ctx<'a, 'l> {
         }
 
         let mut cu_types = Vec::new();
+        let mut cu_renames: HashMap<(DefKind, String), String> = HashMap::new();
         for (i, td) in resolved.into_iter().enumerate() {
             if drop[i] {
                 continue;
             }
-            if !td.anonymous && !td.declaration_only {
-                cu_types.push(td.name.clone());
+            let orig_kind = td.kind;
+            let orig_name = td.name.clone();
+            let track_cu = !td.anonymous && !td.declaration_only;
+            let (final_name, _) = self.add_def(td, u);
+            if track_cu {
+                cu_types.push(final_name.clone());
             }
-            self.add_def(td, u);
+            if final_name != orig_name {
+                cu_renames.insert((orig_kind, orig_name), final_name);
+            }
+        }
+        if !cu_renames.is_empty() {
+            for f in &mut out_funcs {
+                if let Some(r) = &mut f.signature.ret {
+                    rename_ty_by_kind(r, &cu_renames);
+                }
+                for p in &mut f.signature.params {
+                    rename_ty_by_kind(&mut p.1, &cu_renames);
+                }
+                for v in f.params.iter_mut().chain(f.locals.iter_mut()) {
+                    rename_ty_by_kind(&mut v.ty, &cu_renames);
+                }
+            }
+            for g in &mut out_globals {
+                rename_ty_by_kind(&mut g.ty, &cu_renames);
+            }
         }
         let mut cu_funcs = Vec::new();
         for f in out_funcs {
@@ -3159,26 +3309,64 @@ impl<'a, 'l> Ctx<'a, 'l> {
         true
     }
 
-    fn add_def(&mut self, td: TypeDef, u: &Unit) {
+    /// Adds or merges `td` into the global type table.
+    ///
+    /// Returns `(canonical_name, Some(pushed_index))` if a new entry was
+    /// inserted, or `(canonical_name, None)` if merged/deduplicated into an
+    /// existing entry. Across DWARF v2 compilation units, compilers frequently
+    /// emit partial or empty stubs (with `DW_AT_byte_size` set but no
+    /// `DW_AT_declaration` flag and only base classes or zero members); we
+    /// merge those in place so the richest complete definition always wins the
+    /// canonical name.
+    fn add_def(&mut self, td: TypeDef, u: &Unit) -> (String, Option<usize>) {
         let key = (td.kind, td.name.clone());
         let Some(list) = self.def_index.get(&key) else {
             if !self.room() {
-                return;
+                return (td.name, None);
             }
-            self.def_index.insert(key, vec![self.out.types.len()]);
+            let name = td.name.clone();
+            let idx = self.out.types.len();
+            self.def_index.insert(key, vec![idx]);
             self.out.types.push(td);
-            return;
+            return (name, Some(idx));
         };
         if td.declaration_only {
-            return;
+            let existing = list
+                .first()
+                .map(|&i| self.out.types[i].name.clone())
+                .unwrap_or(td.name);
+            return (existing, None);
         }
-        if list.iter().any(|&i| same_def(&self.out.types[i], &td)) {
-            return;
+        if let Some(&i) = list.iter().find(|&&i| same_def(&self.out.types[i], &td)) {
+            return (self.out.types[i].name.clone(), None);
         }
-        if let Some(&i) = list.iter().find(|&&i| self.out.types[i].declaration_only) {
-            let name = self.out.types[i].name.clone();
-            self.out.types[i] = TypeDef { name, ..td };
-            return;
+        // If an existing definition is already strictly richer (e.g. full class
+        // vs an empty or base-only partial stub emitted by another CU), keep
+        // the richer existing definition under its canonical name.
+        if let Some(&i) = list
+            .iter()
+            .find(|&&i| def_subsumes(&self.out.types[i], &td))
+        {
+            return (self.out.types[i].name.clone(), None);
+        }
+        // If `td` is strictly richer than an existing declaration or partial
+        // stub, upgrade the existing slot in place so all references to the
+        // canonical name see the complete layout.
+        if let Some(&i) = list
+            .iter()
+            .find(|&&i| self.out.types[i].declaration_only || def_subsumes(&td, &self.out.types[i]))
+        {
+            let existing = &self.out.types[i];
+            let name = existing.name.clone();
+            let source_file = td.source_file.or_else(|| existing.source_file.clone());
+            let decl_line = td.decl_line.or(existing.decl_line);
+            self.out.types[i] = TypeDef {
+                name: name.clone(),
+                source_file,
+                decl_line,
+                ..td
+            };
+            return (name, Some(i));
         }
         let n = list.len();
         if n >= MAX_DUPLICATE_DEFS {
@@ -3188,10 +3376,10 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 td.name,
                 u.off
             ));
-            return;
+            return (td.name, None);
         }
         if !self.room() {
-            return;
+            return (td.name, None);
         }
         let new_name = format!("{}#{}", td.name, n + 1);
         self.out.problem(format!(
@@ -3200,13 +3388,15 @@ impl<'a, 'l> Ctx<'a, 'l> {
             td.name,
             u.off
         ));
+        let idx = self.out.types.len();
         if let Some(list) = self.def_index.get_mut(&key) {
-            list.push(self.out.types.len());
+            list.push(idx);
         }
         self.out.types.push(TypeDef {
-            name: new_name,
+            name: new_name.clone(),
             ..td
         });
+        (new_name, Some(idx))
     }
 }
 
@@ -3423,6 +3613,120 @@ fn rename_def(td: &mut TypeDef, map: &HashMap<String, String>) {
     }
 }
 
+fn rename_ty_by_kind(t: &mut Ty, map: &HashMap<(DefKind, String), String>) {
+    match t {
+        Ty::Named { kind, name } => {
+            if let Some(n) = map.get(&(*kind, name.clone())) {
+                *name = n.clone();
+            }
+        }
+        Ty::Pointer { to, .. } => rename_ty_by_kind(to, map),
+        Ty::Array { of, .. } => rename_ty_by_kind(of, map),
+        Ty::Qualified { ty, .. } => rename_ty_by_kind(ty, map),
+        Ty::Function(sig) => {
+            if let Some(r) = &mut sig.ret {
+                rename_ty_by_kind(r, map);
+            }
+            for p in &mut sig.params {
+                rename_ty_by_kind(&mut p.1, map);
+            }
+        }
+        Ty::Void | Ty::Base { .. } | Ty::Unknown { .. } => {}
+    }
+}
+
+fn ty_has_unknown(t: &Ty) -> bool {
+    match t {
+        Ty::Unknown { .. } => true,
+        Ty::Pointer { to, .. } => ty_has_unknown(to),
+        Ty::Array { of, .. } => ty_has_unknown(of),
+        Ty::Qualified { ty, .. } => ty_has_unknown(ty),
+        Ty::Function(sig) => {
+            sig.ret.as_ref().is_some_and(ty_has_unknown)
+                || sig.params.iter().any(|(_, p)| ty_has_unknown(p))
+        }
+        Ty::Void | Ty::Base { .. } | Ty::Named { .. } => false,
+    }
+}
+
+/// True when `richer` is a strict refinement of `poorer` for the same named
+/// type across DWARF compilation units:
+/// - `poorer` is declaration-only while `richer` is a definition; or
+/// - same `kind` and compatible `size` where `poorer` is an empty stub (no
+///   fields, enumerators, or virtual bases) while `richer` is populated; or
+/// - same `kind` and identical `size` where every field of `poorer` matches
+///   `richer` at the same `(name, offset, bits)` and `richer` has strictly
+///   more members, virtual bases, enumerators, or resolved (non-`Unknown`)
+///   field types.
+fn def_subsumes(richer: &TypeDef, poorer: &TypeDef) -> bool {
+    if richer.kind != poorer.kind || richer.declaration_only {
+        return false;
+    }
+    if poorer.declaration_only {
+        return true;
+    }
+    let compatible_size =
+        richer.size == poorer.size || (richer.size.is_some() && poorer.size.is_none());
+    if !compatible_size {
+        return false;
+    }
+    let poorer_empty = poorer.fields.is_empty()
+        && poorer.enumerators.is_empty()
+        && poorer.virtual_bases.is_empty();
+    let richer_nonempty = !richer.fields.is_empty()
+        || !richer.enumerators.is_empty()
+        || !richer.virtual_bases.is_empty();
+    if poorer_empty && richer_nonempty {
+        return true;
+    }
+    if richer.kind == DefKind::Enum {
+        return richer.enumerators.len() > poorer.enumerators.len()
+            && poorer
+                .enumerators
+                .iter()
+                .all(|e| richer.enumerators.contains(e));
+    }
+    if !matches!(richer.kind, DefKind::Struct | DefKind::Union) || richer.size != poorer.size {
+        return false;
+    }
+    // Every field in `poorer` must match a field in `richer` at the same
+    // `(offset, bits)` with either matching name or matching synthetic base
+    // class type (since omitting an empty base shifts `__base_N` indices).
+    let subset = poorer.fields.iter().all(|pf| {
+        let base_field = pf.name.starts_with("__base_");
+        richer.fields.iter().any(|rf| {
+            rf.offset == pf.offset
+                && rf.bits == pf.bits
+                && (rf.name == pf.name
+                    || (base_field && rf.name.starts_with("__base_") && rf.ty == pf.ty))
+        })
+    });
+    if !subset {
+        return false;
+    }
+    if richer.fields.len() > poorer.fields.len()
+        || richer.virtual_bases.len() > poorer.virtual_bases.len()
+    {
+        return true;
+    }
+    if richer.fields.len() == poorer.fields.len() {
+        let richer_resolved = richer
+            .fields
+            .iter()
+            .filter(|f| !ty_has_unknown(&f.ty))
+            .count();
+        let poorer_resolved = poorer
+            .fields
+            .iter()
+            .filter(|f| !ty_has_unknown(&f.ty))
+            .count();
+        if richer_resolved > poorer_resolved {
+            return true;
+        }
+    }
+    false
+}
+
 fn same_def(a: &TypeDef, b: &TypeDef) -> bool {
     a.kind == b.kind
         && a.size == b.size
@@ -3526,6 +3830,7 @@ mod tests {
                 rnglists: self.get(".debug_rnglists"),
                 types: self.get(".debug_types"),
                 line: self.get(".debug_line"),
+                loc: self.get(".debug_loc"),
             }
         }
 

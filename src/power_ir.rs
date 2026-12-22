@@ -324,6 +324,81 @@ pub(crate) fn rewrite_save_millicode_calls(
     }
 }
 
+/// Extracts the constant prologue stack-frame allocation (`frame_size > 0`)
+/// from a PowerPC / Cell PPU function's entry block (`stdu r1, -frame(r1)`,
+/// `stwu r1, -frame(r1)`, `addi r1, r1, -frame`, or `addis/ori r0; stdux r1,
+/// r1, r0`). Used to convert post-prologue `r1`-based DWARF frame slots
+/// (`DW_OP_bregx(r1, +off)` / `DW_OP_fbreg` with `DW_AT_frame_base = r1`) into
+/// entry-SP offsets (`off - frame_size`).
+pub fn power_prologue_frame_size(graph: &crate::analysis::FunctionGraph) -> Option<u64> {
+    let entry = graph.blocks.iter().find(|b| b.start == graph.entry)?;
+    let mut const_regs = [None::<i64>; 32];
+    for rec in entry.instructions.iter().take(24) {
+        if rec.size != 4 || rec.bytes.byte_len() != 4 {
+            break;
+        }
+        let mut raw = [0u8; 4];
+        if crate::ir::decode_hex_into(&rec.bytes, &mut raw) != Some(4) {
+            break;
+        }
+        let word = u32::from_be_bytes(raw);
+        let op = word >> 26;
+        let rt = ((word >> 21) & 0x1f) as usize;
+        let ra = ((word >> 16) & 0x1f) as usize;
+        match op {
+            // stdu r1, ds(r1) -> op=62, rt=1, ra=1, xo=1
+            62 if rt == 1 && ra == 1 && (word & 3) == 1 => {
+                let ds = ((word & 0xfffc) as i16) as i64;
+                if ds < 0 {
+                    return Some((-ds) as u64);
+                }
+            }
+            // stwu r1, d(r1) -> op=37, rt=1, ra=1
+            37 if rt == 1 && ra == 1 => {
+                let d = ((word & 0xffff) as i16) as i64;
+                if d < 0 {
+                    return Some((-d) as u64);
+                }
+            }
+            // addi r1, r1, -frame -> op=14, rt=1, ra=1
+            14 if rt == 1 && ra == 1 => {
+                let d = ((word & 0xffff) as i16) as i64;
+                if d < 0 {
+                    return Some((-d) as u64);
+                }
+            }
+            // lis / addis rD, 0, imm (for large frames > 32 KiB)
+            15 if ra == 0 => {
+                let imm = (((word & 0xffff) as i16) as i64) << 16;
+                const_regs[rt] = Some(imm);
+            }
+            // li / addi rD, 0, imm
+            14 if ra == 0 => {
+                const_regs[rt] = Some(((word & 0xffff) as i16) as i64);
+            }
+            // ori rA, rS, uimm
+            24 => {
+                let rs = rt;
+                let uimm = (word & 0xffff) as i64;
+                const_regs[ra] = const_regs[rs].map(|v| v | uimm);
+            }
+            // stdux r1, r1, rB (op=31, xo=181) or stwux r1, r1, rB (op=31, xo=183)
+            31 if rt == 1 && ra == 1 => {
+                let xo = (word >> 1) & 0x3ff;
+                let rb = ((word >> 11) & 0x1f) as usize;
+                if (xo == 181 || xo == 183)
+                    && let Some(delta) = const_regs[rb]
+                    && delta < 0
+                {
+                    return Some((-delta) as u64);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn ppc_gpr_index(root: &str) -> Option<usize> {
     let rest = root.strip_prefix("ppc_r")?;
     let n: usize = rest.parse().ok()?;

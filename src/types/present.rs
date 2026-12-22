@@ -360,6 +360,7 @@ pub struct BatchContext<'a> {
     abi: Abi,
     platform: Platform,
     globals: Arc<GlobalIndex>,
+    tls_symbols: Arc<HashMap<i64, String>>,
 }
 
 impl<'a> BatchContext<'a> {
@@ -375,7 +376,15 @@ impl<'a> BatchContext<'a> {
             abi,
             platform,
             globals,
+            tls_symbols: Arc::new(HashMap::new()),
         })
+    }
+
+    /// Attaches a map from PowerPC64 / Cell PPU `r13` TLS displacement
+    /// (`-0x7000 + st_value`) to demangled `STT_TLS` symbol names.
+    pub fn with_tls_symbols(mut self, tls_symbols: HashMap<i64, String>) -> Self {
+        self.tls_symbols = Arc::new(tls_symbols);
+        self
     }
 
     /// Applies saved types (structs, signatures, params, stack slots, globals)
@@ -387,11 +396,27 @@ impl<'a> BatchContext<'a> {
         definitions: &[SourceLine],
         whole_function: bool,
     ) -> Option<Applied> {
+        self.apply_with_frame(entry, lines, definitions, whole_function, None)
+    }
+
+    /// Same as [`Self::apply`], supplying the function's prologue stack-frame
+    /// size (in bytes) so post-prologue `r1`/`sp`-based DWARF frame slots
+    /// translate cleanly to entry-SP offsets.
+    pub fn apply_with_frame(
+        &self,
+        entry: u64,
+        lines: &[SourceLine],
+        definitions: &[SourceLine],
+        whole_function: bool,
+        frame_size: Option<u64>,
+    ) -> Option<Applied> {
         apply_inner(
             self.set,
             self.abi.clone(),
             self.platform,
             Arc::clone(&self.globals),
+            Arc::clone(&self.tls_symbols),
+            frame_size,
             entry,
             "",
             lines,
@@ -410,11 +435,13 @@ struct Context<'a> {
     entry: u64,
     artifact: &'a str,
     stack_pointer: &'static str,
+    frame_size: Option<u64>,
     native_arm_names: bool,
     arm_names: Vec<ArmName>,
     vars: HashMap<String, Var>,
     slots: BTreeMap<i64, Var>,
     globals: Arc<GlobalIndex>,
+    tls_symbols: Arc<HashMap<i64, String>>,
     used_types: BTreeMap<String, String>,
     /// The set names a variable of this function.
     variable_names: bool,
@@ -1256,6 +1283,69 @@ fn skip_quoted(bytes: &[u8], at: usize) -> Option<usize> {
     None
 }
 
+fn split_call_args(inner: &str) -> Vec<&str> {
+    let bytes = inner.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                if let Some(next) = skip_quoted(bytes, i) {
+                    i = next;
+                    continue;
+                }
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                out.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if start < inner.len() || !out.is_empty() {
+        out.push(&inner[start..]);
+    }
+    out
+}
+
+fn parse_sp_minus_hex(arg: &str, sp: &str) -> Option<i64> {
+    let rest = arg.strip_prefix(sp)?.trim_start();
+    let hex = rest.strip_prefix("- 0x")?;
+    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    i64::from_str_radix(hex, 16).ok()?.checked_neg()
+}
+
+fn clean_slot_name(param_name: &str, type_name: &str) -> String {
+    let valid = |s: &str| {
+        !s.is_empty()
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !s.as_bytes()[0].is_ascii_digit()
+    };
+    if valid(param_name) && param_name != "this" {
+        return param_name.to_owned();
+    }
+    let tail = type_name.rsplit("::").next().unwrap_or(type_name);
+    let tail = tail.split('#').next().unwrap_or(tail);
+    let mut lowered = String::with_capacity(tail.len());
+    for ch in tail.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            lowered.push(ch.to_ascii_lowercase());
+        }
+    }
+    if valid(&lowered) {
+        lowered
+    } else {
+        "local".to_owned()
+    }
+}
+
 fn skip_balanced(bytes: &[u8], at: usize, open: u8, close: u8) -> Option<usize> {
     let mut depth = 0usize;
     let mut at = at;
@@ -1590,6 +1680,8 @@ fn apply_page(
         abi,
         platform,
         globals,
+        Arc::new(HashMap::new()),
+        None,
         entry,
         artifact,
         lines,
@@ -1606,6 +1698,8 @@ fn apply_inner(
     abi: Abi,
     platform: Platform,
     globals: Arc<GlobalIndex>,
+    tls_symbols: Arc<HashMap<i64, String>>,
+    frame_size: Option<u64>,
     entry: u64,
     artifact: &str,
     lines: &[SourceLine],
@@ -1636,11 +1730,13 @@ fn apply_inner(
         entry,
         artifact,
         stack_pointer,
+        frame_size,
         native_arm_names,
         arm_names: Vec::new(),
         vars: HashMap::new(),
         slots: BTreeMap::new(),
         globals,
+        tls_symbols,
         used_types: BTreeMap::new(),
         variable_names: set
             .prefixed(annotations::VARIABLE_NAME, &format!("0x{entry:x}/"))
@@ -1725,6 +1821,9 @@ fn apply_inner(
         context.vars.retain(|_, var| var.applied);
     }
     context.signature_withheld = withheld_signature.is_some() || arm_reason.is_some();
+    if whole_function {
+        context.infer_call_slots_and_returns(lines);
+    }
     // How the stored text declares each name; a typed pointer's steps are
     // only rescaled when the text treated it as a byte address.
     if context
@@ -2419,12 +2518,24 @@ impl Context<'_> {
         let conflict = self.signature_body_conflict(&params, lines);
         // Frame slots a debug file names.
         for slot in value["slots"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
-            let (Some(offset), Some(name), Ok(ty)) = (
+            let (Some(raw_offset), Some(name), Ok(ty)) = (
                 slot["offset"].as_i64(),
                 slot["name"].as_str(),
                 store::ty_from_json(&slot["type"]),
             ) else {
                 continue;
+            };
+            let base = slot["base"].as_str().unwrap_or("cfa");
+            let offset = if base == "sp" {
+                let Some(frame) = self.frame_size.and_then(|f| i64::try_from(f).ok()) else {
+                    continue;
+                };
+                let Some(adj) = raw_offset.checked_sub(frame) else {
+                    continue;
+                };
+                adj
+            } else {
+                raw_offset
             };
             self.slots.insert(
                 offset,
@@ -3031,9 +3142,22 @@ impl Context<'_> {
                 edits.push(edit);
                 continue;
             }
+            // The address of a PowerPC64 / Cell PPU `r13` TLS variable (`PT_TLS`).
+            if original == "ppc_r13"
+                && !self.tls_symbols.is_empty()
+                && let Some(edit) = self.tls_address(text, start)
+            {
+                covered = edit.end;
+                edits.push(edit);
+                continue;
+            }
             if token.kind == TokenKind::Operator && original.starts_with("*(") {
                 // Nothing typed: no access can be rewritten.
-                if self.vars.is_empty() && self.slots.is_empty() && self.globals.is_empty() {
+                if self.vars.is_empty()
+                    && self.slots.is_empty()
+                    && self.globals.is_empty()
+                    && self.tls_symbols.is_empty()
+                {
                     continue;
                 }
                 // A dereference around a planned edit (a step of a planned
@@ -4776,11 +4900,21 @@ impl Context<'_> {
             }
             Some(var) => (var.clone(), format!("&{}", var.name.clone()?)),
             None => {
-                let (_, below) = self.slots.range(..offset).next_back()?;
-                let element = self.pointer_element_size(&below.ty)?;
-                let (var, index) = self.array_slot_element(offset, element)?;
-                let shown = format!("&{}[{}]", var.name.clone()?, index?);
-                (var, shown)
+                if let Some((_, below)) = self.slots.range(..offset).next_back()
+                    && let Some(element) = self.pointer_element_size(&below.ty)
+                    && let Some((var, Some(index))) = self.array_slot_element(offset, element)
+                {
+                    let shown = format!("&{}[{index}]", var.name.clone()?);
+                    (var, shown)
+                } else {
+                    let (var, path_str, field_ty) = self.struct_slot_member_start(offset)?;
+                    let shown = if matches!(self.strip(&field_ty), Ty::Array { .. }) {
+                        path_str
+                    } else {
+                        format!("&{path_str}")
+                    };
+                    (var, shown)
+                }
             }
         };
         self.note_type(&var.ty);
@@ -4792,6 +4926,394 @@ impl Context<'_> {
             kind: "local",
             was: text[start..end].to_owned(),
         })
+    }
+
+    /// Resolves `ppc_r13 - 0xN` used as an address (not dereferenced) against
+    /// `STT_TLS` symbols (`PT_TLS` offsets `-0x7000 + st_value`).
+    fn tls_address(&self, text: &str, start: usize) -> Option<LineEdit> {
+        let before = text.get(..start)?.trim_end();
+        if before.ends_with("*)") {
+            return None;
+        }
+        let mut parser = Parser::new(text, start + "ppc_r13".len());
+        parser.spaces();
+        let neg = if parser.eat("- 0x") {
+            true
+        } else if parser.eat("+ 0x") {
+            false
+        } else {
+            return None;
+        };
+        let mag = i64::from_str_radix(parser.word()?, 16).ok()?;
+        let offset = if neg { mag.checked_neg()? } else { mag };
+        let end = parser.at;
+        let tls_name = self.tls_symbols.get(&offset)?;
+        Some(LineEdit {
+            start,
+            end,
+            text: format!("&{tls_name}"),
+            kind: "global",
+            was: text[start..end].to_owned(),
+        })
+    }
+
+    /// Resolves an access of `size` bytes at `offset` inside a struct, union,
+    /// or nested aggregate stack slot (`self.slots`).
+    fn struct_slot_member(&mut self, offset: i64, size: u64) -> Option<(Var, String, Ty)> {
+        let (&start, var) = self.slots.range(..=offset).next_back()?;
+        let var = var.clone();
+        let var_size = self.size_of(&var.ty)?;
+        let rel = u64::try_from(offset - start).ok()?;
+        if rel >= var_size {
+            return None;
+        }
+        let name = var.name.clone()?;
+        if rel == 0 && size == var_size {
+            return Some((var.clone(), name, var.ty));
+        }
+        let mut wrapper = TypeDef::new(DefKind::Struct, "");
+        wrapper.size = Some(var_size);
+        wrapper.fields.push(super::model::Field {
+            name: String::new(),
+            ty: var.ty.clone(),
+            offset: 0,
+            bits: None,
+        });
+        let (path, ty) = self.member_lookup(&wrapper, rel, size)?;
+        if path.is_empty() {
+            return None;
+        }
+        if let Some((prefix, rem)) = self.ambiguous_union_prefix(&var.ty, rel, size, &path) {
+            let base = if prefix.is_empty() {
+                name
+            } else {
+                path_text(&name, &prefix, false)
+            };
+            let cast = match size {
+                1 => "uint8_t",
+                2 => "uint16_t",
+                4 => "uint32_t",
+                8 => "uint64_t",
+                _ => return None,
+            };
+            let expr = if rem == 0 {
+                format!("*({cast}*)&{base}")
+            } else {
+                format!("*({cast}*)((char*)&{base} + 0x{rem:x})")
+            };
+            return Some((var, expr, ty));
+        }
+        Some((var, path_text(&name, &path, false), ty))
+    }
+
+    /// Checks whether `path` inside `root_ty` descends into an ambiguous union
+    /// (a union where at least two distinct arms match `(rem_offset, size)`).
+    /// When ambiguous, returns `Some((prefix_before_union_arm, rem_offset))` so
+    /// callers do not fabricate an arbitrary wrong union arm name.
+    fn ambiguous_union_prefix(
+        &mut self,
+        root_ty: &Ty,
+        mut rem: u64,
+        size: u64,
+        path: &[layout::PathStep],
+    ) -> Option<(Vec<layout::PathStep>, u64)> {
+        let mut cur = self.strip(root_ty);
+        for (idx, step) in path.iter().enumerate() {
+            match step {
+                layout::PathStep::Field(fname) => {
+                    let Ty::Named {
+                        kind: kind @ (DefKind::Struct | DefKind::Union),
+                        name,
+                    } = cur
+                    else {
+                        return None;
+                    };
+                    let def = self.resolvers.lookup(kind, &name)?;
+                    if kind == DefKind::Union && def.fields.len() > 1 {
+                        let mut matching_arms = 0usize;
+                        for arm in &def.fields {
+                            if arm.bits.is_some() || rem < arm.offset {
+                                continue;
+                            }
+                            let arm_rel = rem - arm.offset;
+                            let Some(arm_size) = self.size_of(&arm.ty) else {
+                                continue;
+                            };
+                            if arm_rel >= arm_size {
+                                continue;
+                            }
+                            let mut probe = TypeDef::new(DefKind::Struct, "");
+                            probe.size = Some(arm_size);
+                            probe.fields.push(super::model::Field {
+                                name: String::new(),
+                                ty: arm.ty.clone(),
+                                offset: 0,
+                                bits: None,
+                            });
+                            if self.member_lookup(&probe, arm_rel, size).is_some() {
+                                matching_arms += 1;
+                                if matching_arms >= 2 {
+                                    return Some((path[..idx].to_vec(), rem));
+                                }
+                            }
+                        }
+                    }
+                    let field = def.fields.iter().find(|f| f.name == *fname)?;
+                    rem = rem.checked_sub(field.offset)?;
+                    cur = self.strip(&field.ty);
+                }
+                layout::PathStep::Index(k) => {
+                    let Ty::Array { of, .. } = cur else {
+                        return None;
+                    };
+                    let elem_size = self.size_of(&of)?;
+                    rem = rem.checked_sub(k.checked_mul(elem_size)?)?;
+                    cur = self.strip(&of);
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolves the address of a member starting strictly inside a struct or
+    /// union stack slot (`ppc_r1 - 0xN` -> `&slot.field`).
+    fn struct_slot_member_start(&mut self, offset: i64) -> Option<(Var, String, Ty)> {
+        let (&start, var) = self.slots.range(..offset).next_back()?;
+        let var = var.clone();
+        let var_size = self.size_of(&var.ty)?;
+        let rel = u64::try_from(offset - start).ok()?;
+        if rel == 0 || rel >= var_size {
+            return None;
+        }
+        let name = var.name.clone()?;
+        let mut wrapper = TypeDef::new(DefKind::Struct, "");
+        wrapper.size = Some(var_size);
+        wrapper.fields.push(super::model::Field {
+            name: String::new(),
+            ty: var.ty.clone(),
+            offset: 0,
+            bits: None,
+        });
+        let (path, ty) = self.member_lookup(&wrapper, rel, 0)?;
+        if path.is_empty() {
+            return None;
+        }
+        Some((var, path_text(&name, &path, false), ty))
+    }
+
+    /// Propagates callee parameter pointer/reference struct types onto
+    /// stack-address call arguments (`ppc_r1 - 0xN`) and callee pointer return
+    /// types onto untyped local declarations (`uint64_t vN = Callee(...)`).
+    fn infer_call_slots_and_returns(&mut self, lines: &[SourceLine]) {
+        let ppc_hidden_ret =
+            self.abi.name.starts_with("cell-ppu") || self.abi.name.starts_with("ppc64");
+        let mut used_names: std::collections::HashSet<String> = self
+            .slots
+            .values()
+            .filter_map(|v| v.name.clone())
+            .chain(self.vars.keys().cloned())
+            .chain(self.vars.values().filter_map(|v| v.name.clone()))
+            .collect();
+
+        // Collect candidate stack slots first so repeated param names (e.g.
+        // 8 branches all passing a packet to `SendGamePacket(..., &up, ...)`)
+        // are cleanly numbered or kept bare when unique.
+        let mut inferred_slots: BTreeMap<i64, (Ty, String, u64)> = BTreeMap::new();
+        let mut inferred_returns: Vec<(String, Ty)> = Vec::new();
+
+        for (line_idx, line) in lines.iter().enumerate() {
+            // Skip the function header line.
+            if line_idx == 0 && line.text.trim_end().ends_with('{') {
+                continue;
+            }
+            let text = line.text.as_str();
+            let bytes = text.as_bytes();
+            for token in &line.tokens {
+                if token.kind != TokenKind::Function {
+                    continue;
+                }
+                let Some(EntityRef::Address { address }) = token.entity else {
+                    continue;
+                };
+                if address == self.entry && line.text.trim_end().ends_with('{') {
+                    continue;
+                }
+                let tok_start = token.start as usize;
+                let tok_end = tok_start + usize::from(token.len);
+                if bytes.get(tok_end) != Some(&b'(') {
+                    continue;
+                }
+                let Some(close) = skip_balanced(bytes, tok_end, b'(', b')') else {
+                    continue;
+                };
+                let Some(sig_entry) = self
+                    .set
+                    .get(store::SIGNATURE, &annotations::address_key(address))
+                else {
+                    continue;
+                };
+                let sig_val = store::unpack(&sig_entry.value);
+                let Ok(sig) = store::signature_from_json(&sig_val) else {
+                    continue;
+                };
+
+                // 1. Callee return-type -> local struct-pointer propagation:
+                //    `uint64_t v4 = Callee(...);`
+                if let Some(ret_ty) = &sig.ret
+                    && let Ty::Pointer { to, .. } = self.strip(ret_ty)
+                    && matches!(
+                        self.strip(&to),
+                        Ty::Named {
+                            kind: DefKind::Struct | DefKind::Union,
+                            ..
+                        }
+                    )
+                    && self.size_of(&to).is_some_and(|s| s > 0)
+                {
+                    let before = text[..tok_start].trim_end();
+                    if let Some(lhs) = before.strip_suffix('=') {
+                        let lhs = lhs.trim();
+                        if let Some((decl_ty, var_name)) = lhs.rsplit_once(' ')
+                            && matches!(
+                                decl_ty.trim(),
+                                "uint64_t" | "int64_t" | "uint32_t" | "int32_t"
+                            )
+                            && !self.vars.contains_key(var_name)
+                            && line.tokens.iter().any(|t| {
+                                t.kind == TokenKind::Local && token_text(text, t) == Some(var_name)
+                            })
+                        {
+                            inferred_returns.push((var_name.to_owned(), ret_ty.clone()));
+                        }
+                    }
+                }
+
+                // 2. Callee parameter -> stack-slot struct propagation:
+                //    `Callee(..., ppc_r1 - 0x6130, ...)`
+                let args = split_call_args(&text[tok_end + 1..close - 1]);
+                let has_hidden_ret = ppc_hidden_ret
+                    && sig.ret.as_ref().is_some_and(|r| {
+                        matches!(
+                            self.strip(r),
+                            Ty::Named {
+                                kind: DefKind::Struct | DefKind::Union,
+                                ..
+                            }
+                        )
+                    });
+                for (arg_idx, raw_arg) in args.iter().enumerate() {
+                    let Some(offset) = parse_sp_minus_hex(raw_arg.trim(), self.stack_pointer)
+                    else {
+                        continue;
+                    };
+                    if self.slots.contains_key(&offset) || inferred_slots.contains_key(&offset) {
+                        continue;
+                    }
+                    let (pointee, raw_name) = if has_hidden_ret && arg_idx == 0 {
+                        let Some(ret_ty) = &sig.ret else {
+                            continue;
+                        };
+                        (ret_ty.clone(), "ret".to_owned())
+                    } else {
+                        let param_idx = if has_hidden_ret { arg_idx - 1 } else { arg_idx };
+                        let Some((param_name, param_ty)) = sig.params.get(param_idx) else {
+                            continue;
+                        };
+                        let Ty::Pointer { to, .. } = self.strip(param_ty) else {
+                            continue;
+                        };
+                        ((*to).clone(), param_name.clone())
+                    };
+                    let stripped = self.strip(&pointee);
+                    let Ty::Named {
+                        kind: DefKind::Struct | DefKind::Union,
+                        name: type_name,
+                    } = stripped
+                    else {
+                        continue;
+                    };
+                    let Some(size) = self.size_of(&pointee).filter(|&s| s > 0) else {
+                        continue;
+                    };
+                    // Ensure no existing DWARF slot overlaps `[offset, offset + size)`.
+                    let slot_end = offset.saturating_add(i64::try_from(size).unwrap_or(i64::MAX));
+                    let overlaps_existing = self.slots.iter().any(|(&k, v)| {
+                        let vs = self
+                            .size_of(&v.ty)
+                            .and_then(|s| i64::try_from(s).ok())
+                            .unwrap_or(1)
+                            .max(1);
+                        k < slot_end && k.saturating_add(vs) > offset
+                    });
+                    if overlaps_existing {
+                        continue;
+                    }
+                    let base_name = clean_slot_name(&raw_name, &type_name);
+                    inferred_slots.insert(offset, (pointee, base_name, size));
+                }
+            }
+        }
+
+        // Reject overlapping inferred slots (keep the earlier/smaller-offset
+        // non-overlapping set), then assign clean unique names.
+        let mut accepted: Vec<(i64, Ty, String, u64)> = Vec::new();
+        let mut name_counts: HashMap<String, usize> = HashMap::new();
+        for (offset, (ty, base_name, size)) in inferred_slots {
+            let slot_end = offset.saturating_add(i64::try_from(size).unwrap_or(i64::MAX));
+            if accepted.iter().any(|(k, _, _, s)| {
+                let ke = k.saturating_add(i64::try_from(*s).unwrap_or(i64::MAX));
+                *k < slot_end && ke > offset
+            }) {
+                continue;
+            }
+            *name_counts.entry(base_name.clone()).or_default() += 1;
+            accepted.push((offset, ty, base_name, size));
+        }
+        for (offset, ty, base_name, _) in accepted {
+            let needs_suffix = name_counts.get(&base_name).copied().unwrap_or(0) > 1
+                || used_names.contains(&base_name);
+            let mut chosen = if needs_suffix {
+                format!("{base_name}_{:x}", offset.unsigned_abs())
+            } else {
+                base_name
+            };
+            while used_names.contains(&chosen) {
+                chosen.push('_');
+            }
+            used_names.insert(chosen.clone());
+            self.slots.insert(
+                offset,
+                Var {
+                    name: Some(chosen),
+                    ty,
+                    source: store::DEBUG_INFO.to_owned(),
+                    key: offset.to_string(),
+                    applied: false,
+                },
+            );
+        }
+
+        // Apply unambiguous inferred return-pointer types for local variables.
+        let mut ret_counts: HashMap<String, usize> = HashMap::new();
+        for (v, _) in &inferred_returns {
+            *ret_counts.entry(v.clone()).or_default() += 1;
+        }
+        for (var_name, ret_ty) in inferred_returns {
+            if ret_counts.get(&var_name).copied().unwrap_or(0) == 1
+                && !self.vars.contains_key(&var_name)
+            {
+                self.vars.insert(
+                    var_name.clone(),
+                    Var {
+                        name: None,
+                        ty: ret_ty,
+                        source: store::DEBUG_INFO.to_owned(),
+                        key: var_name,
+                        applied: true,
+                    },
+                );
+            }
+        }
     }
 
     fn eval(&mut self, node: &Node, depth: usize) -> Option<Shown> {
@@ -4822,26 +5344,56 @@ impl Context<'_> {
                     Node::Offset(base, offset) => (base.as_ref(), *offset),
                     other => (other, 0),
                 };
-                // A stack slot.
+                // A PowerPC64 / Cell PPU `r13` TLS variable (`PT_TLS`).
+                if let Node::Ident(ident) = base
+                    && ident == "ppc_r13"
+                    && let Some(tls_name) = self.tls_symbols.get(&offset).cloned()
+                {
+                    return Some(Shown {
+                        text: tls_name,
+                        ty: None,
+                        rewritten: true,
+                        kind: "global",
+                        address: None,
+                    });
+                }
+                // A stack slot (scalar, array element, or struct/union member).
                 if let Node::Ident(ident) = base
                     && ident == self.stack_pointer
                 {
-                    let (var, index) = match self.slots.get(&offset) {
-                        Some(var) => (var.clone(), None),
-                        None => self.array_slot_element(offset, *size)?,
-                    };
-                    if index.is_none() && self.size_of(&var.ty) != Some(*size) {
-                        return None;
+                    if let Some(var) = self.slots.get(&offset).cloned()
+                        && self.size_of(&var.ty) == Some(*size)
+                    {
+                        self.note_type(&var.ty);
+                        let text = var.name.clone()?;
+                        self.note_used_var(&var);
+                        return Some(Shown {
+                            text,
+                            ty: Some(var.ty),
+                            rewritten: true,
+                            kind: "local",
+                            address: None,
+                        });
                     }
+                    if let Some((var, Some(index))) = self.array_slot_element(offset, *size) {
+                        self.note_type(&var.ty);
+                        let text = format!("{}[{index}]", var.name.clone()?);
+                        self.note_used_var(&var);
+                        return Some(Shown {
+                            text,
+                            ty: Some(var.ty),
+                            rewritten: true,
+                            kind: "local",
+                            address: None,
+                        });
+                    }
+                    let (var, text, field_ty) = self.struct_slot_member(offset, *size)?;
                     self.note_type(&var.ty);
-                    let text = match index {
-                        Some(index) => format!("{}[{index}]", var.name.clone()?),
-                        None => var.name.clone()?,
-                    };
+                    self.note_type(&field_ty);
                     self.note_used_var(&var);
                     return Some(Shown {
                         text,
-                        ty: Some(var.ty),
+                        ty: Some(field_ty),
                         rewritten: true,
                         kind: "local",
                         address: None,

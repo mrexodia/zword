@@ -246,7 +246,7 @@ struct ElfDwarf<'a> {
     problems: Vec<String>,
 }
 
-const DWARF_SECTIONS: [&str; 10] = [
+const DWARF_SECTIONS: [&str; 11] = [
     ".debug_info",
     ".debug_abbrev",
     ".debug_str",
@@ -257,6 +257,7 @@ const DWARF_SECTIONS: [&str; 10] = [
     ".debug_rnglists",
     ".debug_types",
     ".debug_line",
+    ".debug_loc",
 ];
 
 fn elf_dwarf(data: &CachedFile) -> Result<ElfDwarf<'_>> {
@@ -423,9 +424,8 @@ pub(crate) fn entry_slot(abi: &Abi, location: &Location) -> Option<(i64, &'stati
         ("sysv-i386" | "win32-x86", "cfa") => Some((offset.checked_add(4)?, "cfa")),
         ("sysv-i386", "ebp") => Some((offset.checked_sub(4)?, "ebp")),
         ("aapcs64" | "apple-arm64" | "aapcs32", "cfa") => Some((*offset, "cfa")),
-        ("cell-ppu-ilp32" | "ppc64-be" | "ppc64-le" | "ppc32-be", "cfa" | "r1") => {
-            Some((*offset, "cfa"))
-        }
+        ("cell-ppu-ilp32" | "ppc64-be" | "ppc64-le" | "ppc32-be", "cfa") => Some((*offset, "cfa")),
+        ("cell-ppu-ilp32" | "ppc64-be" | "ppc64-le" | "ppc32-be", "r1") => Some((*offset, "sp")),
         _ => None,
     }
 }
@@ -630,6 +630,7 @@ fn convert(
                 assumed |= base != "cfa";
                 slots.push(json!({
                     "offset": offset,
+                    "base": base,
                     "name": variable.name,
                     "type": store::ty_to_json(&variable.ty),
                 }));
@@ -956,6 +957,7 @@ pub fn load_debug_info_with_display(
                 rnglists: get(".debug_rnglists"),
                 types: get(".debug_types"),
                 line: get(".debug_line"),
+                loc: get(".debug_loc"),
             };
             let info = dwarf::read(&sections, elf.little_endian, elf.arch, &limits);
             (info, file_identity, elf.problems)

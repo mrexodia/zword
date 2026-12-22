@@ -384,6 +384,7 @@ fn main() {
         rnglists: get_sec(".debug_rnglists"),
         types: get_sec(".debug_types"),
         line: get_sec(".debug_line"),
+        loc: get_sec(".debug_loc"),
     };
     let dwarf_arch = match img.info.architecture.as_str() {
         "cell_ppu" | "ppc64" | "ppc64le" => zword::types::dwarf::Arch::PowerPc64,
@@ -428,7 +429,25 @@ fn main() {
         &img.info.format,
         &img.info.architecture,
     );
-    let batch_types = zword::types::present::BatchContext::new(&ann_set);
+    let mut tls_symbols: HashMap<i64, String> = HashMap::new();
+    if matches!(
+        img.info.architecture.as_str(),
+        "cell_ppu" | "cell-ppu" | "ppc64" | "ppc64le" | "powerpc64" | "powerpc64le"
+    ) {
+        for sym in obj.symbols() {
+            if sym.kind() == SymbolKind::Tls
+                && let Ok(raw) = sym.name()
+                && !raw.is_empty()
+                && let Ok(tls_off) = i64::try_from(sym.address())
+            {
+                let disp = tls_off - 0x7000;
+                let shown = zword::decompile::callees::display_name(raw, "elf");
+                tls_symbols.entry(disp).or_insert(shown);
+            }
+        }
+    }
+    let batch_types = zword::types::present::BatchContext::new(&ann_set)
+        .map(|bt| bt.with_tls_symbols(tls_symbols));
     callees.set_dwarf_prototypes(&dinfo, &abi);
     let type_index_secs = t_type_index.elapsed().as_secs_f64();
     eprintln!(
@@ -706,11 +725,16 @@ fn main() {
                         }
                         let mut types_applied = false;
                         let mut header_rewritten = false;
+                        let frame_size = zword::power_prologue_frame_size(graph);
                         let mut substitutions = 0usize;
                         let lines: Vec<String> = if let Some(bt) = batch_types
-                            && let Some(applied) =
-                                bt.apply(jobs[i].address, &out.decompilation.lines, &[], true)
-                        {
+                            && let Some(applied) = bt.apply_with_frame(
+                                jobs[i].address,
+                                &out.decompilation.lines,
+                                &[],
+                                true,
+                                frame_size,
+                            ) {
                             let edit_count: usize = applied.edits.iter().map(Vec::len).sum();
                             if edit_count > 0 {
                                 types_applied = true;

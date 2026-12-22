@@ -282,6 +282,7 @@ pub mod debugger;
 // More processors: PowerPC (batch 10b, procs track).
 mod power;
 mod power_ir;
+pub use power_ir::power_prologue_frame_size;
 mod power_jump_table;
 
 // Patching a binary (batch 10b, patch track).
