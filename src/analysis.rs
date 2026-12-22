@@ -6605,15 +6605,42 @@ fn stub_slot(image: &Image, target: u64, isa: InstructionSet) -> Option<u64> {
     let bytes = image.read_code_into(target, &mut buffer).ok()?;
     let slot = match isa {
         InstructionSet::X86 => {
-            let mut decoder = Decoder::with_ip(64, bytes, target, DecoderOptions::NONE);
-            let mut instruction = decoder.decode();
-            if instruction.code() == Code::Endbr64 {
-                instruction = decoder.decode();
+            // Fast path: 99% of targets are normal functions, not PLT stubs.
+            // Skip optional `endbr64` (`F3 0F 1E FA`) and optional `bnd` (`F2`)
+            // and directly decode `jmp qword ptr [rip + disp32]` (`FF 25 rel32`).
+            let mut off = 0usize;
+            if bytes.len() >= 4 && bytes[0..4] == [0xF3, 0x0F, 0x1E, 0xFA] {
+                off = 4;
             }
-            (instruction.code() == Code::Jmp_rm64
-                && instruction.op0_kind() == OpKind::Memory
-                && instruction.is_ip_rel_memory_operand())
-            .then(|| instruction.ip_rel_memory_address())?
+            if bytes.get(off) == Some(&0xF2) {
+                off += 1;
+            }
+            if bytes.len() >= off + 6 && bytes[off] == 0xFF && bytes[off + 1] == 0x25 {
+                let disp = i32::from_le_bytes([
+                    bytes[off + 2],
+                    bytes[off + 3],
+                    bytes[off + 4],
+                    bytes[off + 5],
+                ]);
+                let next_ip = target.wrapping_add((off + 6) as u64);
+                next_ip.wrapping_add_signed(i64::from(disp))
+            } else {
+                // Rare legacy/REX-prefixed indirect RIP jump fallback.
+                match bytes.get(off).copied() {
+                    Some(0x26 | 0x2E | 0x36 | 0x3E | 0x40..=0x4F | 0x64..=0x67 | 0xF3) => {
+                        let mut decoder = Decoder::with_ip(64, bytes, target, DecoderOptions::NONE);
+                        let mut instruction = decoder.decode();
+                        if instruction.code() == Code::Endbr64 {
+                            instruction = decoder.decode();
+                        }
+                        (instruction.code() == Code::Jmp_rm64
+                            && instruction.op0_kind() == OpKind::Memory
+                            && instruction.is_ip_rel_memory_operand())
+                        .then(|| instruction.ip_rel_memory_address())?
+                    }
+                    _ => return None,
+                }
+            }
         }
         InstructionSet::Aarch64 => {
             let word = |index: usize| {

@@ -36,8 +36,6 @@
 //! otherwise; the guard's out-of-range arm becomes its `default`. Every
 //! other edge is a `goto`. No block is emitted twice.
 
-use std::collections::HashMap;
-
 use crate::ir::{Aarch64PacOp, BinaryOp, CallConvention, Effect};
 use crate::ssa::Variable;
 
@@ -1774,8 +1772,31 @@ fn coalesce(
     let mut uses = SparseRows::new(total);
     let mut defs = SparseRows::new(total);
     let mut exit_uses = BitMatrix::new(blocks, total);
-    // Last position in each block at which a candidate is read.
-    let mut last_use: HashMap<(u32, u32), i64> = HashMap::new();
+    // Last position in each block at which a candidate is read. Dense flat
+    // matrix for small/medium functions (99% of cases, O(1) zero-hash), falling
+    // back to a fast `IdMap<u64, i64>` for huge functions.
+    const DENSE_LAST_USE_LIMIT: usize = 32_768;
+    let use_dense = total.saturating_mul(blocks) <= DENSE_LAST_USE_LIMIT;
+    let mut last_use_dense: Vec<i64> = if use_dense {
+        vec![-1; total * blocks]
+    } else {
+        Vec::new()
+    };
+    let mut last_use_map: IdMap<u64, i64> = IdMap::default();
+    let mut set_last_use = |candidate: u32, block: u32, at: i64| {
+        if use_dense {
+            let idx = (block as usize) * total + (candidate as usize);
+            if at > last_use_dense[idx] {
+                last_use_dense[idx] = at;
+            }
+        } else {
+            let key = (u64::from(candidate) << 32) | u64::from(block);
+            let slot = last_use_map.entry(key).or_insert(at);
+            if at > *slot {
+                *slot = at;
+            }
+        }
+    };
     for (index, block) in function.blocks.iter().enumerate() {
         let mut touch = |operand: ValueId, at: i64, uses: &mut SparseRows| {
             let candidate = number[operand as usize];
@@ -1785,8 +1806,7 @@ fn coalesce(
             if positions.block[operand as usize] != index as u32 {
                 uses.set(candidate as usize);
             }
-            let slot = last_use.entry((candidate, index as u32)).or_insert(at);
-            *slot = (*slot).max(at);
+            set_last_use(candidate, index as u32, at);
         };
         for &phi in &block.phis {
             budget.spend(1)?;
@@ -1819,7 +1839,7 @@ fn coalesce(
                     let candidate = number[input as usize];
                     if pred == index as u32 && candidate != NONE {
                         exit_uses.set(index, candidate as usize);
-                        last_use.insert((candidate, index as u32), LAST);
+                        set_last_use(candidate, index as u32, LAST);
                     }
                 }
             }
@@ -1848,10 +1868,15 @@ fn coalesce(
         if candidate == NONE || block == NONE {
             return true;
         }
-        live_out.get(block as usize, candidate as usize)
-            || last_use
-                .get(&(candidate, block))
-                .is_some_and(|&at| at > positions.index[b as usize])
+        let at = if use_dense {
+            last_use_dense[(block as usize) * total + (candidate as usize)]
+        } else {
+            last_use_map
+                .get(&((u64::from(candidate) << 32) | u64::from(block)))
+                .copied()
+                .unwrap_or(-1)
+        };
+        live_out.get(block as usize, candidate as usize) || at > positions.index[b as usize]
     };
     let defined_before = |a: ValueId, b: ValueId| {
         let (block_a, block_b) = (positions.block[a as usize], positions.block[b as usize]);
@@ -5536,7 +5561,11 @@ fn build_inner(
     }
     let rpo = readable.then(|| graph.dom.rpo.clone());
     let order = rpo.as_deref();
-    graph.ipdom = post_dominators(function, None, &leaving, &sealed, order, &mut budget)?;
+    graph.ipdom = if !leaving.contains(&true) && !sealed.contains(&true) {
+        joins.clone()
+    } else {
+        post_dominators(function, None, &leaving, &sealed, order, &mut budget)?
+    };
     let mut iteration = if by_size.is_empty() {
         graph.ipdom.clone()
     } else {

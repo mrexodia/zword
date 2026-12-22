@@ -189,6 +189,17 @@ pub(crate) fn infer_all(
     if !matches!(image.info.format.as_str(), "elf" | "pe") || image.info.architecture != "x86_64" {
         return Vec::new();
     }
+    // Every dispatch form ends at an indirect branch in the graph. Functions
+    // with no indirect branch cannot have a jump table (keep resolved ones so
+    // the final settlement re-verification pass still finds them).
+    if !graph.blocks.iter().any(|block| {
+        block
+            .instructions
+            .last()
+            .is_some_and(|insn| insn.flow == "indirect_branch")
+    }) {
+        return Vec::new();
+    }
     let unoptimized = forms.unoptimized;
     let prospero = allow_prospero && image.is_sectionless_prospero_elf();
     let pe_profile = if image.info.format == "pe" {

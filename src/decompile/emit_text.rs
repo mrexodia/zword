@@ -129,6 +129,9 @@ struct Line {
     call_sites: Vec<CallSiteEvidence>,
     /// What the line runs, kept only when the printer records.
     pieces: Vec<Piece>,
+    /// Inline variable type declarations emitted on this line (`(var, byte_start, byte_len, tok_idx)`),
+    /// enabling bit-exact in-place hoisting if the variable later escapes its block.
+    inline_decls: smallvec::SmallVec<[(VarIx, usize, usize, usize); 2]>,
 }
 
 /// One thing a printed line runs, recorded for the mechanised check of the
@@ -232,6 +235,7 @@ impl Line {
             tokens: Vec::new(),
             call_sites: Vec::new(),
             pieces: Vec::new(),
+            inline_decls: smallvec::SmallVec::new(),
         }
     }
 
@@ -535,6 +539,12 @@ struct Printer<'a> {
     declared_in: Vec<u32>,
     /// Variables named outside the block that declares them.
     escaped: Vec<bool>,
+    /// Location of each variable's inline declaration (`(line_idx, byte_start, byte_len, tok_idx)`).
+    inline_decls: Vec<Option<(usize, usize, usize, usize)>>,
+    /// Variables whose unhoisted status caused `declares_nothing` to return `false`
+    /// (meaning Pass 2 hoisting unlocks ternary / `AssignFold` rewrites, so we fall
+    /// back to Pass 2 for those few functions to preserve bit-exact C output).
+    hoist_blocked: Vec<bool>,
     cited: Vec<bool>,
     unknown_seen: Vec<bool>,
     /// A variable printed as the value a dropped statement put into it.
@@ -1041,6 +1051,12 @@ impl Printer<'_> {
             pieces.append(&mut line.pieces);
             self.runs.push(pieces);
         }
+        let line_idx = self.lines.len();
+        for &(var, byte_start, byte_len, tok_idx) in &line.inline_decls {
+            if let Some(slot) = self.inline_decls.get_mut(var as usize) {
+                *slot = Some((line_idx, byte_start, byte_len, tok_idx));
+            }
+        }
         let source = lowest.and_then(|(_, instruction)| self.span(instruction));
         self.lines.push(SourceLine {
             text: line.text.as_str().to_owned(),
@@ -1070,6 +1086,7 @@ impl Printer<'_> {
             line.tokens.clear();
             line.call_sites.clear();
             line.pieces.clear();
+            line.inline_decls.clear();
             self.spare_lines.push(line);
         }
     }
@@ -1227,24 +1244,36 @@ impl Printer<'_> {
         self.named(var);
         if !std::mem::replace(&mut self.declared[var as usize], true) {
             self.declared_in[var as usize] = self.open_blocks.last().copied().unwrap_or(0);
+            let byte_start = line.text.len();
+            let tok_idx = line.tokens.len();
             let typed = self
                 .types
                 .and_then(|types| types.var_type(var))
                 .or_else(|| narrow_result_type(self.types, self.decls, var));
-            let inferred = self.decls.var(var).map(|decl| self.decls.spelling(decl));
-            let name = typed
-                .map(str::to_owned)
-                .or(inferred.clone())
-                .unwrap_or_else(|| self.type_of(info.bits, info.class));
+            let inferred = if typed.is_none() {
+                self.decls.var(var).map(|decl| self.decls.spelling(decl))
+            } else {
+                None
+            };
+            let fallback = if typed.is_none() && inferred.is_none() {
+                Some(self.type_of(info.bits, info.class))
+            } else {
+                None
+            };
+            let name: &str = typed
+                .or(inferred.as_deref())
+                .unwrap_or_else(|| fallback.as_ref().expect("fallback set").as_str());
             let basis = if typed.is_some() || inferred.is_some() {
                 Basis::Assumed
             } else {
                 Basis::Derived
             };
-            self.token(line, &name, TokenKind::Type, origin, basis);
+            self.token(line, name, TokenKind::Type, origin, basis);
             if !name.ends_with('*') {
                 line.text.push(' ');
             }
+            let byte_len = line.text.len() - byte_start;
+            line.inline_decls.push((var, byte_start, byte_len, tok_idx));
         }
         let name = self.var_name(var);
         let number = self.names[var as usize];
@@ -1259,10 +1288,10 @@ impl Printer<'_> {
         );
     }
 
-    fn type_of(&self, bits: u16, class: Class) -> String {
+    fn type_of(&self, bits: u16, class: Class) -> ShortText {
         match class {
-            Class::Flags => "flags_t".to_owned(),
-            _ => type_name(bits).as_str().to_owned(),
+            Class::Flags => ShortText::formatted(format_args!("flags_t")),
+            _ => type_name(bits),
         }
     }
 
@@ -6575,10 +6604,12 @@ impl Printer<'_> {
         else {
             return false;
         };
-        if !same_join_variable(&self.tree.vars, var, other)
-            || !self.declares_nothing(yes)
-            || !self.declares_nothing(no)
-        {
+        if !same_join_variable(&self.tree.vars, var, other) {
+            return false;
+        }
+        let yes_ok = self.declares_nothing(yes);
+        let no_ok = self.declares_nothing(no);
+        if !yes_ok || !no_ok {
             return false;
         }
         let set = |statement: &Stmt| match statement {
@@ -7013,22 +7044,36 @@ impl Printer<'_> {
 
     /// Whether printing a statement declares no variable: each variable it
     /// writes is already declared.
-    fn declares_nothing(&self, statement: &Stmt) -> bool {
+    fn declares_nothing(&mut self, statement: &Stmt) -> bool {
         // A variable shared by several blocks is declared after the header
         // when a nested block names it first.
-        let declared = |var: VarIx| {
+        let mut check_var = |var: VarIx| {
             let slot = var as usize;
-            self.declared[slot] || self.tree.vars[slot].web || self.hoisted[slot]
+            if self.declared[slot] || self.tree.vars[slot].web || self.hoisted[slot] {
+                true
+            } else {
+                if let Some(b) = self.hoist_blocked.get_mut(slot) {
+                    *b = true;
+                }
+                false
+            }
         };
         match statement {
-            Stmt::Assign { var, .. } | Stmt::Copy { var, .. } => declared(*var),
-            Stmt::Move { dst, .. } => declared(*dst),
+            Stmt::Assign { var, .. } | Stmt::Copy { var, .. } => check_var(*var),
+            Stmt::Move { dst, .. } => check_var(*dst),
             Stmt::Effect { value, binds } => {
-                !self.condensed.folds(*value)
-                    && binds
-                        .iter()
-                        .filter_map(|&bind| self.tree.var(bind))
-                        .all(declared)
+                if self.condensed.folds(*value) {
+                    return false;
+                }
+                let mut ok = true;
+                for &bind in binds {
+                    if let Some(var) = self.tree.var(bind)
+                        && !check_var(var)
+                    {
+                        ok = false;
+                    }
+                }
+                ok
             }
             Stmt::MemJoin { .. } | Stmt::HiddenSave { .. } => false,
         }
@@ -8649,6 +8694,60 @@ impl Printer<'_> {
         }
     }
 
+    /// Bit-exact in-place hoisting of escaped local variables before
+    /// `declarations()` runs, avoiding a full second print pass over the body.
+    fn hoist_escaped_in_place(&mut self) {
+        if self.record || self.limited || self.fold_failed || !self.escaped.contains(&true) {
+            return;
+        }
+        // Bail out to Pass 2 if any escaped variable either blocked a `declares_nothing`
+        // rewrite (ternary / AssignFold) or lacks an inline-decl record while declared inline.
+        for (v, &esc) in self.escaped.iter().enumerate() {
+            if esc
+                && (self.hoist_blocked[v]
+                    || !self.declared[v]
+                    || self.declared_in[v] == 0
+                    || (!self.top_declared[v] && self.inline_decls[v].is_none()))
+            {
+                return;
+            }
+        }
+        // Collect all inline declaration removals sorted by `(line_idx, reverse byte_start)`
+        // so removing multiple declarations on the same line never invalidates earlier offsets.
+        let mut patches: Vec<(usize, usize, usize, usize)> = Vec::new();
+        for (v, &esc) in self.escaped.iter().enumerate() {
+            if !esc {
+                continue;
+            }
+            self.top_declared[v] = true;
+            if let Some(loc) = self.inline_decls[v] {
+                patches.push(loc);
+            }
+        }
+        patches.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        for (line_idx, byte_start, byte_len, tok_idx) in patches {
+            let Some(line) = self.lines.get_mut(line_idx) else {
+                continue;
+            };
+            if byte_start + byte_len <= line.text.len()
+                && line.text.is_char_boundary(byte_start)
+                && line.text.is_char_boundary(byte_start + byte_len)
+            {
+                line.text.drain(byte_start..byte_start + byte_len);
+                self.bytes = self.bytes.saturating_sub(byte_len);
+            }
+            if tok_idx < line.tokens.len() {
+                line.tokens.remove(tok_idx);
+                self.bytes = self.bytes.saturating_sub(16);
+                self.stats.tokens = self.stats.tokens.saturating_sub(1);
+                for tok in &mut line.tokens[tok_idx..] {
+                    tok.start = tok.start.saturating_sub(byte_len as u32);
+                }
+            }
+        }
+        self.escaped.fill(false);
+    }
+
     /// The declarations after the header: the variables that are assigned
     /// on several paths or named outside the block of their assignment,
     /// unless the function's own block declared them where it first
@@ -8684,21 +8783,27 @@ impl Printer<'_> {
             Some(super::inferred_types::Decl::Bool) => 1,
             _ => info.bits,
         };
+        // Precompute `typed(var)` once per top-declared variable so the grouping
+        // loop below does zero repeated `String` allocations.
+        let mut top_vars: Vec<(usize, u16, Class, Option<String>)> = Vec::new();
         let mut widths: Vec<(u16, Class, Option<String>)> = Vec::new();
         for (var, info) in self.tree.vars.iter().enumerate() {
             if !self.top_declared[var] || self.names[var] == 0 {
                 continue;
             }
-            let key = (width(var, info), info.class, typed(var));
+            let w = width(var, info);
+            let ty = typed(var);
+            let key = (w, info.class, ty.clone());
             if !widths.contains(&key) {
                 // Keep this small set ordered as it is built, preserving
                 // first occurrence for keys that compare equal.
-                let i = widths.partition_point(|(bits, class, ty)| {
-                    (ty.is_some(), *class == Class::Flags, *bits, ty)
+                let i = widths.partition_point(|(bits, class, t)| {
+                    (t.is_some(), *class == Class::Flags, *bits, t)
                         <= (key.2.is_some(), key.1 == Class::Flags, key.0, &key.2)
                 });
                 widths.insert(i, key);
             }
+            top_vars.push((var, w, info.class, ty));
         }
         let mut lines = Vec::new();
         // The frame slots and globals the inferred-types layer names, by
@@ -8883,19 +8988,10 @@ impl Printer<'_> {
         }
         self.object_declarations(&mut lines);
         for (bits, class, ty) in widths {
-            let mut names: Vec<u32> = self
-                .tree
-                .vars
+            let mut names: Vec<u32> = top_vars
                 .iter()
-                .enumerate()
-                .filter(|(var, info)| {
-                    self.top_declared[*var]
-                        && self.names[*var] != 0
-                        && width(*var, info) == bits
-                        && info.class == class
-                        && typed(*var).as_deref() == ty.as_deref()
-                })
-                .map(|(var, _)| self.names[var])
+                .filter(|(_, w, c, t)| *w == bits && *c == class && t.as_deref() == ty.as_deref())
+                .map(|(var, ..)| self.names[*var])
                 .collect();
             names.sort_unstable();
             let group = if ty.is_some() { 1 } else { names.len().max(1) };
@@ -8903,7 +8999,7 @@ impl Printer<'_> {
                 let mut line = self.line(1);
                 match &ty {
                     Some(ty) => line.text.push_str(ty),
-                    None => line.text.push_str(&self.type_of(bits, class)),
+                    None => line.text.push_str(self.type_of(bits, class).as_str()),
                 }
                 for (index, name) in names.iter().enumerate() {
                     let separator = match (index, line.text.ends_with('*')) {
@@ -9895,6 +9991,8 @@ fn emit_with(
             open_blocks: vec![0],
             declared_in: vec![0; tree.vars.len()],
             escaped: vec![false; tree.vars.len()],
+            inline_decls: vec![None; tree.vars.len()],
+            hoist_blocked: vec![false; tree.vars.len()],
             cited: vec![false; function.insns.len()],
             unknown_seen: vec![false; function.values.len()],
             substitute: None,
@@ -9995,6 +10093,7 @@ fn emit_with(
                 printer.plain(0, "}");
             }
         }
+        printer.hoist_escaped_in_place();
         printer.declarations();
         printer
     };

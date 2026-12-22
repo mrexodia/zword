@@ -5483,12 +5483,12 @@ impl<'a> Builder<'a> {
 
     /// Whether a phi input is an unknown: uncreated, created, or a phi
     /// already found to merge only unknowns.
-    fn input_is_unknown(&self, reach: Reach, merged: &IdMap<ValueId, bool>) -> bool {
+    fn input_is_unknown(&self, reach: Reach, merged: &[bool]) -> bool {
         match reach {
             Reach::Lazy { .. } | Reach::Dropped(_) => true,
             Reach::Value(id) => match &self.function.values[id as usize].op {
                 Op::Unknown { .. } => true,
-                Op::Phi { .. } => merged.get(&id).copied().unwrap_or(false),
+                Op::Phi { .. } => merged.get(id as usize).copied().unwrap_or(false),
                 _ => false,
             },
         }
@@ -5506,11 +5506,14 @@ impl<'a> Builder<'a> {
             .collect();
         // Greatest fixed point: assume every phi merges only unknowns and
         // withdraw the assumption wherever another value flows in.
-        let mut merged: IdMap<ValueId, bool> = phis.iter().map(|&phi| (phi, true)).collect();
+        let mut merged = vec![false; self.function.values.len()];
+        for &phi in &phis {
+            merged[phi as usize] = true;
+        }
         loop {
             let mut changed = false;
             for &phi in &phis {
-                if !merged[&phi] {
+                if !merged[phi as usize] {
                     continue;
                 }
                 let inputs = self
@@ -5522,7 +5525,7 @@ impl<'a> Builder<'a> {
                     .iter()
                     .any(|&(_, reach)| !self.input_is_unknown(reach, &merged))
                 {
-                    merged.insert(phi, false);
+                    merged[phi as usize] = false;
                     changed = true;
                 }
             }
@@ -5533,7 +5536,7 @@ impl<'a> Builder<'a> {
         // The causes behind each merged phi, through other merged phis.
         let mut stamp = vec![ValueId::MAX; self.function.values.len()];
         for &phi in &phis {
-            if !merged[&phi] {
+            if !merged[phi as usize] {
                 continue;
             }
             let mut causes = BTreeSet::new();
@@ -5576,7 +5579,7 @@ impl<'a> Builder<'a> {
             // A phi reached only around a cycle of merged phis has no cause
             // of its own; it is unreachable state and stays a phi.
             let Some(&cause) = causes.first() else {
-                merged.insert(phi, false);
+                merged[phi as usize] = false;
                 continue;
             };
             let value = &mut self.function.values[phi as usize];
@@ -5592,7 +5595,7 @@ impl<'a> Builder<'a> {
             for phi in listed {
                 self.budget.spend(preds.len() as u64 + 1)?;
                 let mut inputs = self.phi_inputs.remove(&phi).unwrap_or_default();
-                if merged[&phi] {
+                if merged[phi as usize] {
                     continue;
                 }
                 kept.push(phi);

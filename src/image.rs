@@ -372,6 +372,10 @@ pub struct Image {
     pub info: ImageInfo,
     path: PathBuf,
     file: Mutex<ImageInput>,
+    /// Lock-free in-memory mirror of source 0 (up to 256 MiB) so hot code/data
+    /// reads (`traverse_for_refinement`, `proof_graph`, `stub_slot`, `jump_table`)
+    /// avoid per-read `Mutex::lock` + `File::seek`/`read` kernel syscalls.
+    source0_cache: OnceLock<Option<Arc<[u8]>>>,
     elf_metadata: ElfMetadata,
     function_evidence: FunctionEvidence,
     /// What opening the image left unread, and why.
@@ -1099,6 +1103,11 @@ impl Image {
                 encryption: None,
             },
             path: PathBuf::from("<memory-raw>"),
+            source0_cache: {
+                let c = OnceLock::new();
+                let _ = c.set(Some(Arc::clone(&bytes)));
+                c
+            },
             file: Mutex::new(ImageInput::from_bytes(bytes)),
             elf_metadata: ElfMetadata {
                 arm32,
@@ -1504,6 +1513,7 @@ impl Image {
         Ok(Self {
             info,
             path: path.to_path_buf(),
+            source0_cache: OnceLock::new(),
             file: Mutex::new(source),
             elf_metadata,
             function_evidence,
@@ -1628,6 +1638,7 @@ impl Image {
             Self {
                 info,
                 path: path.to_path_buf(),
+                source0_cache: OnceLock::new(),
                 file: Mutex::new(source.into()),
                 elf_metadata: ElfMetadata::default(),
                 function_evidence: FunctionEvidence::default(),
@@ -1723,6 +1734,7 @@ impl Image {
                 ),
             },
             path: path.to_path_buf(),
+            source0_cache: OnceLock::new(),
             file: Mutex::new(source.into()),
             elf_metadata: ElfMetadata::default(),
             function_evidence: FunctionEvidence::default(),
@@ -1787,6 +1799,7 @@ impl Image {
                 encryption: None,
             },
             path: path.to_path_buf(),
+            source0_cache: OnceLock::new(),
             file: Mutex::new(source.into()),
             elf_metadata: ElfMetadata {
                 arm32,
@@ -2014,6 +2027,7 @@ impl Image {
                 ),
             },
             path: path.to_path_buf(),
+            source0_cache: OnceLock::new(),
             file: Mutex::new(opened.primary),
             elf_metadata: ElfMetadata::default(),
             function_evidence: FunctionEvidence::default(),
@@ -6084,6 +6098,36 @@ impl Image {
         if max_len == 0 || max_len > 64 * 1024 {
             bail!("code read size must be between 1 and 65536 bytes");
         }
+        if self.fileset_header.is_none()
+            && self.dyld.is_none()
+            && self.info.encryption.is_none()
+            && matches!(self.info.format.as_str(), "elf" | "pe")
+            && matches!(
+                self.info.architecture.as_str(),
+                "x86_64" | "i386" | "aarch64" | "arm"
+            )
+        {
+            let mut best: Option<(u64, u64, usize)> = None;
+            for segment in &self.info.segments {
+                if !segment.executable || address < segment.address {
+                    continue;
+                }
+                let span = segment.file_size.min(segment.memory_size);
+                let end = segment.address.saturating_add(span);
+                if address < end && best.is_none_or(|(best_end, _, _)| end > best_end) {
+                    let delta = address - segment.address;
+                    let available = (span - delta).min(max_len as u64) as usize;
+                    let offset = segment
+                        .file_offset
+                        .checked_add(delta)
+                        .context("file offset overflow")?;
+                    best = Some((end, offset, available));
+                }
+            }
+            let (_, offset, available) = best
+                .ok_or_else(|| anyhow!("0x{address:x} is not in file-backed executable memory"))?;
+            return Ok((0, offset, available));
+        }
         if self
             .fileset_header_range()
             .is_some_and(|range| range.contains(&address))
@@ -6309,6 +6353,28 @@ impl Image {
         }
     }
 
+    fn source0_bytes(&self) -> Option<&[u8]> {
+        const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+        self.source0_cache
+            .get_or_init(|| {
+                if self.dyld.is_some() {
+                    return None;
+                }
+                let mut file = self.file.lock().ok()?;
+                if let Some(owned) = file.owned_bytes() {
+                    return Some(Arc::clone(owned));
+                }
+                let len = file.len().ok()?;
+                if len == 0 || len > MAX_CACHE_BYTES {
+                    return None;
+                }
+                let mut buf = vec![0u8; len as usize];
+                file.read_exact_at(0, &mut buf).ok()?;
+                Some(Arc::from(buf))
+            })
+            .as_deref()
+    }
+
     fn read_source(&self, source_index: u32, offset: u64, bytes: &mut [u8]) -> Result<()> {
         if let Some(slice) = &self.macho_slice
             && (offset < slice.start
@@ -6317,6 +6383,17 @@ impl Image {
                     .is_none_or(|end| end > slice.end))
         {
             bail!("read extends beyond the selected Mach-O slice");
+        }
+        if source_index == 0
+            && let Some(buf) = self.source0_bytes()
+        {
+            let start = usize::try_from(offset).context("source offset out of range")?;
+            let end = start
+                .checked_add(bytes.len())
+                .filter(|&end| end <= buf.len())
+                .context("unexpected end of file")?;
+            bytes.copy_from_slice(&buf[start..end]);
+            return Ok(());
         }
         let source = self.source_file(source_index)?;
         let mut file = source.lock().map_err(|_| anyhow!("file lock poisoned"))?;
