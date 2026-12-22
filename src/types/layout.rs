@@ -586,6 +586,244 @@ pub fn member_at(
         .flatten()
 }
 
+/// If `mask` is a single non-empty contiguous run of 1-bits (`[shift, shift + width)`),
+/// returns `Some((shift, width))`.
+pub fn contiguous_bit_range(mask: u64) -> Option<(u32, u32)> {
+    if mask == 0 {
+        return None;
+    }
+    let shift = mask.trailing_zeros();
+    let shifted = mask >> shift;
+    let width = shifted.count_ones();
+    if width == 64 || shifted == ((1u64 << width) - 1) {
+        Some((shift, width))
+    } else {
+        None
+    }
+}
+
+/// The bitfield in `def` reached by an `access_size`-byte load/store at
+/// `access_offset` whose value occupies bits `[shift, shift + width)` (LSB
+/// numbered) of the integer read/written by that access.
+///
+/// Handles both little-endian and big-endian storage layouts, nested structs,
+/// unions, and fixed arrays, as well as narrower/wider enclosing accesses
+/// (e.g. a 1-byte load of the low byte of a 32-bit bitfield storage unit or
+/// a 4-byte load spanning a 1-byte `bool` bitfield).
+pub fn bitfield_at(
+    def: &TypeDef,
+    access_offset: u64,
+    access_size: u64,
+    shift: u32,
+    width: u32,
+    abi: &Abi,
+    resolver: &dyn Resolver,
+) -> Option<(Vec<PathStep>, Ty)> {
+    if !matches!(access_size, 1 | 2 | 4 | 8) || width == 0 {
+        return None;
+    }
+    let access_bits = (access_size as u32) * 8;
+    if shift.checked_add(width)? > access_bits {
+        return None;
+    }
+    // Convert the accessed bit span into a global bit range `[target_start, target_end)`
+    // relative to the start of `def`:
+    // - little-endian: LSB-first global bit index (`byte * 8 + lsb`)
+    // - big-endian:    MSB-first global bit index (`byte * 8 + msb`)
+    let (target_start, target_end) = if abi.big_endian {
+        let access_end_bit = access_offset.checked_add(access_size)?.checked_mul(8)?;
+        let end = access_end_bit.checked_sub(u64::from(shift))?;
+        let start = end.checked_sub(u64::from(width))?;
+        (start, end)
+    } else {
+        let start = access_offset
+            .checked_mul(8)?
+            .checked_add(u64::from(shift))?;
+        let end = start.checked_add(u64::from(width))?;
+        (start, end)
+    };
+    let mut search = BitfieldSearch {
+        access_offset,
+        access_size,
+        target_start,
+        target_end,
+        abi,
+        r: resolver,
+        steps: MAX_MEMBER_STEPS,
+        defs: HashMap::new(),
+    };
+    let mut path = Vec::new();
+    let ty = search.in_def(def, 0, 0, &mut path)?;
+    (!path.is_empty()).then_some((path, ty))
+}
+
+/// [`bitfield_at`] taking a contiguous bitmask within the `access_size`-byte
+/// integer loaded/stored at `access_offset`.
+pub fn bitfield_for_mask(
+    def: &TypeDef,
+    access_offset: u64,
+    access_size: u64,
+    mask: u64,
+    abi: &Abi,
+    resolver: &dyn Resolver,
+) -> Option<(Vec<PathStep>, Ty)> {
+    let (shift, width) = contiguous_bit_range(mask)?;
+    bitfield_at(def, access_offset, access_size, shift, width, abi, resolver)
+}
+
+struct BitfieldSearch<'a> {
+    access_offset: u64,
+    access_size: u64,
+    target_start: u64,
+    target_end: u64,
+    abi: &'a Abi,
+    r: &'a dyn Resolver,
+    steps: u32,
+    defs: HashMap<(DefKind, String), Option<Rc<TypeDef>>>,
+}
+
+impl BitfieldSearch<'_> {
+    fn in_def(
+        &mut self,
+        def: &TypeDef,
+        base_byte: u64,
+        depth: usize,
+        path: &mut Vec<PathStep>,
+    ) -> Option<Ty> {
+        if depth > MAX_RESOLVE_DEPTH {
+            return None;
+        }
+        if def.declaration_only || !matches!(def.kind, DefKind::Struct | DefKind::Union) {
+            return None;
+        }
+        let access_end = self.access_offset.checked_add(self.access_size)?;
+        for f in &def.fields {
+            if self.steps == 0 {
+                return None;
+            }
+            self.steps -= 1;
+            let field_byte = base_byte.checked_add(f.offset)?;
+            if let Some((lsb, width)) = f.bits {
+                if width == 0 || f.name.is_empty() {
+                    continue;
+                }
+                let (unit_size, _) = size_align(&f.ty, self.abi, self.r)?;
+                if unit_size == 0 || unit_size > 8 {
+                    continue;
+                }
+                let unit_bits = unit_size * 8;
+                let (f_start, f_end) = if self.abi.big_endian {
+                    let end = field_byte
+                        .checked_mul(8)?
+                        .checked_add(unit_bits)?
+                        .checked_sub(u64::from(lsb))?;
+                    let start = end.checked_sub(u64::from(width))?;
+                    (start, end)
+                } else {
+                    let start = field_byte.checked_mul(8)?.checked_add(u64::from(lsb))?;
+                    let end = start.checked_add(u64::from(width))?;
+                    (start, end)
+                };
+                if f_start == self.target_start && f_end == self.target_end {
+                    path.push(PathStep::Field(f.name.clone()));
+                    return Some(f.ty.clone());
+                }
+                continue;
+            }
+            // Non-bitfield field: recurse into nested structs/unions/arrays that
+            // overlap `[access_offset, access_end)`.
+            if field_byte >= access_end {
+                continue;
+            }
+            let flexible = matches!(f.ty, Ty::Array { count: None, .. });
+            if !flexible {
+                let Some((fs, _)) = size_align(&f.ty, self.abi, self.r) else {
+                    continue;
+                };
+                if field_byte.saturating_add(fs) <= self.access_offset {
+                    continue;
+                }
+            }
+            let pushed = !f.name.is_empty();
+            if pushed {
+                path.push(PathStep::Field(f.name.clone()));
+            }
+            if let Some(t) = self.in_ty(&f.ty, field_byte, depth + 1, path) {
+                return Some(t);
+            }
+            if pushed {
+                path.pop();
+            }
+        }
+        None
+    }
+
+    fn aggregate(&mut self, ty: &Ty) -> Option<Rc<TypeDef>> {
+        let mut t = ty.clone();
+        for _ in 0..=MAX_RESOLVE_DEPTH {
+            match t {
+                Ty::Qualified { ty, .. } => t = *ty,
+                Ty::Named {
+                    kind: DefKind::Typedef,
+                    ref name,
+                } => t = self.r.lookup(DefKind::Typedef, name)?.target?,
+                Ty::Named { kind, name } if matches!(kind, DefKind::Struct | DefKind::Union) => {
+                    let key = (kind, name);
+                    return match self.defs.get(&key) {
+                        Some(def) => def.clone(),
+                        None => {
+                            let def = self
+                                .r
+                                .lookup(kind, &key.1)
+                                .filter(|d| !d.declaration_only)
+                                .map(Rc::new);
+                            self.defs.insert(key, def.clone());
+                            def
+                        }
+                    };
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn in_ty(
+        &mut self,
+        ty: &Ty,
+        base_byte: u64,
+        depth: usize,
+        path: &mut Vec<PathStep>,
+    ) -> Option<Ty> {
+        if depth > MAX_RESOLVE_DEPTH || self.steps == 0 {
+            return None;
+        }
+        if let Some(def) = self.aggregate(ty)
+            && let Some(t) = self.in_def(&def, base_byte, depth + 1, path)
+        {
+            return Some(t);
+        }
+        if let Some((of, count)) = array_of(ty, self.r)
+            && let Some((es, _)) = size_align(&of, self.abi, self.r)
+            && es > 0
+            && self.access_offset >= base_byte
+        {
+            let rel = self.access_offset - base_byte;
+            let idx = rel / es;
+            let elem_start = base_byte.checked_add(idx.checked_mul(es)?)?;
+            let access_end = self.access_offset.checked_add(self.access_size)?;
+            if count.is_none_or(|n| idx < n) && access_end <= elem_start.saturating_add(es) {
+                path.push(PathStep::Index(idx));
+                if let Some(t) = self.in_ty(&of, elem_start, depth + 1, path) {
+                    return Some(t);
+                }
+                path.pop();
+            }
+        }
+        None
+    }
+}
+
 /// [`member_at`], telling a lookup that found no member (`Ok(None)`) from
 /// one that was given up because the type's members overlap too much to
 /// search (`Err`).
@@ -1623,6 +1861,119 @@ struct outer {
     /// so a failure is not proof), the step budget ends the lookup, and the
     /// result says it was given up, not that there is no member. Twenty
     /// levels of two-member unions pass the depth limit: 2^16 paths before.
+    #[test]
+    fn bitfield_at_resolves_big_endian_and_little_endian_and_nested() {
+        // Big-endian struct with 31-bit + 1-bit packed fields at offset 8 (size 12).
+        let mut inner = TypeDef::new(DefKind::Struct, "PackedBe");
+        inner.size = Some(12);
+        inner.align = Some(4);
+        inner.fields = vec![
+            Field {
+                name: "level".into(),
+                ty: Ty::Base {
+                    name: "uint8_t".into(),
+                    size: 1,
+                    encoding: Encoding::Unsigned,
+                },
+                offset: 0,
+                bits: None,
+            },
+            Field {
+                name: "delay".into(),
+                ty: Ty::Base {
+                    name: "uint32_t".into(),
+                    size: 4,
+                    encoding: Encoding::Unsigned,
+                },
+                offset: 8,
+                bits: Some((1, 31)),
+            },
+            Field {
+                name: "clamp".into(),
+                ty: Ty::Base {
+                    name: "bool".into(),
+                    size: 1,
+                    encoding: Encoding::Unsigned,
+                },
+                offset: 11,
+                bits: Some((0, 1)),
+            },
+        ];
+        let mut outer = TypeDef::new(DefKind::Struct, "OuterBe");
+        outer.size = Some(0x80);
+        outer.align = Some(4);
+        outer.fields = vec![Field {
+            name: "lod".into(),
+            ty: Ty::Named {
+                kind: DefKind::Struct,
+                name: "PackedBe".into(),
+            },
+            offset: 0x68,
+            bits: None,
+        }];
+
+        // Little-endian struct: 3-bit low field + 5-bit next field at offset 0.
+        let mut le = TypeDef::new(DefKind::Struct, "PackedLe");
+        le.size = Some(4);
+        le.align = Some(4);
+        le.fields = vec![
+            Field {
+                name: "kind".into(),
+                ty: Ty::Base {
+                    name: "uint32_t".into(),
+                    size: 4,
+                    encoding: Encoding::Unsigned,
+                },
+                offset: 0,
+                bits: Some((0, 3)),
+            },
+            Field {
+                name: "flags".into(),
+                ty: Ty::Base {
+                    name: "uint32_t".into(),
+                    size: 4,
+                    encoding: Encoding::Unsigned,
+                },
+                offset: 0,
+                bits: Some((3, 5)),
+            },
+        ];
+
+        let all = vec![inner.clone(), outer.clone(), le.clone()];
+        let r = Defs(&all);
+
+        // 4-byte access at +8, mask 0xffff_fffe -> delay
+        let (path, _) =
+            bitfield_for_mask(&inner, 8, 4, 0xffff_fffe, &Abi::CELL_PPU_ILP32, &r).unwrap();
+        assert_eq!(path, vec![PathStep::Field("delay".into())]);
+        // 1-byte access at +11, mask 0x01 -> clamp
+        let (path, _) = bitfield_for_mask(&inner, 11, 1, 0x01, &Abi::CELL_PPU_ILP32, &r).unwrap();
+        assert_eq!(path, vec![PathStep::Field("clamp".into())]);
+        // Enclosing 4-byte access at +8, mask 0x01 -> clamp
+        let (path, _) = bitfield_for_mask(&inner, 8, 4, 0x01, &Abi::CELL_PPU_ILP32, &r).unwrap();
+        assert_eq!(path, vec![PathStep::Field("clamp".into())]);
+        // Nested struct access at +0x70 (0x68 + 8), mask 0xffff_fffe -> lod.delay
+        let (path, _) =
+            bitfield_for_mask(&outer, 0x70, 4, 0xffff_fffe, &Abi::CELL_PPU_ILP32, &r).unwrap();
+        assert_eq!(
+            path,
+            vec![
+                PathStep::Field("lod".into()),
+                PathStep::Field("delay".into())
+            ]
+        );
+        // Non-matching mask returns None.
+        assert!(bitfield_for_mask(&inner, 8, 4, 0x0f, &Abi::CELL_PPU_ILP32, &r).is_none());
+
+        let (path, _) = bitfield_for_mask(&le, 0, 4, 0x07, &Abi::SYSV_X86_64, &r).unwrap();
+        assert_eq!(path, vec![PathStep::Field("kind".into())]);
+        let (path, _) = bitfield_for_mask(&le, 0, 4, 0xf8, &Abi::SYSV_X86_64, &r).unwrap();
+        assert_eq!(path, vec![PathStep::Field("flags".into())]);
+        // Narrower 1-byte LE access at offset 0 also resolves `flags` at shift 3, width 5.
+        let (path, _) = bitfield_at(&le, 0, 1, 3, 5, &Abi::SYSV_X86_64, &r).unwrap();
+        assert_eq!(path, vec![PathStep::Field("flags".into())]);
+    }
+
     #[test]
     fn member_at_gives_up_past_the_step_budget() {
         let abi = Abi::SYSV_X86_64;

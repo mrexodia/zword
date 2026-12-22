@@ -297,6 +297,29 @@ struct ArmName {
     annotated: bool,
 }
 
+fn render_one_line(text: &str, line_edits: &[LineEdit]) -> String {
+    if line_edits.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut last = 0usize;
+    for edit in line_edits {
+        if edit.start < last
+            || edit.start > edit.end
+            || edit.end > text.len()
+            || !text.is_char_boundary(edit.start)
+            || !text.is_char_boundary(edit.end)
+        {
+            continue;
+        }
+        out.push_str(&text[last..edit.start]);
+        out.push_str(&crate::ident::display_text(&edit.text));
+        last = edit.end;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
 /// Applies non-overlapping [`LineEdit`]s onto `lines`, returning rewritten text.
 pub fn render_lines(lines: &[SourceLine], edits: &[Vec<LineEdit>]) -> Vec<String> {
     lines
@@ -1731,6 +1754,7 @@ fn apply_inner(
     } else {
         vec![Vec::new(); lines.len()]
     };
+    let bitfield_ptrs = context.bitfield_struct_pointers(header.is_some());
     let mut edits = Vec::with_capacity(lines.len());
     let mut header_done = false;
     for (index, line) in lines.iter().enumerate() {
@@ -1752,6 +1776,13 @@ fn apply_inner(
             context.line(line, &mut line_edits, planned_line);
         }
         line_edits.sort_by_key(|edit| edit.start);
+        if !bitfield_ptrs.is_empty()
+            && !line_edits.iter().any(|e| e.kind == "signature")
+            && let Some(bf_edit) =
+                context.try_rewrite_bitfield_line(line, &line_edits, &bitfield_ptrs)
+        {
+            line_edits = vec![bf_edit];
+        }
         edits.push(line_edits);
     }
     // After every edit is planned: a variable the older access path used
@@ -3425,6 +3456,62 @@ impl Context<'_> {
             base.to_owned()
         };
         Some(format!("&{}", path_text(&base, &path, index == 0)))
+    }
+
+    /// Active struct-pointer variables eligible for bitfield read/write synthesis.
+    fn bitfield_struct_pointers(&self, header_shown: bool) -> Vec<super::bitfield::StructPtr> {
+        let mut out = Vec::new();
+        for (ident, var) in &self.vars {
+            let active = var.applied || (header_shown && self.header_registers.contains(ident));
+            if !active {
+                continue;
+            }
+            let Some(pointee) = self.aggregate_pointer(&var.ty) else {
+                continue;
+            };
+            let Some(def) = self.aggregate(&pointee) else {
+                continue;
+            };
+            let Some(element) = self.size_of(&pointee).filter(|s| *s > 0) else {
+                continue;
+            };
+            out.push(super::bitfield::StructPtr {
+                shown: self.display(ident),
+                pointee,
+                def,
+                element,
+            });
+        }
+        out
+    }
+
+    /// Synthesizes bitfield reads/writes on a line after its struct-pointer
+    /// and variable edits have been planned.
+    fn try_rewrite_bitfield_line(
+        &mut self,
+        line: &SourceLine,
+        line_edits: &[LineEdit],
+        ptrs: &[super::bitfield::StructPtr],
+    ) -> Option<LineEdit> {
+        // Fast skip: bitfield accesses require a raw pointer dereference `*(...*)`.
+        if !line.text.contains("*(") {
+            return None;
+        }
+        let rendered = render_one_line(&line.text, line_edits);
+        let indent = rendered.len() - rendered.trim_start().len();
+        let (rewritten, used_types) =
+            super::bitfield::rewrite_line(&rendered[indent..], ptrs, &self.abi, &self.resolvers)?;
+        for ty in &used_types {
+            self.note_type(ty);
+        }
+        let orig_indent = line.text.len() - line.text.trim_start().len();
+        Some(LineEdit {
+            start: orig_indent,
+            end: line.text.len(),
+            text: rewritten,
+            kind: "bitfield",
+            was: line.text[orig_indent..].to_owned(),
+        })
     }
 
     /// The edits a pointer variable's applied or declared type allows once
