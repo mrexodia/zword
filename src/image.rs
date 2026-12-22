@@ -1125,6 +1125,10 @@ impl Image {
             "x86_64" | "amd64" => "x86_64",
             "arm" | "arm32" => "arm",
             "aarch64" | "arm64" => "aarch64",
+            "ppc" => "ppc",
+            "ppc64" => "ppc64",
+            "ppc64le" => "ppc64le",
+            "cell_ppu" => "cell_ppu",
             other => bail!("unsupported raw region architecture: {other}"),
         };
         let buf_len = bytes.len() as u64;
@@ -1133,7 +1137,9 @@ impl Image {
                 .address
                 .checked_add(seg.memory_size)
                 .context("raw segment virtual address overflow")?;
-            if matches!(canonical_arch, "i386" | "arm") && va_end > (1_u64 << 32) {
+            if matches!(canonical_arch, "i386" | "arm" | "ppc" | "cell_ppu")
+                && va_end > (1_u64 << 32)
+            {
                 bail!("32-bit raw segment exceeds 4 GiB address space");
             }
             let file_end = seg
@@ -1163,6 +1169,16 @@ impl Image {
             ensure!(in_any, "raw image entry 0x{ep:x} outside mapped segments");
         }
         let arm32 = canonical_arch == "arm";
+        let cell_isa = (canonical_arch == "cell_ppu").then_some(CellIsa::Ppu);
+        let cell_code_ranges = cell_isa.and_then(|_| {
+            let mut ranges: Vec<Range<u64>> = segments
+                .iter()
+                .filter(|s| s.executable && s.file_size > 0)
+                .map(|s| s.address..s.address.saturating_add(s.file_size.min(s.memory_size)))
+                .collect();
+            ranges.sort_unstable_by_key(|r| (r.start, r.end));
+            merge_instruction_ranges(ranges)
+        });
         Ok(Self {
             info: ImageInfo {
                 format: "raw_region".to_owned(),
@@ -1189,6 +1205,8 @@ impl Image {
                     ArmMode::Arm
                 }),
                 arm32_thumb_only: arm32 && arm_thumb,
+                cell_isa,
+                cell_code_ranges,
                 ..ElfMetadata::default()
             },
             function_evidence: FunctionEvidence::default(),
@@ -3966,9 +3984,15 @@ impl Image {
     /// names when `address` is a function descriptor (ELFv1): a
     /// non-executable address whose first doubleword is an executable one.
     pub(crate) fn power_descriptor_code(&self, address: u64) -> Option<u64> {
-        if self.info.architecture != crate::power::PPC64_ARCHITECTURE
-            || self.is_executable_address(address)
-        {
+        if self.is_executable_address(address) {
+            return None;
+        }
+        if self.info.architecture == crate::power::CELL_PPU_ARCHITECTURE {
+            let bytes = self.read_mapped_bytes(address, 4).ok()?;
+            let code = u64::from(u32::from_be_bytes(bytes.bytes.as_slice().try_into().ok()?));
+            return (code.is_multiple_of(4) && self.is_executable_address(code)).then_some(code);
+        }
+        if self.info.architecture != crate::power::PPC64_ARCHITECTURE {
             return None;
         }
         let bytes = self.read_mapped_bytes(address, 8).ok()?;
@@ -3977,12 +4001,23 @@ impl Image {
     }
 
     /// The 64-bit PowerPC TOC pointer (r2) the linkers define as `.got`
-    /// plus 0x8000 (`.toc` when the image has no `.got`). Inferred from the
+    /// plus 0x8000 (`.toc` when the image has no `.got`), or on Cell OS PPU
+    /// the TOC word from the entry `.opd` descriptor. Inferred from the
     /// section table; `None` without one.
     pub(crate) fn power_toc(&self) -> Option<u64> {
+        if self.info.architecture == crate::power::CELL_PPU_ARCHITECTURE
+            && let Some(entry) = self.ppu_entry_descriptor()
+            && entry.toc != 0
+        {
+            return Some(u64::from(entry.toc));
+        }
         if !matches!(
             crate::power::Variant::for_architecture(&self.info.architecture),
-            Some(crate::power::Variant::Ppc64 | crate::power::Variant::Ppc64Le)
+            Some(
+                crate::power::Variant::Ppc64
+                    | crate::power::Variant::Ppc64Le
+                    | crate::power::Variant::CellPpu
+            )
         ) || !self.elf_metadata.linked_sections
         {
             return None;
@@ -6717,14 +6752,22 @@ impl Image {
     /// where relocations into nonwritable LOAD segments require a text relocation
     /// declaration. This does not model subsequent runtime writes.
     pub(crate) fn read_static_elf_data(&self, address: u64, len: usize) -> Result<(u64, Vec<u8>)> {
-        if !matches!(
+        let is_power_or_ppu = matches!(
             self.info.architecture.as_str(),
-            "x86_64" | "aarch64" | crate::riscv::RV64_ARCHITECTURE
-        ) || !self.elf_metadata.little_endian_elf64
+            crate::power::PPC32_ARCHITECTURE
+                | crate::power::PPC64_ARCHITECTURE
+                | crate::power::PPC64LE_ARCHITECTURE
+                | crate::power::CELL_PPU_ARCHITECTURE
+        );
+        if (!is_power_or_ppu
+            && (!matches!(
+                self.info.architecture.as_str(),
+                "x86_64" | "aarch64" | crate::riscv::RV64_ARCHITECTURE
+            ) || !self.elf_metadata.little_endian_elf64))
             || self.elf_metadata.lifecycle_file_type.is_none()
         {
             bail!(
-                "static table reads require a linked little-endian x86-64, AArch64 or RV64 ELF image"
+                "static table reads require a linked x86-64, AArch64, RV64 or PowerPC/Cell PPU ELF image"
             );
         }
         if !(1..=MAX_STATIC_TABLE_BYTES).contains(&len) {
@@ -11631,7 +11674,7 @@ struct BoundedObjectRead<'a> {
 }
 
 impl<'a> BoundedObjectRead<'a> {
-    const MAX_SINGLE_READ: u64 = 8 * 1024 * 1024;
+    const MAX_SINGLE_READ: u64 = 32 * 1024 * 1024;
 
     fn new(cache: &'a object::read::ReadCache<ImageInput>, slice: Option<&'a Range<u64>>) -> Self {
         let mut reader = Self {

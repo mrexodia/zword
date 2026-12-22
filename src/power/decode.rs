@@ -885,6 +885,15 @@ fn op31(w: W) -> Option<Insn> {
         199 => return vmx_mem("stvewx"),
         231 => return vmx_mem("stvx"),
         487 => return vmx_mem("stvxl"),
+        // Cell BE VMX unaligned vector load/store extensions (PowerPC 2.02 / Cell PPU).
+        519 => return vmx_mem("lvlx"),
+        551 => return vmx_mem("lvrx"),
+        647 => return vmx_mem("stvlx"),
+        679 => return vmx_mem("stvrx"),
+        775 => return vmx_mem("lvlxl"),
+        807 => return vmx_mem("lvrxl"),
+        903 => return vmx_mem("stvlxl"),
+        935 => return vmx_mem("stvrxl"),
         19 => {
             if rc || word & (1 << 11) != 0 {
                 return None;

@@ -922,6 +922,7 @@ pub struct CalleeNames {
     /// (`CalleeSource::msvc_x64_helper`); the names every other profile
     /// prints stay as they were.
     msvc_x64_helpers: InputMap<u64, calls::MsvcX64Helper>,
+    power_save_millicode: InputMap<u64, crate::power_ir::PowerSaveMillicode>,
     /// Import slots of data objects (ELF `STT_OBJECT` imports): the slot
     /// holds the variable's address, so a call through the pointer the
     /// variable holds is a call through the variable.
@@ -1676,6 +1677,18 @@ fn table_name<'a>(raw: &'a str, format: &str) -> &'a str {
     }
     if format == "macho"
         && let Some(rest) = name.strip_prefix('_')
+    {
+        name = rest;
+    }
+    // PPC64 ELFv1 & PS3 Cell PPU code symbols carry a leading `.` (e.g.
+    // `._ZN6Client...`) while the corresponding OPD descriptor carries the
+    // undotted name. Strip it before demangling so C++ names render cleanly.
+    if format == "elf"
+        && let Some(rest) = name.strip_prefix('.')
+        && !rest.is_empty()
+        && (rest.starts_with("_Z")
+            || rest.starts_with("__")
+            || rest.as_bytes()[0].is_ascii_alphabetic())
     {
         name = rest;
     }
@@ -3201,13 +3214,19 @@ impl CalleeNames {
                 builder.library_routines(image);
                 builder.pe_vtables(image);
             }
-            "elf" | "macho" => match tables {
-                Some(tables) => {
-                    builder.symbols(image, tables);
-                    builder.library_routines(image);
+            "elf" | "macho" => {
+                builder.power_save_millicode = crate::power_ir::scan_save_millicode(image);
+                match tables {
+                    Some(tables) => {
+                        builder.symbols(image, tables);
+                        builder.library_routines(image);
+                    }
+                    None => builder.partial = true,
                 }
-                None => builder.partial = true,
-            },
+            }
+            "raw_region" => {
+                builder.power_save_millicode = crate::power_ir::scan_save_millicode(image);
+            }
             _ => {}
         }
         // Objective-C metadata names method IMPs and msgSend stubs that a
@@ -3573,6 +3592,10 @@ impl CalleeSource for CalleeNames {
 
     fn msvc_x64_helper(&self, address: u64) -> Option<calls::MsvcX64Helper> {
         self.msvc_x64_helpers.get(&address).copied()
+    }
+
+    fn power_save_millicode(&self, address: u64) -> Option<crate::power_ir::PowerSaveMillicode> {
+        self.power_save_millicode.get(&address).copied()
     }
 
     fn objc_arc_register(&self, address: u64) -> Option<ObjcArcRegister> {
@@ -5120,6 +5143,7 @@ struct Builder {
     pe32_thunks: Vec<(u64, calls::Pe32ImportThunk)>,
     /// Recognised Microsoft x64 run-time routines, by address.
     msvc_x64_helpers: Vec<(u64, calls::MsvcX64Helper)>,
+    power_save_millicode: Vec<(u64, crate::power_ir::PowerSaveMillicode)>,
 }
 
 #[derive(Clone, Copy)]
@@ -6754,6 +6778,7 @@ impl Builder {
             guard_dispatch_slots: self.guard_dispatch_slots,
             pe32_thunks: self.pe32_thunks.into_iter().collect(),
             msvc_x64_helpers: self.msvc_x64_helpers.into_iter().collect(),
+            power_save_millicode: self.power_save_millicode.into_iter().collect(),
             data_slots: named(self.data_slots, data_slot_names),
             data_extents,
             data_exports: named(self.export_data, export_names),

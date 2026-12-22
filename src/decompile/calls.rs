@@ -778,6 +778,11 @@ pub trait CalleeSource {
         None
     }
 
+    /// Out-of-line PowerPC / Cell PPU callee-save prologue millicode at `address`.
+    fn power_save_millicode(&self, _address: u64) -> Option<crate::power_ir::PowerSaveMillicode> {
+        None
+    }
+
     /// Semantic row 98 only (`itanium_names`). `shown` is the name this
     /// source printed for `which` and it is still a mangled Itanium name:
     /// the answer is the decoded spelling of the table's own name
@@ -920,23 +925,25 @@ pub fn convention_for_image(format: &str, architecture: &str) -> Option<CallConv
             Some(CallConvention::Aapcs64)
         }
         ("elf", crate::riscv::RV64_ARCHITECTURE) => Some(CallConvention::RiscvLp64),
-        ("elf", architecture) => crate::power::Variant::for_architecture(architecture)
-            .map(crate::power_ir::convention)
-            .or_else(|| {
-                crate::sparc::Variant::for_architecture(architecture)
-                    .map(crate::sparc_ir::convention)
-            })
-            .or_else(|| {
-                (architecture == crate::avr::ARCHITECTURE).then_some(CallConvention::AvrGcc)
-            })
-            .or_else(|| {
-                crate::xtensa::is_xtensa(architecture)
-                    .then(|| crate::xtensa_ir::convention(architecture))
-            })
-            .or_else(|| {
-                crate::mips64::Variant::for_architecture(architecture)
-                    .map(crate::mips64_ir::convention)
-            }),
+        ("elf" | "raw_region", architecture) => {
+            crate::power::Variant::for_architecture(architecture)
+                .map(crate::power_ir::convention)
+                .or_else(|| {
+                    crate::sparc::Variant::for_architecture(architecture)
+                        .map(crate::sparc_ir::convention)
+                })
+                .or_else(|| {
+                    (architecture == crate::avr::ARCHITECTURE).then_some(CallConvention::AvrGcc)
+                })
+                .or_else(|| {
+                    crate::xtensa::is_xtensa(architecture)
+                        .then(|| crate::xtensa_ir::convention(architecture))
+                })
+                .or_else(|| {
+                    crate::mips64::Variant::for_architecture(architecture)
+                        .map(crate::mips64_ir::convention)
+                })
+        }
         ("raw_firmware", architecture)
             if crate::m68k::Abi::for_architecture(architecture) == Some(crate::m68k::Abi::Gcc) =>
         {
@@ -1424,6 +1431,7 @@ pub fn argument_registers(convention: CallConvention) -> &'static [&'static str]
         CallConvention::RiscvLp64 => super::abi::RISCV_LP64D.int_args,
         CallConvention::Ppc64ElfV2 => super::abi::PPC64_ELFV2.int_args,
         CallConvention::Ppc64ElfV1 => super::abi::PPC64_ELFV1.int_args,
+        CallConvention::CellPpuIlp32 => super::abi::CELL_PPU_ILP32.int_args,
         CallConvention::Ppc32Sysv => super::abi::PPC32_SYSV.int_args,
         CallConvention::Sparc32 => super::abi::SPARC32.int_args,
         CallConvention::Sparc64 => super::abi::SPARC64.int_args,
@@ -1478,7 +1486,9 @@ pub fn stack_pointer(convention: CallConvention) -> Option<&'static str> {
         CallConvention::Aapcs64 | CallConvention::GoInternalArm64 => Some("sp"),
         CallConvention::MipsO32 => Some(MIPS_O32.stack_pointer),
         CallConvention::RiscvLp64 => Some("sp"),
-        CallConvention::Ppc64ElfV2 | CallConvention::Ppc64ElfV1 => Some("ppc_r1"),
+        CallConvention::Ppc64ElfV2 | CallConvention::Ppc64ElfV1 | CallConvention::CellPpuIlp32 => {
+            Some("ppc_r1")
+        }
         CallConvention::Ppc32Sysv => Some("ppc32_r1"),
         CallConvention::Sparc32 => Some(super::abi::SPARC32.stack_pointer),
         CallConvention::Sparc64 => Some(super::abi::SPARC64.stack_pointer),
@@ -1509,6 +1519,7 @@ pub fn outgoing_stack_base(convention: CallConvention) -> Option<i64> {
         CallConvention::MipsO32 => Some(i64::from(MIPS_O32.shadow)),
         CallConvention::Ppc64ElfV2
         | CallConvention::Ppc64ElfV1
+        | CallConvention::CellPpuIlp32
         | CallConvention::Ppc32Sysv
         | CallConvention::Sparc32
         | CallConvention::Sparc64 => Some(power_stack_base(convention)),
@@ -1551,6 +1562,7 @@ pub fn incoming_stack_base(convention: CallConvention) -> Option<i64> {
         CallConvention::MipsO32 => Some(i64::from(MIPS_O32.shadow)),
         CallConvention::Ppc64ElfV2
         | CallConvention::Ppc64ElfV1
+        | CallConvention::CellPpuIlp32
         | CallConvention::Ppc32Sysv
         | CallConvention::Sparc32
         | CallConvention::Sparc64 => Some(power_stack_base(convention)),
@@ -1587,6 +1599,7 @@ fn power_stack_base(convention: CallConvention) -> i64 {
     let model = match convention {
         CallConvention::Ppc64ElfV2 => &super::abi::PPC64_ELFV2,
         CallConvention::Ppc64ElfV1 => &super::abi::PPC64_ELFV1,
+        CallConvention::CellPpuIlp32 => &super::abi::CELL_PPU_ILP32,
         // SPARC: the register save area and the argument home slots.
         CallConvention::Sparc32 => &super::abi::SPARC32,
         CallConvention::Sparc64 => &super::abi::SPARC64,
@@ -3418,6 +3431,7 @@ fn reads_are_asked(convention: CallConvention) -> bool {
             | CallConvention::RiscvLp64
             | CallConvention::Ppc64ElfV2
             | CallConvention::Ppc64ElfV1
+            | CallConvention::CellPpuIlp32
             | CallConvention::Ppc32Sysv
             | CallConvention::Sparc32
             | CallConvention::Sparc64

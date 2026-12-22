@@ -1230,6 +1230,7 @@ pub(crate) fn big_endian_memory(convention: Option<CallConvention>) -> bool {
         convention,
         Some(
             CallConvention::Ppc64ElfV1
+                | CallConvention::CellPpuIlp32
                 | CallConvention::Ppc32Sysv
                 | CallConvention::Sparc32
                 | CallConvention::Sparc64
@@ -1382,7 +1383,10 @@ fn hide_saves(
             };
             let power = matches!(
                 convention,
-                CallConvention::Ppc64ElfV2 | CallConvention::Ppc64ElfV1 | CallConvention::Ppc32Sysv
+                CallConvention::Ppc64ElfV2
+                    | CallConvention::Ppc64ElfV1
+                    | CallConvention::CellPpuIlp32
+                    | CallConvention::Ppc32Sysv
             );
             let mips = crate::mips64_ir::convention_variant(convention);
             let width: u16 = if convention == CallConvention::Ppc32Sysv

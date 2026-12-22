@@ -1478,7 +1478,9 @@ fn render_instructions(
                 | Effect::Aarch64ReverseBits { .. }
                 | Effect::Aarch64System { .. }
                 | Effect::Arm32System { .. }
-                | Effect::Arm32Float { .. } => {
+                | Effect::Arm32Float { .. }
+                | Effect::PowerFloat { .. }
+                | Effect::PowerVector { .. } => {
                     output.result.unknown(
                         Some(instruction.address),
                         "IR schema 33 effect outside the legacy renderer",

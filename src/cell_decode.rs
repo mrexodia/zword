@@ -58,7 +58,16 @@ impl CellIsa {
 
     pub(crate) fn decode(self, address: u64, bytes: &[u8]) -> (Option<Decoded>, usize) {
         match self {
-            Self::Ppu => crate::cell_ppu::decode(address, bytes),
+            Self::Ppu => {
+                let (insn, len) =
+                    crate::power::decode(crate::power::Variant::CellPpu, address, bytes);
+                let decoded = insn.map(|insn| Decoded {
+                    text: insn.to_string(),
+                    flow: crate::power::flow_control(insn.flow),
+                    target: insn.target,
+                });
+                (decoded, len)
+            }
             Self::Spu => crate::cell_spu::decode(address, bytes),
         }
     }

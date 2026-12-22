@@ -299,7 +299,7 @@ impl InstructionSet {
             crate::power::PPC32_ARCHITECTURE
             | crate::power::PPC64_ARCHITECTURE
             | crate::power::PPC64LE_ARCHITECTURE
-                if format == "elf" =>
+                if matches!(format, "elf" | "raw_region") =>
             {
                 crate::power::Variant::for_architecture(architecture).map(Self::Power)
             }
@@ -322,7 +322,7 @@ impl InstructionSet {
             {
                 crate::mips64::Variant::for_architecture(architecture).map(Self::Mips)
             }
-            architecture if format == "elf" => {
+            architecture if matches!(format, "elf" | "raw_region") => {
                 crate::cell_decode::CellIsa::for_architecture(architecture).map(Self::Cell)
             }
             _ => None,
@@ -408,6 +408,42 @@ impl InstructionSet {
 /// stands for that path, so the graph has a block that returns. The
 /// equivalence holds whatever precedes that `blr`: control enters it at the
 /// `blr` itself.
+/// Recognizes an out-of-line PowerPC/SNC register-restore epilogue millicode
+/// (`_restgpr0_N`, `_restgpr1_N`, `_restfpr_N`): a straight-line sequence of
+/// `ld r{14..=31}, neg(r1|r12)` / `lfd f{14..=31}, neg(r1|r12)` plus optional
+/// `ld r0, 16(r1)` / `mtlr r0` ending in `blr` (`0x4e80_0020`). Returns the
+/// exclusive end address right after `blr`.
+fn power_restore_millicode_end<S: CodeSource + ?Sized>(source: &S, start: u64) -> Option<u64> {
+    if !start.is_multiple_of(4) || !source.is_executable_address(start) {
+        return None;
+    }
+    let bytes = source.read_code(start, 24 * 4).ok()?;
+    let mut restored = 0usize;
+    let mut idx = 0usize;
+    while idx + 4 <= bytes.len() {
+        let w = u32::from_be_bytes([bytes[idx], bytes[idx + 1], bytes[idx + 2], bytes[idx + 3]]);
+        if w == 0x4e80_0020 {
+            return (restored > 0).then(|| start + (idx as u64) + 4);
+        }
+        let op = w >> 26;
+        let rt = (w >> 21) & 31;
+        let ra = (w >> 16) & 31;
+        let disp = w as i16;
+        let is_gpr_restore =
+            op == 58 && (w & 3) == 0 && (14..=31).contains(&rt) && matches!(ra, 1 | 12) && disp < 0;
+        let is_fpr_restore =
+            op == 50 && (14..=31).contains(&rt) && matches!(ra, 1 | 12) && disp < 0;
+        let is_lr_reload = w == 0xe801_0010 || w == 0x7c08_03a6; // ld r0, 16(r1) | mtlr r0
+        if is_gpr_restore || is_fpr_restore {
+            restored += 1;
+        } else if !is_lr_reload {
+            return None;
+        }
+        idx += 4;
+    }
+    None
+}
+
 fn power_return_site(instruction: &DecodedInstruction, rest: &[u8], address: u64) -> Option<u64> {
     const MAX_SCAN: usize = 16 * 1024;
     let DecodedInstruction::Power(compact) = instruction else {
@@ -6454,6 +6490,13 @@ fn infer_dispatches(
         ("elf", crate::riscv::RV64_ARCHITECTURE | crate::riscv::RV32_ARCHITECTURE) => {
             crate::riscv_jump_table::infer_all(image, graph)
         }
+        (
+            "elf",
+            crate::power::PPC32_ARCHITECTURE
+            | crate::power::PPC64_ARCHITECTURE
+            | crate::power::PPC64LE_ARCHITECTURE
+            | crate::power::CELL_PPU_ARCHITECTURE,
+        ) => crate::power_jump_table::infer_all(image, graph),
         _ => Vec::new(),
     }
 }
@@ -6810,6 +6853,17 @@ fn after_call(
                 // The TOC restore slot after a 64-bit call: nop, or
                 // ld r2,24(r1) (ELFv2) or ld r2,40(r1) (ELFv1).
                 if !matches!(word, 0x6000_0000 | 0xe841_0018 | 0xe841_0028) {
+                    return None;
+                }
+                offset += 4;
+            }
+            InstructionSet::Cell(crate::cell_decode::CellIsa::Ppu) => {
+                let word = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?);
+                if word == 0x7fe0_0008 {
+                    return Some(AfterCall::Trap(cursor));
+                }
+                // PS3 Cell PPU TOC restore (`nop`, `ld r2, 40(r1)`) or SN CallProf `cror 16, 16, 16`.
+                if !matches!(word, 0x6000_0000 | 0xe841_0028 | 0x4e10_8382) {
                     return None;
                 }
                 offset += 4;
@@ -7371,6 +7425,8 @@ fn verified_dispatch(
             for &target in &record.successors {
                 if !protected.contains(&target)
                     || alternate_entry == Some((record.address, target))
+                    || (record.address == dispatch.evidence.guard_address
+                        && target == dispatch.protected_start)
                     || ((record.address == graph.entry
                         || record.address == dispatch.compare_address
                         || protected.contains(&record.address))
@@ -7951,20 +8007,26 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                 );
                 break 'work;
             }
-            if let Some(end) = ppu_symbol_end
+            let millicode_end = if let Some(end) = ppu_symbol_end
                 && !(entry..end).contains(&cursor)
             {
-                // Keep the observed outgoing edge without absorbing another
-                // symbol's instructions or assuming a call does not return.
-                partial = true;
-                push_warning(
-                    &mut warnings,
-                    format!(
-                        "control flow reaches 0x{cursor:x} outside the PPU symbol extent [0x{entry:x}, 0x{end:x})"
-                    ),
-                );
-                break;
-            }
+                if let Some(m_end) = power_restore_millicode_end(source, cursor) {
+                    Some(m_end)
+                } else {
+                    // Keep the observed outgoing edge without absorbing another
+                    // symbol's instructions or assuming a call does not return.
+                    partial = true;
+                    push_warning(
+                        &mut warnings,
+                        format!(
+                            "control flow reaches 0x{cursor:x} outside the PPU symbol extent [0x{entry:x}, 0x{end:x})"
+                        ),
+                    );
+                    break;
+                }
+            } else {
+                None
+            };
             if cursor >= isa.address_space_end() || !source.is_executable_address(cursor) {
                 partial = true;
                 push_warning(
@@ -7978,7 +8040,9 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                 .map_or(isa.address_space_end(), |end| {
                     end.min(isa.address_space_end())
                 });
-            if let Some(end) = ppu_symbol_end {
+            if let Some(m_end) = millicode_end {
+                read_end = read_end.min(m_end);
+            } else if let Some(end) = ppu_symbol_end {
                 read_end = read_end.min(end);
             }
             match hybrid_scope::check(cursor, isa == InstructionSet::Aarch64) {

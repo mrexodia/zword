@@ -145,6 +145,8 @@ pub enum AbiId {
     Ppc64ElfV2,
     /// Scalar subset of the 64-bit ELFv1 PowerPC ABI.
     Ppc64ElfV1,
+    /// PlayStation 3 Cell OS PPU ILP32 ABI (64-bit PPC64 GPRs/FPRs/VMX, 32-bit pointers).
+    CellPpuIlp32,
     /// Scalar subset of the System V 32-bit PowerPC ABI.
     Ppc32Sysv,
     /// Integer subset of the SPARC V8 System V ABI.
@@ -161,7 +163,7 @@ pub enum AbiId {
 }
 
 impl AbiId {
-    pub const ALL: [AbiId; 23] = [
+    pub const ALL: [AbiId; 24] = [
         Self::SysvAmd64,
         Self::MicrosoftX64,
         Self::Aapcs64,
@@ -179,6 +181,7 @@ impl AbiId {
         Self::RiscvLp64d,
         Self::Ppc64ElfV2,
         Self::Ppc64ElfV1,
+        Self::CellPpuIlp32,
         Self::Ppc32Sysv,
         Self::Sparc32,
         Self::Sparc64,
@@ -206,6 +209,7 @@ impl AbiId {
             Self::RiscvLp64d => &RISCV_LP64D,
             Self::Ppc64ElfV2 => &PPC64_ELFV2,
             Self::Ppc64ElfV1 => &PPC64_ELFV1,
+            Self::CellPpuIlp32 => &CELL_PPU_ILP32,
             Self::Ppc32Sysv => &PPC32_SYSV,
             Self::Sparc32 => &SPARC32,
             Self::Sparc64 => &SPARC64,
@@ -249,9 +253,10 @@ impl AbiId {
             ("elf" | "macho", _) if arm32 => Some(Self::Aapcs32),
             ("elf" | "ps-x-exe", "mipsel") => Some(Self::MipsO32),
             ("elf", crate::riscv::RV64_ARCHITECTURE) => Some(Self::RiscvLp64d),
-            ("elf", crate::power::PPC64LE_ARCHITECTURE) => Some(Self::Ppc64ElfV2),
-            ("elf", crate::power::PPC64_ARCHITECTURE) => Some(Self::Ppc64ElfV1),
-            ("elf", crate::power::PPC32_ARCHITECTURE) => Some(Self::Ppc32Sysv),
+            ("elf" | "raw_region", crate::power::PPC64LE_ARCHITECTURE) => Some(Self::Ppc64ElfV2),
+            ("elf" | "raw_region", crate::power::PPC64_ARCHITECTURE) => Some(Self::Ppc64ElfV1),
+            ("elf" | "raw_region", crate::power::CELL_PPU_ARCHITECTURE) => Some(Self::CellPpuIlp32),
+            ("elf" | "raw_region", crate::power::PPC32_ARCHITECTURE) => Some(Self::Ppc32Sysv),
             ("elf", crate::sparc::SPARC32_ARCHITECTURE) => Some(Self::Sparc32),
             ("elf", crate::sparc::SPARC64_ARCHITECTURE) => Some(Self::Sparc64),
             ("elf", architecture) => {
@@ -838,6 +843,17 @@ pub static PPC64_ELFV2: AbiModel = AbiModel {
 pub static PPC64_ELFV1: AbiModel = AbiModel {
     id: AbiId::Ppc64ElfV1,
     name: "ppc64_elfv1",
+    extra_inputs: &[],
+    stack_arg_base: 48,
+    ..PPC64_ELFV2
+};
+
+/// PlayStation 3 Cell OS PPU ILP32 ABI: ELFv1's 64-bit GPRs/FPRs and 48-byte
+/// linkage area with a 32-bit pointer/long data model (`DataModel::Ilp32`).
+pub static CELL_PPU_ILP32: AbiModel = AbiModel {
+    id: AbiId::CellPpuIlp32,
+    name: "cell_ppu_ilp32",
+    data_model: DataModel::Ilp32,
     extra_inputs: &[],
     stack_arg_base: 48,
     ..PPC64_ELFV2
@@ -1458,7 +1474,9 @@ pub fn assign(model: &AbiModel, shape: &CallShape<'_>) -> Assignment {
         AbiId::MipsO32 => mips_o32(model, shape),
         AbiId::GoInternalAmd64 | AbiId::GoInternalArm64 => go_internal(model, shape),
         AbiId::RiscvLp64d => riscv_lp64d(model, shape),
-        AbiId::Ppc64ElfV2 | AbiId::Ppc64ElfV1 | AbiId::Ppc32Sysv => power(model, shape),
+        AbiId::Ppc64ElfV2 | AbiId::Ppc64ElfV1 | AbiId::CellPpuIlp32 | AbiId::Ppc32Sysv => {
+            power(model, shape)
+        }
         AbiId::Sparc32 | AbiId::Sparc64 => sparc(model, shape),
         AbiId::Mips32O32 => mips_o32(model, shape),
         AbiId::MipsN32 | AbiId::MipsN64 => mips_n64(model, shape),
@@ -2756,8 +2774,8 @@ mod tests {
     fn every_id_resolves_to_its_own_model() {
         for id in AbiId::ALL {
             assert_eq!(id.model().id, id);
-            // N32: 32-bit pointers in 8-byte argument slots.
-            if id == AbiId::MipsN32 {
+            // N32 and PS3 Cell PPU ILP32: 32-bit pointers in 8-byte argument slots.
+            if matches!(id, AbiId::MipsN32 | AbiId::CellPpuIlp32) {
                 continue;
             }
             assert_eq!(

@@ -1415,6 +1415,47 @@ fn effect_access(
             x86_core_access(effect, &mut access, remaining_nodes)?;
         }
         // IR schema 33 effects, which only the native pipeline lowers.
+        Effect::PowerFloat {
+            operands,
+            destination,
+            cr_field,
+            ..
+        } => {
+            value_reads(operands, &mut access.reads, remaining_nodes)?;
+            let mut writes = Vec::new();
+            if let Some(slice) = destination {
+                writes.push(register(&slice.root));
+            }
+            if let Some(field) = cr_field {
+                let base = usize::from((*field & 7) * 4);
+                for bit in 0..4 {
+                    writes.push(register(crate::power_ir::CR_BITS[base + bit]));
+                }
+            }
+            access.writes = writes_from(writes);
+        }
+        Effect::PowerVector {
+            operands,
+            destination,
+            writes_memory,
+            cr6,
+            ..
+        } => {
+            value_reads(operands, &mut access.reads, remaining_nodes)?;
+            let mut writes = Vec::new();
+            if let Some(slice) = destination {
+                writes.push(register(&slice.root));
+            }
+            if *writes_memory {
+                writes.push(Variable::Memory);
+            }
+            if *cr6 {
+                for bit in 0..4 {
+                    writes.push(register(crate::power_ir::CR_BITS[24 + bit]));
+                }
+            }
+            access.writes = writes_from(writes);
+        }
         Effect::Aarch64PointerAuth { .. }
         | Effect::Aarch64LoadTag { .. }
         | Effect::Aarch64Trap { .. }

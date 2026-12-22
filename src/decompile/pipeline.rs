@@ -1948,6 +1948,9 @@ fn native_forked(
         if profile.has_use_types() {
             super::pe_stack_probe::keep_registers(&mut ir, callees);
         }
+        crate::power_ir::rewrite_save_millicode_calls(&mut ir, |address| {
+            callees.power_save_millicode(address)
+        });
     }
     // An ARM32 image that declares the hard-float AAPCS32 passes
     // floating-point arguments in D0-D7 at its calls.

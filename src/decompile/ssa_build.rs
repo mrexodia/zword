@@ -3261,6 +3261,43 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
         // writes the root of its destination (keeping the other word of an
         // S register, so reading it too) or FPSCR.NZCV, then adds to the
         // cumulative flags. `TransferFlags` copies FPSCR.NZCV to APSR.
+        Effect::PowerFloat {
+            operands,
+            destination,
+            cr_field,
+            ..
+        } => {
+            value_reads(operands, &mut reads)?;
+            if let Some(slice) = destination {
+                writes.push(register(&slice.root));
+            }
+            if let Some(field) = cr_field {
+                let base = usize::from((*field & 7) * 4);
+                for bit in 0..4 {
+                    writes.push(register(crate::power_ir::CR_BITS[base + bit]));
+                }
+            }
+        }
+        Effect::PowerVector {
+            operands,
+            destination,
+            writes_memory,
+            cr6,
+            ..
+        } => {
+            value_reads(operands, &mut reads)?;
+            if let Some(slice) = destination {
+                writes.push(register(&slice.root));
+            }
+            if *writes_memory {
+                writes.push(Variable::Memory);
+            }
+            if *cr6 {
+                for bit in 0..4 {
+                    writes.push(register(crate::power_ir::CR_BITS[24 + bit]));
+                }
+            }
+        }
         Effect::Arm32Float {
             op,
             bits,
@@ -6073,7 +6110,9 @@ pub fn integer_return_register(convention: CallConvention) -> Option<&'static st
         CallConvention::Aapcs64 | CallConvention::GoInternalArm64 => Some("x0"),
         CallConvention::MipsO32 => Some("mips_r2"),
         CallConvention::RiscvLp64 => Some("a0"),
-        CallConvention::Ppc64ElfV2 | CallConvention::Ppc64ElfV1 => Some("ppc_r3"),
+        CallConvention::Ppc64ElfV2 | CallConvention::Ppc64ElfV1 | CallConvention::CellPpuIlp32 => {
+            Some("ppc_r3")
+        }
         CallConvention::Ppc32Sysv => Some("ppc32_r3"),
         CallConvention::Sparc32 => Some("sparc32_o0"),
         CallConvention::Sparc64 => Some("sparc_o0"),

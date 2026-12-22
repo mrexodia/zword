@@ -4632,6 +4632,46 @@ impl Printer<'_> {
             if self.source_operand(line, source, bits, reads, args, !first) {
                 first = false;
             }
+        } else if let Effect::Aarch64Divide {
+            destination,
+            bits: bits @ (32 | 64),
+            signed,
+            ..
+        } = effect.as_ref()
+            && destination.root.starts_with("ppc_")
+            && args.len() >= 2
+        {
+            // Render PowerPC `divd`/`divdu`/`divw`/`divwu` as native C division
+            // instead of `__aarch64_divide_bits64__ppc_r3(...)`.
+            let non_mem: Vec<ValueId> = reads
+                .iter()
+                .zip(args.iter())
+                .filter_map(|(&var, &arg)| {
+                    (function.value(arg).class != Class::Mem && !status_only(var)).then_some(arg)
+                })
+                .collect();
+            if non_mem.len() == 2 {
+                let cast = match (*signed, *bits) {
+                    (true, 32) => Some("(int32_t)"),
+                    (true, 64) => Some("(int64_t)"),
+                    (false, 32) => Some("(uint32_t)"),
+                    _ => None,
+                };
+                line.text.push('(');
+                if let Some(c) = cast {
+                    line.text.push_str(c);
+                }
+                self.operand(line, non_mem[0], MULTIPLY + 1);
+                line.text.push(' ');
+                self.token(line, "/", TokenKind::Operator, value.origin, value.basis);
+                line.text.push(' ');
+                if let Some(c) = cast {
+                    line.text.push_str(c);
+                }
+                self.operand(line, non_mem[1], MULTIPLY + 1);
+                line.text.push(')');
+                return;
+            }
         } else if let Effect::Arm32System { op, name, .. } = effect.as_ref()
             && let Some((intrinsic, before, after)) = op.coprocessor_call(name)
             && results.len() <= 1
@@ -4714,6 +4754,10 @@ impl Printer<'_> {
                          {integer_bits}{zero}_frac{fractional_bits}_{round}{suffix}"
                     )
                 }
+                Effect::PowerFloat { op, single, .. } => {
+                    format!("__{}", op.mnemonic(*single))
+                }
+                Effect::PowerVector { op, .. } => format!("__ppc_{op}"),
                 other => format!("__{}{suffix}", label(other)),
             };
             self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
