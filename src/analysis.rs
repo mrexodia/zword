@@ -7415,15 +7415,21 @@ fn verified_dispatch(
                     || warning.starts_with("unresolved indirect call at")
                     || warning.starts_with("unresolved indirect branch at")
                     || warning.starts_with("interrupt or exception at")
+                    || warning.contains("outside the PPU symbol extent")
             }));
     if !acceptable {
         return None;
     }
+    let is_ppu_extent_stop = |address: u64| {
+        let needle = format!("control flow reaches 0x{address:x} outside the PPU symbol extent");
+        graph.warnings.iter().any(|w| w.starts_with(&needle))
+    };
     let is_block_start = |address| {
         graph
             .blocks
             .binary_search_by_key(&address, |block| block.start)
             .is_ok()
+            || is_ppu_extent_stop(address)
     };
     let jump = graph
         .blocks

@@ -2664,9 +2664,29 @@ impl Lifter {
                 if width > bits {
                     return None;
                 }
-                // The quotient on the defined domain; a zero divisor and
-                // the signed overflow pair leave RT undefined (partial),
-                // exactly the domain of `Value::MipsDivide` for words.
+                // DECR-1400A [HW] / Cell PPU: `divw`/`divwu` zero-extend the
+                // 32-bit quotient into bits 0..31 of the 64-bit GPR (`bits: 32`
+                // on `Effect::Aarch64Divide`), and `decompile::eval` refuses to
+                // constant-fold divide-by-zero or signed MIN / -1 on `ppc_*`.
+                if self.variant == Variant::CellPpu {
+                    let operand = |n| {
+                        if width == 32 {
+                            self.read32(n)
+                        } else {
+                            self.read(n)
+                        }
+                    };
+                    return exact(vec![Effect::Aarch64Divide {
+                        destination: slice(self.gpr_root(t), 0, width as u8),
+                        dividend: operand(a),
+                        divisor: Box::new(operand(b)),
+                        bits: width,
+                        signed: !m.ends_with('u'),
+                    }]);
+                }
+                // Generic PowerPC: the quotient on the defined domain; a zero
+                // divisor and the signed overflow pair leave RT undefined
+                // (partial), exactly the domain of `Value::MipsDivide` for words.
                 if width == 32 {
                     return partial(vec![self.write(
                         t,
