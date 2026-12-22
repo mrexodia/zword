@@ -2394,6 +2394,83 @@ pub struct FastCfgBlock {
     pub successors: Successors,
 }
 
+/// Deterministic 64-bit address mixer for [`FastCfgScratch`] hash tables
+/// (never uses `RandomState`, guaranteeing identical iteration order when
+/// combined with explicit sorting).
+#[derive(Default)]
+struct FastAddrHasher(u64);
+
+impl std::hash::Hasher for FastAddrHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = h
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                .wrapping_add(u64::from(b));
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        let mut x = v.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        self.0 = x ^ (x >> 31);
+    }
+}
+
+/// Reusable per-worker scratch workspace for [`analyze_cfg_fast_with_scratch`].
+///
+/// Clearing and reusing one `FastCfgScratch` across all functions in a binary
+/// eliminates per-function `BTreeMap`/`BTreeSet`/`VecDeque` heap churn while
+/// keeping output strictly deterministic.
+#[derive(Default)]
+pub struct FastCfgScratch {
+    work: VecDeque<u64>,
+    leaders: std::collections::HashSet<u64, std::hash::BuildHasherDefault<FastAddrHasher>>,
+    nodes: std::collections::HashMap<
+        u64,
+        (FastCfgInsn, Successors),
+        std::hash::BuildHasherDefault<FastAddrHasher>,
+    >,
+    sorted_addrs: Vec<u64>,
+    call_targets: Vec<u64>,
+}
+
+impl FastCfgScratch {
+    pub fn new() -> Self {
+        Self {
+            work: VecDeque::with_capacity(64),
+            leaders: std::collections::HashSet::with_capacity_and_hasher(
+                64,
+                std::hash::BuildHasherDefault::default(),
+            ),
+            nodes: std::collections::HashMap::with_capacity_and_hasher(
+                256,
+                std::hash::BuildHasherDefault::default(),
+            ),
+            sorted_addrs: Vec::with_capacity(256),
+            call_targets: Vec::with_capacity(32),
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.work.clear();
+        self.leaders.clear();
+        self.nodes.clear();
+        self.sorted_addrs.clear();
+        self.call_targets.clear();
+    }
+}
+
 /// Lean CFG result returned by [`analyze_cfg_fast`].
 #[derive(Debug, Clone)]
 pub struct FastFunctionCfg {
@@ -2409,6 +2486,125 @@ pub struct FastFunctionCfg {
     pub has_noreturn_cut: bool,
     pub has_tail_jump_cut: bool,
     pub has_invalid_insn: bool,
+}
+
+fn fast_flow_to_label(flow: FastFlow) -> &'static str {
+    match flow {
+        FastFlow::Next => "next",
+        FastFlow::Call => "call",
+        FastFlow::IndirectCall => "indirect_call",
+        FastFlow::ConditionalBranch => "conditional_branch",
+        FastFlow::UnconditionalBranch => "branch",
+        FastFlow::IndirectBranch => "indirect_branch",
+        FastFlow::Return => "return",
+        FastFlow::Trap => "trap",
+        FastFlow::Invalid => "invalid",
+    }
+}
+
+/// Builds a textless [`FunctionGraph`] directly from an already-recovered
+/// [`FastFunctionCfg`] without re-running discovery, unwind metadata parsing,
+/// or instruction decoding. Ready to pass straight into [`crate::ir::lift_function`]
+/// or [`crate::ssa::lift_fast_cfg_to_ssa`].
+pub fn function_graph_from_fast_cfg(
+    image: &Image,
+    cfg: &FastFunctionCfg,
+    limits: Limits,
+) -> FunctionGraph {
+    let owned = image.owned_bytes();
+    let mut cached_seg: Option<(u64, u64, u64)> = None;
+    let mut read_insn_bytes = |va: u64, size: usize| -> RecordBytes {
+        if size == 0 {
+            return RecordBytes::default();
+        }
+        if let Some(buf) = owned.as_deref() {
+            if let Some((seg_va, seg_end, seg_off)) = cached_seg
+                && va >= seg_va
+                && va.saturating_add(size as u64) <= seg_end
+            {
+                let off = (seg_off + (va - seg_va)) as usize;
+                if let Some(slice) = buf.get(off..off + size) {
+                    return RecordBytes::new(slice);
+                }
+            }
+            for seg in &image.info.segments {
+                let len = seg.memory_size.min(seg.file_size);
+                if len == 0 {
+                    continue;
+                }
+                let Some(end) = seg.address.checked_add(len) else {
+                    continue;
+                };
+                if va >= seg.address && va < end {
+                    cached_seg = Some((seg.address, end, seg.file_offset));
+                    let off = (seg.file_offset + (va - seg.address)) as usize;
+                    let avail = ((end - va) as usize).min(size);
+                    if let Some(slice) = buf.get(off..off + avail) {
+                        return RecordBytes::new(slice);
+                    }
+                }
+            }
+        }
+        if let Ok(mapped) = image.read_mapped_bytes(va, size) {
+            RecordBytes::new(&mapped.bytes)
+        } else {
+            RecordBytes::default()
+        }
+    };
+
+    let mut blocks = Vec::with_capacity(cfg.blocks.len());
+    for blk in &cfg.blocks {
+        let mut instructions = Vec::with_capacity(blk.instructions.len());
+        let last_idx = blk.instructions.len().saturating_sub(1);
+        for (i, insn) in blk.instructions.iter().enumerate() {
+            let sz = usize::from(insn.size);
+            let bytes = read_insn_bytes(insn.address, sz);
+            let successors = if i == last_idx {
+                blk.successors.clone()
+            } else {
+                let mut s = Successors::new();
+                if let Some(next) = insn.address.checked_add(u64::from(insn.size)) {
+                    s.push(next);
+                }
+                s
+            };
+            instructions.push(InstructionRecord {
+                address: insn.address,
+                size: u32::from(insn.size),
+                bytes,
+                text: String::new(),
+                flow: Flow::from(fast_flow_to_label(insn.flow)),
+                successors,
+                thumb_it: None,
+                jump_table: None,
+                go_call: None,
+                pe_import: None,
+                xbe_kernel_import: None,
+            });
+        }
+        blocks.push(Block {
+            start: blk.start,
+            instructions,
+            successors: blk.successors.clone(),
+        });
+    }
+
+    FunctionGraph {
+        schema_version: 2,
+        stage: "fast_cfg".to_owned(),
+        format: image.info.format.clone(),
+        architecture: image.info.architecture.clone(),
+        arm_mode: cfg.arm_mode,
+        entry: cfg.entry,
+        limits,
+        status: cfg.status,
+        boundary_confidence: cfg.boundary_confidence,
+        instruction_count: cfg.instruction_count,
+        blocks,
+        exception_cleanup: None,
+        call_targets: cfg.call_targets.clone(),
+        warnings: Vec::new(),
+    }
 }
 
 fn fast_flow_from_label(label: &str) -> FastFlow {
@@ -2524,6 +2720,30 @@ pub fn analyze_cfg_fast(
     inferred_arm_mode: Option<ArmMode>,
     known_starts: Option<&BTreeSet<u64>>,
 ) -> Result<FastFunctionCfg> {
+    let mut scratch = FastCfgScratch::default();
+    analyze_cfg_fast_with_scratch(
+        image,
+        entry,
+        limits,
+        x86_cache,
+        inferred_arm_mode,
+        known_starts,
+        &mut scratch,
+    )
+}
+
+/// Same as [`analyze_cfg_fast`], reusing caller-owned heap buffers in `scratch`
+/// across functions to eliminate per-function hash-table/queue allocations and
+/// using a 1-slot segment fast cache for executable byte lookups.
+pub fn analyze_cfg_fast_with_scratch(
+    image: &Image,
+    entry: u64,
+    limits: Limits,
+    x86_cache: Option<&crate::discovery::DecodedX86Cache>,
+    inferred_arm_mode: Option<ArmMode>,
+    known_starts: Option<&BTreeSet<u64>>,
+    scratch: &mut FastCfgScratch,
+) -> Result<FastFunctionCfg> {
     if limits.max_instructions == 0 || limits.max_blocks == 0 {
         bail!("analysis limits must be positive");
     }
@@ -2552,8 +2772,18 @@ pub fn analyze_cfg_fast(
     }
 
     let owned = image.owned_bytes();
-    let locate_exec = |va: u64| -> Option<(usize, usize)> {
+    let mut cached_exec: Option<(u64, u64, u64)> = None;
+    let mut locate_exec = |va: u64| -> Option<(usize, usize)> {
         let bytes = owned.as_deref()?;
+        if let Some((seg_va, seg_end, seg_off)) = cached_exec
+            && va >= seg_va
+            && va < seg_end
+        {
+            let off = usize::try_from(seg_off.checked_add(va - seg_va)?).ok()?;
+            let avail = usize::try_from(seg_end - va).ok()?;
+            let bounded = avail.min(bytes.len().saturating_sub(off));
+            return (bounded > 0).then_some((off, bounded));
+        }
         for seg in &image.info.segments {
             if !seg.executable {
                 continue;
@@ -2564,6 +2794,7 @@ pub fn analyze_cfg_fast(
             }
             let end = seg.address.checked_add(len)?;
             if va >= seg.address && va < end {
+                cached_exec = Some((seg.address, end, seg.file_offset));
                 let off = usize::try_from(seg.file_offset.checked_add(va - seg.address)?).ok()?;
                 let avail = usize::try_from(end - va).ok()?;
                 let bounded = avail.min(bytes.len().saturating_sub(off));
@@ -2573,10 +2804,9 @@ pub fn analyze_cfg_fast(
         None
     };
 
-    let mut work = VecDeque::from([entry]);
-    let mut leaders = BTreeSet::from([entry]);
-    let mut nodes: BTreeMap<u64, (FastCfgInsn, Successors)> = BTreeMap::new();
-    let mut call_targets = BTreeSet::new();
+    scratch.clear();
+    scratch.work.push_back(entry);
+    scratch.leaders.insert(entry);
     let mut partial = false;
     let mut has_indirect_branch = false;
     let mut has_noreturn_cut = false;
@@ -2595,15 +2825,15 @@ pub fn analyze_cfg_fast(
         _ => 0,
     };
 
-    'work: while let Some(start) = work.pop_front() {
-        if nodes.contains_key(&start) {
+    'work: while let Some(start) = scratch.work.pop_front() {
+        if scratch.nodes.contains_key(&start) {
             continue;
         }
         if start != entry && known_starts.is_some_and(|starts| starts.contains(&start)) {
             has_tail_jump_cut = true;
             continue;
         }
-        if leaders.len() > limits.max_blocks {
+        if scratch.leaders.len() > limits.max_blocks {
             partial = true;
             break;
         }
@@ -2615,14 +2845,14 @@ pub fn analyze_cfg_fast(
         let mut cursor = start;
         let mut thumb_it = ThumbItState::default();
         loop {
-            if nodes.contains_key(&cursor) {
+            if scratch.nodes.contains_key(&cursor) {
                 break;
             }
             if cursor != entry && known_starts.is_some_and(|starts| starts.contains(&cursor)) {
                 has_tail_jump_cut = true;
                 break;
             }
-            if nodes.len() >= limits.max_instructions {
+            if scratch.nodes.len() >= limits.max_instructions {
                 partial = true;
                 break 'work;
             }
@@ -2734,7 +2964,7 @@ pub fn analyze_cfg_fast(
                 }
                 FlowControl::Call => {
                     if let Some(target) = direct_target {
-                        call_targets.insert(target);
+                        scratch.call_targets.push(target);
                         if image.is_known_noreturn_entry(target) {
                             has_noreturn_cut = true;
                             stop = true;
@@ -2767,8 +2997,8 @@ pub fn analyze_cfg_fast(
                             && known_starts.is_some_and(|starts| starts.contains(&target))
                         {
                             has_tail_jump_cut = true;
-                        } else if leaders.insert(target) {
-                            work.push_back(target);
+                        } else if scratch.leaders.insert(target) {
+                            scratch.work.push_back(target);
                         }
                     }
                     stop = true;
@@ -2795,13 +3025,13 @@ pub fn analyze_cfg_fast(
                         && known_starts.is_some_and(|starts| starts.contains(&target))
                     {
                         has_tail_jump_cut = true;
-                    } else if leaders.insert(target) {
-                        work.push_back(target);
+                    } else if scratch.leaders.insert(target) {
+                        scratch.work.push_back(target);
                     }
                 }
             }
 
-            nodes.insert(
+            scratch.nodes.insert(
                 cursor,
                 (
                     FastCfgInsn {
@@ -2831,7 +3061,7 @@ pub fn analyze_cfg_fast(
     // case blocks are recovered accurately without paying refinement cost on
     // simple functions or 1-2 instruction import thunks.
     if has_indirect_branch
-        && nodes.len() >= 3
+        && scratch.nodes.len() >= 3
         && image.info.format != "raw_region"
         && let Ok(refined) = analyze_function_no_text(image, entry, limits, isa.arm_mode())
         && refined
@@ -2842,13 +3072,20 @@ pub fn analyze_cfg_fast(
         return Ok(fast_cfg_from_graph(refined, isa, known_starts));
     }
 
-    // Assemble ordered basic blocks from `nodes` and `leaders`.
-    let mut blocks: Vec<FastCfgBlock> = Vec::new();
+    // Assemble deterministically ordered basic blocks from `scratch.nodes`.
+    scratch.sorted_addrs.extend(scratch.nodes.keys().copied());
+    scratch.sorted_addrs.sort_unstable();
+    let mut blocks: Vec<FastCfgBlock> = Vec::with_capacity(scratch.leaders.len().max(1));
     let mut prev_end: Option<u64> = None;
     let mut prev_falls = false;
-    for (addr, (insn, succs)) in nodes {
-        let new_block =
-            blocks.is_empty() || leaders.contains(&addr) || !prev_falls || prev_end != Some(addr);
+    for &addr in &scratch.sorted_addrs {
+        let Some((insn, succs)) = scratch.nodes.remove(&addr) else {
+            continue;
+        };
+        let new_block = blocks.is_empty()
+            || scratch.leaders.contains(&addr)
+            || !prev_falls
+            || prev_end != Some(addr);
         if new_block {
             blocks.push(FastCfgBlock {
                 start: addr,
@@ -2866,6 +3103,8 @@ pub fn analyze_cfg_fast(
         block.successors = succs;
     }
 
+    scratch.call_targets.sort_unstable();
+    scratch.call_targets.dedup();
     let instruction_count = blocks.iter().map(|b| b.instructions.len()).sum();
     Ok(FastFunctionCfg {
         entry,
@@ -2878,7 +3117,7 @@ pub fn analyze_cfg_fast(
         boundary_confidence: BoundaryConfidence::Unknown,
         instruction_count,
         blocks,
-        call_targets: call_targets.into_iter().collect(),
+        call_targets: scratch.call_targets.clone(),
         resolved_jump_tables: 0,
         has_indirect_branch,
         has_noreturn_cut,

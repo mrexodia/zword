@@ -4291,14 +4291,35 @@ impl Traversal<'_> {
                                     .and_then(|next| next.checked_add_signed(i64::from(rel)))
                                     .is_some_and(|target| self.is_code_address(target))
                             };
-                        // In addition to classic frame-pointer prologues (`push ebp; mov ebp, esp`),
-                        // catch GCC/Clang `-O2 -fomit-frame-pointer` callee-saved prologues at
-                        // 16-byte boundaries (`push ebp; push edi; push esi` or `push edi; push esi; push ebx`).
-                        let omit_fp_prologue = address.is_multiple_of(16)
-                            && (suffix.starts_with(&[0x55, 0x57, 0x56])
-                                || suffix.starts_with(&[0x57, 0x56, 0x53])
-                                || suffix.starts_with(&[0x53, 0x83, 0xec])
-                                || suffix.starts_with(&[0x56, 0x53, 0x83, 0xec]));
+                        // Delphi / Borland x86-32 register calling convention prologues
+                        // (`push ebx; push esi; push edi; mov ebx, eax`, `push ebx; push esi; mov ebx, eax`,
+                        // `push ebx; push esi; push edi; add esp, -imm8`, and `sub esp, imm8; push ebx; push esi`).
+                        let delphi_borland_prologue = (pe_padding || address.is_multiple_of(4))
+                            && (suffix.starts_with(&[0x53, 0x56, 0x57, 0x8b, 0xd8])
+                                || suffix.starts_with(&[0x53, 0x56, 0x8b, 0xd8])
+                                || suffix.starts_with(&[0x53, 0x56, 0x57, 0x83, 0xc4])
+                                || (pe_padding
+                                    && suffix.len() >= 5
+                                    && suffix[0] == 0x83
+                                    && suffix[1] == 0xec
+                                    && suffix[3] == 0x53
+                                    && suffix[4] == 0x56));
+                        // MSVC / MinGW frameless x86-32 prologues at padding/16-byte boundaries:
+                        // `__thiscall` (`push esi; mov esi, ecx`), `push ecx; push ebx; push esi`,
+                        // `sub esp, imm8; push esi; mov esi, ecx`, and `-O2 -fomit-frame-pointer`
+                        // callee-saved chains.
+                        let msvc_mingw_frameless = (pe_padding
+                            && (suffix.starts_with(&[0x56, 0x8b, 0xf1])
+                                || suffix.starts_with(&[0x51, 0x53, 0x56])
+                                || (suffix.len() >= 6
+                                    && suffix[0] == 0x83
+                                    && suffix[1] == 0xec
+                                    && suffix[3..6] == [0x56, 0x8b, 0xf1])))
+                            || (address.is_multiple_of(16)
+                                && (suffix.starts_with(&[0x55, 0x57, 0x56])
+                                    || suffix.starts_with(&[0x57, 0x56, 0x53])
+                                    || suffix.starts_with(&[0x53, 0x83, 0xec])
+                                    || suffix.starts_with(&[0x56, 0x53, 0x83, 0xec])));
                         (
                             suffix.starts_with(&[0xf3, 0x0f, 0x1e, 0xfb]),
                             msvc_hotpatch,
@@ -4306,14 +4327,29 @@ impl Traversal<'_> {
                                 || suffix.starts_with(&[0x55, 0x8b, 0xec])
                                 || msvc_frameless_hotpatch
                                 || msvc_seh_prolog
-                                || omit_fp_prologue,
+                                || delphi_borland_prologue
+                                || msvc_mingw_frameless,
                         )
                     } else {
+                        // On x86-64 PE dumps whose `.pdata` unwind table is absent
+                        // (`!self.unwind_row_interiors`), recover standard MSVC/MinGW
+                        // frameless x64 prologues at padding boundaries (`mov [rsp+8], rbx`,
+                        // `push rbx; sub rsp, imm8`, `sub rsp, imm8`).
+                        let x64_no_pdata_prologue = !self.unwind_row_interiors
+                            && pe_padding
+                            && address.is_multiple_of(16)
+                            && (suffix.starts_with(&[0x48, 0x89, 0x5c, 0x24])
+                                || suffix.starts_with(&[0x40, 0x53, 0x48, 0x83, 0xec])
+                                || (suffix.len() >= 4
+                                    && suffix[0..3] == [0x48, 0x83, 0xec]
+                                    && suffix[3] >= 0x20
+                                    && suffix[3] % 8 == 0));
                         (
                             suffix.starts_with(&[0xf3, 0x0f, 0x1e, 0xfa]),
                             false,
                             suffix.starts_with(&[0x55, 0x48, 0x89, 0xe5])
-                                || suffix.starts_with(&[0x55, 0x48, 0x8b, 0xec]),
+                                || suffix.starts_with(&[0x55, 0x48, 0x8b, 0xec])
+                                || x64_no_pdata_prologue,
                         )
                     };
                     if endbr {

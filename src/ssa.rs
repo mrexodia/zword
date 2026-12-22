@@ -198,6 +198,55 @@ pub fn lift_function_to_ssa(
     })
 }
 
+/// Lifts an already-recovered [`crate::analysis::FastFunctionCfg`] directly to
+/// normalized IR + SSA without re-running CFG discovery or disassembly.
+pub fn lift_fast_cfg_to_ssa(
+    image: &crate::image::Image,
+    cfg: &crate::analysis::FastFunctionCfg,
+    limits: crate::analysis::Limits,
+) -> FastSsaResult {
+    let graph = crate::analysis::function_graph_from_fast_cfg(image, cfg, limits);
+    let ir = crate::ir::lift_function_for_profile(&graph, crate::decompile::profile::current());
+    let ir_exact_count = ir.exact_count;
+    let ir_partial_count = ir.partial_count;
+    let ir_opaque_count = ir.opaque_count;
+    let ssa = build_ssa(&ir);
+    let status = ssa.status;
+    FastSsaResult {
+        entry: cfg.entry,
+        status,
+        ir_exact_count,
+        ir_partial_count,
+        ir_opaque_count,
+        ir,
+        ssa,
+    }
+}
+
+/// Fast batch-friendly SSA lifter: recovers the CFG via
+/// [`crate::analysis::analyze_cfg_fast_with_scratch`] (reusing `scratch`,
+/// optional `x86_cache`, and `known_starts`) and lifts directly to IR + SSA
+/// without paying full unwind/Go/cleanup re-analysis per function.
+pub fn lift_function_to_ssa_fast(
+    image: &crate::image::Image,
+    entry: u64,
+    limits: crate::analysis::Limits,
+    x86_cache: Option<&crate::discovery::DecodedX86Cache>,
+    known_starts: Option<&std::collections::BTreeSet<u64>>,
+    scratch: &mut crate::analysis::FastCfgScratch,
+) -> anyhow::Result<FastSsaResult> {
+    let cfg = crate::analysis::analyze_cfg_fast_with_scratch(
+        image,
+        entry,
+        limits,
+        x86_cache,
+        None,
+        known_starts,
+        scratch,
+    )?;
+    Ok(lift_fast_cfg_to_ssa(image, &cfg, limits))
+}
+
 pub fn build_ssa(ir: &FunctionIr) -> FunctionSsa {
     let mut result = FunctionSsa {
         schema_version: SSA_SCHEMA_VERSION,

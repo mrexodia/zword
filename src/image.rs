@@ -10969,19 +10969,34 @@ fn parse_object_info<'data, R: ReadRef<'data>>(
     length: u64,
     open_warnings: &mut Vec<String>,
 ) -> Result<(ImageInfo, BTreeSet<usize>)> {
-    let i386 = object.architecture() == object::Architecture::I386;
-    if i386 && matches!(object, object::File::Pe64(_)) {
-        bail!("i386 PE requires a PE32 optional header");
+    let is_pe = matches!(object, object::File::Pe32(_) | object::File::Pe64(_));
+    let i386_pe64_spoof = object.architecture() == object::Architecture::I386
+        && matches!(object, object::File::Pe64(_));
+    if i386_pe64_spoof {
+        open_warnings.push(
+            "COFF Machine=I386 conflicts with PE32+ optional header; treating as x86_64".to_owned(),
+        );
     }
+    let i386 = object.architecture() == object::Architecture::I386 && !i386_pe64_spoof;
     let mut segments = Vec::new();
     for segment in object.segments() {
-        let (file_offset, file_size) = segment.file_range();
+        let (file_offset, mut file_size) = segment.file_range();
         if file_size != 0
             && file_offset
                 .checked_add(file_size)
                 .is_none_or(|end| end > length)
         {
-            bail!("image segment extends beyond the file");
+            if is_pe {
+                // Windows PE loader zero-pads truncated section raw tails on load.
+                let clamped = length.saturating_sub(file_offset);
+                open_warnings.push(format!(
+                    "clamped truncated PE section '{}' raw size from 0x{file_size:x} to 0x{clamped:x}",
+                    segment.name().ok().flatten().unwrap_or("<unnamed>")
+                ));
+                file_size = clamped;
+            } else {
+                bail!("image segment extends beyond the file");
+            }
         }
         let flags = segment.flags();
         if i386
@@ -11030,7 +11045,7 @@ fn parse_object_info<'data, R: ReadRef<'data>>(
         .enumerate()
         .filter_map(|(index, (_, high_vm))| high_vm.then_some(index))
         .collect();
-    let segments: Vec<_> = segments.into_iter().map(|(segment, _)| segment).collect();
+    let mut segments: Vec<_> = segments.into_iter().map(|(segment, _)| segment).collect();
     let cli_entry = pe::IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR;
     let cli_directory = match object {
         object::File::Pe32(file) => file.data_directory(cli_entry),
@@ -11098,10 +11113,50 @@ fn parse_object_info<'data, R: ReadRef<'data>>(
         }
         _ => None,
     };
+    // Packed/dumped PEs sometimes strip `IMAGE_SCN_MEM_EXECUTE` from their
+    // code/entry section. If no PE segment is marked executable, recover the
+    // entry-point section (or `.text`/`CODE`) as executable with a warning.
+    if is_pe && !segments.is_empty() && !segments.iter().any(|s| s.executable) {
+        let mut recovered = false;
+        if let Some(ep) = entry {
+            for seg in &mut segments {
+                if seg.memory_size > 0
+                    && ep >= seg.address
+                    && ep < seg.address.saturating_add(seg.memory_size)
+                {
+                    seg.executable = true;
+                    recovered = true;
+                    open_warnings.push(format!(
+                        "PE has no executable sections; marking entry section '{}' executable",
+                        seg.name.as_deref().unwrap_or("<unnamed>")
+                    ));
+                    break;
+                }
+            }
+        }
+        if !recovered {
+            for seg in &mut segments {
+                if seg.memory_size > 0
+                    && seg
+                        .name
+                        .as_deref()
+                        .is_some_and(|n| matches!(n, ".text" | "CODE" | ".code" | "UPX0" | "UPX1"))
+                {
+                    seg.executable = true;
+                    open_warnings.push(format!(
+                        "PE has no executable sections; marking '{}' executable",
+                        seg.name.as_deref().unwrap_or("<unnamed>")
+                    ));
+                }
+            }
+        }
+    }
     let mut info = ImageInfo {
         format: format!("{:?}", object.format()).to_lowercase(),
         architecture: if object.sub_architecture() == Some(SubArchitecture::Arm64EC) {
             "arm64ec".to_owned()
+        } else if i386_pe64_spoof {
+            "x86_64".to_owned()
         } else {
             format!("{:?}", object.architecture()).to_lowercase()
         },
