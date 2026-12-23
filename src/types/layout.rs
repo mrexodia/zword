@@ -838,6 +838,7 @@ pub fn member_at_checked(
         size,
         abi,
         r: resolver,
+        active_arms: None,
         steps: MAX_MEMBER_STEPS,
         defs: HashMap::new(),
         failed: HashSet::new(),
@@ -849,6 +850,114 @@ pub fn member_at_checked(
         None if search.steps == 0 => Err(MemberLookupCut),
         None => Ok(None),
     }
+}
+
+/// [`member_at_checked`] constrained to specific active union arms
+/// (`union_def_name -> arm_field_name`). When `size == 0`, returns the member
+/// starting at `offset` (returning arrays directly rather than indexing `[0]`).
+pub fn member_at_with_arms(
+    def: &TypeDef,
+    offset: u64,
+    size: u64,
+    abi: &Abi,
+    resolver: &dyn Resolver,
+    active_arms: &HashMap<String, String>,
+) -> Result<Option<(Vec<PathStep>, Ty)>, MemberLookupCut> {
+    let mut search = Search {
+        size,
+        abi,
+        r: resolver,
+        active_arms: (!active_arms.is_empty()).then_some(active_arms),
+        steps: MAX_MEMBER_STEPS,
+        defs: HashMap::new(),
+        failed: HashSet::new(),
+        depth_cut: false,
+    };
+    let mut path = Vec::new();
+    match search.in_def(def, offset, 0, &mut path) {
+        Some(ty) => Ok(Some((path, ty))),
+        None if search.steps == 0 => Err(MemberLookupCut),
+        None => Ok(None),
+    }
+}
+
+/// Finds the deepest member in `def` (following `active_arms` on unions) whose
+/// byte span contains `[offset, offset + size)`. Returns the path to that
+/// member, its type, and the byte offset inside it. Useful when a compiler
+/// emits a widened access (e.g. `uint64_t` store) into a `char[N]` array field.
+pub fn member_containing_with_arms(
+    def: &TypeDef,
+    offset: u64,
+    size: u64,
+    abi: &Abi,
+    resolver: &dyn Resolver,
+    active_arms: &HashMap<String, String>,
+) -> Option<(Vec<PathStep>, Ty, u64)> {
+    if size == 0 {
+        return None;
+    }
+    let mut path = Vec::new();
+    let mut cur_def = def.clone();
+    let mut rem = offset;
+    for _ in 0..=MAX_RESOLVE_DEPTH {
+        if cur_def.declaration_only || !matches!(cur_def.kind, DefKind::Struct | DefKind::Union) {
+            return None;
+        }
+        let selected_arm = (cur_def.kind == DefKind::Union)
+            .then(|| active_arms.get(&cur_def.name).map(String::as_str))
+            .flatten();
+        if cur_def.kind == DefKind::Union && selected_arm.is_none() && cur_def.fields.len() > 1 {
+            return None;
+        }
+        let field = cur_def.fields.iter().find(|f| {
+            if let Some(arm) = selected_arm
+                && f.name != arm
+            {
+                return false;
+            }
+            if f.bits.is_some() || rem < f.offset {
+                return false;
+            }
+            let Some((fs, _)) = size_align(&f.ty, abi, resolver) else {
+                return false;
+            };
+            let rel = rem - f.offset;
+            rel.checked_add(size).is_some_and(|end| end <= fs)
+        })?;
+        if !field.name.is_empty() {
+            path.push(PathStep::Field(field.name.clone()));
+        }
+        rem -= field.offset;
+        // Resolve typedefs/qualifiers on `field.ty`.
+        let mut fty = field.ty.clone();
+        for _ in 0..=MAX_RESOLVE_DEPTH {
+            match fty {
+                Ty::Qualified { ty, .. } => fty = *ty,
+                Ty::Named {
+                    kind: DefKind::Typedef,
+                    ref name,
+                } => {
+                    let Some(t) = resolver
+                        .lookup(DefKind::Typedef, name)
+                        .and_then(|d| d.target)
+                    else {
+                        break;
+                    };
+                    fty = t;
+                }
+                _ => break,
+            }
+        }
+        if let Ty::Named { kind, ref name } = fty
+            && matches!(kind, DefKind::Struct | DefKind::Union)
+            && let Some(next_def) = resolver.lookup(kind, name).filter(|d| !d.declaration_only)
+        {
+            cur_def = next_def;
+            continue;
+        }
+        return (!path.is_empty()).then_some((path, fty, rem));
+    }
+    None
 }
 
 /// State of one [`member_at_checked`] lookup.
@@ -865,6 +974,8 @@ struct Search<'a> {
     size: u64,
     abi: &'a Abi,
     r: &'a dyn Resolver,
+    /// Optional active arm per union definition name (`union_name -> field_name`).
+    active_arms: Option<&'a HashMap<String, String>>,
     /// Members left to look at (`MAX_MEMBER_STEPS`).
     steps: u32,
     defs: HashMap<(DefKind, String), Option<Rc<TypeDef>>>,
@@ -888,7 +999,18 @@ impl Search<'_> {
         if def.declaration_only || !matches!(def.kind, DefKind::Struct | DefKind::Union) {
             return None;
         }
+        let selected_arm = (def.kind == DefKind::Union)
+            .then(|| {
+                self.active_arms
+                    .and_then(|arms| arms.get(&def.name).map(String::as_str))
+            })
+            .flatten();
         for f in &def.fields {
+            if let Some(arm) = selected_arm
+                && f.name != arm
+            {
+                continue;
+            }
             if self.steps == 0 {
                 return None;
             }
@@ -978,6 +1100,9 @@ impl Search<'_> {
             && let Some((es, _)) = size_align(&of, self.abi, self.r)
             && es > 0
         {
+            if self.size == 0 && rel == 0 {
+                return Some(ty.clone());
+            }
             let idx = rel / es;
             if count.is_none_or(|c| idx < c) {
                 path.push(PathStep::Index(idx));
@@ -989,7 +1114,7 @@ impl Search<'_> {
         }
         if rel == 0
             && let Some((ts, _)) = size_align(ty, self.abi, self.r)
-            && ts == self.size
+            && (ts == self.size || (self.size == 0 && ts > 0))
         {
             return Some(ty.clone());
         }

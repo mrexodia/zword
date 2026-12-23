@@ -496,6 +496,20 @@ struct Context<'a> {
     /// shows (every parameter of the prototype when the counts agree, the
     /// ones it covers when they do not).
     header_registers: std::collections::BTreeSet<String>,
+    /// Line index currently being rewritten inside `apply_inner`.
+    current_line: usize,
+    /// Enclosing `{ ... }` scope-block stack for each line of the function.
+    line_scopes: Vec<Vec<usize>>,
+    /// Active union arms inferred per `(slot_start_offset, scope_block_id)`.
+    slot_union_arms: HashMap<(i64, usize), HashMap<String, String>>,
+    /// Active union arms inferred per `(var_ident, scope_block_id)`.
+    var_union_arms: HashMap<(String, usize), HashMap<String, String>>,
+    /// Per-line active union arm overrides when one block sequentially writes
+    /// distinct tags to the same stack slot.
+    slot_line_arms: HashMap<(i64, usize), HashMap<String, String>>,
+    /// Per-line active union arm overrides (e.g. `switch` `case` arms or
+    /// sequential tag writes to a variable).
+    var_line_arms: HashMap<(String, usize), HashMap<String, String>>,
     /// Why the rewritten header shows the prototype only in part (its
     /// parameter count differs from the code's).
     header_partial: Option<String>,
@@ -1779,6 +1793,12 @@ fn apply_inner(
         signature_withheld: false,
         declared_vars: std::collections::BTreeSet::new(),
         header_registers: std::collections::BTreeSet::new(),
+        current_line: 0,
+        line_scopes: Vec::new(),
+        slot_union_arms: HashMap::new(),
+        var_union_arms: HashMap::new(),
+        slot_line_arms: HashMap::new(),
+        var_line_arms: HashMap::new(),
         header_partial: None,
         fields_kept: Vec::new(),
         fields_kept_count: 0,
@@ -1823,6 +1843,7 @@ fn apply_inner(
     context.signature_withheld = withheld_signature.is_some() || arm_reason.is_some();
     if whole_function {
         context.infer_call_slots_and_returns(lines);
+        context.infer_active_union_arms(lines);
     }
     // How the stored text declares each name; a typed pointer's steps are
     // only rescaled when the text treated it as a byte address.
@@ -1857,6 +1878,7 @@ fn apply_inner(
     let mut edits = Vec::with_capacity(lines.len());
     let mut header_done = false;
     for (index, line) in lines.iter().enumerate() {
+        context.current_line = index;
         let planned_line = &planned[index];
         let mut line_edits = Vec::new();
         if !header_done
@@ -3169,6 +3191,7 @@ impl Context<'_> {
                     && let Some(value) = self.eval(&node, 0)
                     && value.rewritten
                 {
+                    let value_ty = value.ty;
                     edits.push(LineEdit {
                         start,
                         end,
@@ -3177,6 +3200,12 @@ impl Context<'_> {
                         was: text[start..end].to_owned(),
                     });
                     covered = end;
+                    if let Some(ty) = value_ty
+                        && let Some(enum_edit) = self.enum_rhs_literal_edit(text, end, &ty, planned)
+                    {
+                        covered = enum_edit.end;
+                        edits.push(enum_edit);
+                    }
                 }
                 continue;
             }
@@ -3317,7 +3346,8 @@ impl Context<'_> {
         } else {
             shown
         };
-        let (member, _) = self.member(&base_text, &pointee, offset, size)?;
+        let active = self.active_arms_for_var(ident);
+        let (member, _) = self.member_with_arms(&base_text, &pointee, offset, size, &active)?;
         self.note_used(ident);
         Some(LineEdit {
             start,
@@ -3649,13 +3679,14 @@ impl Context<'_> {
         u64::try_from(offset).ok()?;
         let element = self.size_of(pointee).filter(|size| *size > 0)?;
         let def = self.aggregate(pointee)?;
-        self.member_in(base, pointee, &def, element, offset, size)
+        self.member_in(None, base, pointee, &def, element, offset, size)
     }
 
     /// [`Context::field_member`] with the aggregate and its size already
     /// resolved (a plan resolves them once for every use).
     fn member_in(
         &mut self,
+        ident: Option<&str>,
         base: &str,
         pointee: &Ty,
         def: &TypeDef,
@@ -3666,17 +3697,46 @@ impl Context<'_> {
         let offset = u64::try_from(offset).ok()?;
         let index = offset / element;
         let within = offset % element;
-        let (path, ty) = self.member_lookup(def, within, size)?;
-        if path.is_empty() {
-            return None;
-        }
+        let active = ident
+            .map(|id| self.active_arms_for_var(id))
+            .unwrap_or_default();
         self.note_type(pointee);
         let base = if index > 0 {
             format!("{base}[{index}]")
         } else {
             base.to_owned()
         };
-        Some((path_text(&base, &path, index == 0), ty))
+        if let Some((path, ty)) = self.member_lookup_with_arms(def, within, size, &active) {
+            if path.is_empty() {
+                return None;
+            }
+            if self
+                .ambiguous_union_prefix(pointee, within, size, &path, &active)
+                .is_some()
+            {
+                return None;
+            }
+            return Some((path_text(&base, &path, index == 0), ty));
+        }
+        if !active.is_empty()
+            && let Some((path, field_ty, byte_rem)) = layout::member_containing_with_arms(
+                def,
+                within,
+                size,
+                &self.abi,
+                &self.resolvers,
+                &active,
+            )
+        {
+            let expr = format_widened_member_access(
+                &path_text(&base, &path, index == 0),
+                matches!(self.strip(&field_ty), Ty::Array { .. }),
+                size,
+                byte_rem,
+            )?;
+            return Some((expr, field_ty));
+        }
+        None
     }
 
     /// The address of the member that starts at `offset`, as `&p->field`:
@@ -3692,7 +3752,7 @@ impl Context<'_> {
         offset: i64,
         size: u64,
     ) -> Option<String> {
-        if let Some((member, _)) = self.member_in(base, pointee, def, element, offset, size) {
+        if let Some((member, _)) = self.member_in(None, base, pointee, def, element, offset, size) {
             return Some(format!("&{member}"));
         }
         let offset = u64::try_from(offset).ok()?;
@@ -3944,10 +4004,11 @@ impl Context<'_> {
             let mut kept: Vec<(usize, usize, usize, bool, String, String)> = Vec::new();
             let field = |this: &mut Self, offset: Option<i64>, size: u64| -> Option<String> {
                 let (pointee, def, element) = layout.as_ref()?;
-                this.member_in(&shown, pointee, def, *element, offset?, size)
+                this.member_in(Some(ident), &shown, pointee, def, *element, offset?, size)
                     .map(|(member, _)| member)
             };
             for &(line_index, index) in occurrences {
+                self.current_line = line_index;
                 let line = &lines[line_index];
                 let text = line.text.as_str();
                 let tokens = &sorted[line_index];
@@ -4758,8 +4819,16 @@ impl Context<'_> {
         layout::size_align(ty, &self.abi, &self.resolvers).map(|(size, _)| size)
     }
 
-    /// `base` points to `pointee`: the member at `offset` of `size` bytes.
-    fn member(&mut self, base: &str, pointee: &Ty, offset: i64, size: u64) -> Option<(String, Ty)> {
+    /// `base` points to `pointee`: the member at `offset` of `size` bytes,
+    /// using any inferred active union arms (`union_def_name -> arm_name`).
+    fn member_with_arms(
+        &mut self,
+        base: &str,
+        pointee: &Ty,
+        offset: i64,
+        size: u64,
+        active: &HashMap<String, String>,
+    ) -> Option<(String, Ty)> {
         let offset = u64::try_from(offset).ok()?;
         let element = self.size_of(pointee).filter(|size| *size > 0)?;
         let index = offset / element;
@@ -4771,16 +4840,42 @@ impl Context<'_> {
             base.to_owned()
         };
         if let Some(def) = self.aggregate(pointee) {
-            let (path, ty) = self.member_lookup(&def, within, size)?;
-            if path.is_empty() {
-                return (within == 0 && element == size).then(|| {
-                    (
-                        if index > 0 { base } else { format!("*{base}") },
-                        pointee.clone(),
-                    )
-                });
+            if let Some((path, ty)) = self.member_lookup_with_arms(&def, within, size, active) {
+                if path.is_empty() {
+                    return (within == 0 && element == size).then(|| {
+                        (
+                            if index > 0 { base } else { format!("*{base}") },
+                            pointee.clone(),
+                        )
+                    });
+                }
+                if self
+                    .ambiguous_union_prefix(pointee, within, size, &path, active)
+                    .is_some()
+                {
+                    return None;
+                }
+                return Some((path_text(&base, &path, index == 0), ty));
             }
-            return Some((path_text(&base, &path, index == 0), ty));
+            if !active.is_empty()
+                && let Some((path, field_ty, byte_rem)) = layout::member_containing_with_arms(
+                    &def,
+                    within,
+                    size,
+                    &self.abi,
+                    &self.resolvers,
+                    active,
+                )
+            {
+                let expr = format_widened_member_access(
+                    &path_text(&base, &path, index == 0),
+                    matches!(self.strip(&field_ty), Ty::Array { .. }),
+                    size,
+                    byte_rem,
+                )?;
+                return Some((expr, field_ty));
+            }
+            return None;
         }
         (within == 0 && element == size).then(|| {
             (
@@ -4838,6 +4933,22 @@ impl Context<'_> {
         size: u64,
     ) -> Option<(Vec<layout::PathStep>, Ty)> {
         match layout::member_at_checked(def, offset, size, &self.abi, &self.resolvers) {
+            Ok(found) => found,
+            Err(layout::MemberLookupCut) => {
+                self.member_lookups_cut += 1;
+                None
+            }
+        }
+    }
+
+    fn member_lookup_with_arms(
+        &mut self,
+        def: &TypeDef,
+        offset: u64,
+        size: u64,
+        active: &HashMap<String, String>,
+    ) -> Option<(Vec<layout::PathStep>, Ty)> {
+        match layout::member_at_with_arms(def, offset, size, &self.abi, &self.resolvers, active) {
             Ok(found) => found,
             Err(layout::MemberLookupCut) => {
                 self.member_lookups_cut += 1;
@@ -4957,6 +5068,55 @@ impl Context<'_> {
         })
     }
 
+    /// Active union arms for stack slot `start` on `self.current_line`.
+    fn active_arms_for_slot(&self, start: i64) -> HashMap<String, String> {
+        if self.slot_union_arms.is_empty() && self.slot_line_arms.is_empty() {
+            return HashMap::new();
+        }
+        let mut out = HashMap::new();
+        if let Some(scopes) = self.line_scopes.get(self.current_line) {
+            for &block_id in scopes {
+                if let Some(arms) = self.slot_union_arms.get(&(start, block_id)) {
+                    for (k, v) in arms {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        if let Some(arms) = self.slot_line_arms.get(&(start, self.current_line)) {
+            for (k, v) in arms {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        out
+    }
+
+    /// Active union arms for pointer variable `ident` on `self.current_line`.
+    fn active_arms_for_var(&self, ident: &str) -> HashMap<String, String> {
+        if self.var_union_arms.is_empty() && self.var_line_arms.is_empty() {
+            return HashMap::new();
+        }
+        let mut out = HashMap::new();
+        if let Some(scopes) = self.line_scopes.get(self.current_line) {
+            for &block_id in scopes {
+                if let Some(arms) = self.var_union_arms.get(&(ident.to_owned(), block_id)) {
+                    for (k, v) in arms {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        if let Some(arms) = self
+            .var_line_arms
+            .get(&(ident.to_owned(), self.current_line))
+        {
+            for (k, v) in arms {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        out
+    }
+
     /// Resolves an access of `size` bytes at `offset` inside a struct, union,
     /// or nested aggregate stack slot (`self.slots`).
     fn struct_slot_member(&mut self, offset: i64, size: u64) -> Option<(Var, String, Ty)> {
@@ -4979,43 +5139,70 @@ impl Context<'_> {
             offset: 0,
             bits: None,
         });
-        let (path, ty) = self.member_lookup(&wrapper, rel, size)?;
-        if path.is_empty() {
-            return None;
+        let active = self.active_arms_for_slot(start);
+        if let Some((path, ty)) = self.member_lookup_with_arms(&wrapper, rel, size, &active) {
+            if path.is_empty() {
+                return None;
+            }
+            if let Some((prefix, rem)) =
+                self.ambiguous_union_prefix(&var.ty, rel, size, &path, &active)
+            {
+                let base = if prefix.is_empty() {
+                    name
+                } else {
+                    path_text(&name, &prefix, false)
+                };
+                let cast = match size {
+                    1 => "uint8_t",
+                    2 => "uint16_t",
+                    4 => "uint32_t",
+                    8 => "uint64_t",
+                    _ => return None,
+                };
+                let expr = if rem == 0 {
+                    format!("*({cast}*)&{base}")
+                } else {
+                    format!("*({cast}*)((char*)&{base} + 0x{rem:x})")
+                };
+                return Some((var, expr, ty));
+            }
+            return Some((var, path_text(&name, &path, false), ty));
         }
-        if let Some((prefix, rem)) = self.ambiguous_union_prefix(&var.ty, rel, size, &path) {
-            let base = if prefix.is_empty() {
-                name
-            } else {
-                path_text(&name, &prefix, false)
-            };
-            let cast = match size {
-                1 => "uint8_t",
-                2 => "uint16_t",
-                4 => "uint32_t",
-                8 => "uint64_t",
-                _ => return None,
-            };
-            let expr = if rem == 0 {
-                format!("*({cast}*)&{base}")
-            } else {
-                format!("*({cast}*)((char*)&{base} + 0x{rem:x})")
-            };
-            return Some((var, expr, ty));
+        // Fallback when an active tagged-union arm is known and the compiler
+        // emitted a widened load/store (e.g. `uint64_t` into `char[32]`).
+        if !active.is_empty()
+            && let Some((path, field_ty, byte_rem)) = layout::member_containing_with_arms(
+                &wrapper,
+                rel,
+                size,
+                &self.abi,
+                &self.resolvers,
+                &active,
+            )
+        {
+            let expr = format_widened_member_access(
+                &path_text(&name, &path, false),
+                matches!(self.strip(&field_ty), Ty::Array { .. }),
+                size,
+                byte_rem,
+            )?;
+            return Some((var, expr, field_ty));
         }
-        Some((var, path_text(&name, &path, false), ty))
+        None
     }
 
     /// Checks whether `path` inside `root_ty` descends into an ambiguous union
-    /// (a union where at least two distinct arms match `(rem_offset, size)`).
-    /// When ambiguous, returns `Some((prefix_before_union_arm, rem_offset))` so
-    /// callers do not fabricate an arbitrary wrong union arm name.
+    /// (a union not pinned in `active` where at least two distinct arms match
+    /// `(rem_offset, size)`). When ambiguous, returns
+    /// `Some((prefix_before_union_arm, rem_offset))` so callers do not
+    /// fabricate an arbitrary wrong union arm name.
     fn ambiguous_union_prefix(
         &mut self,
         root_ty: &Ty,
         mut rem: u64,
         size: u64,
         path: &[layout::PathStep],
+        active: &HashMap<String, String>,
     ) -> Option<(Vec<layout::PathStep>, u64)> {
         let mut cur = self.strip(root_ty);
         for (idx, step) in path.iter().enumerate() {
@@ -5029,7 +5216,8 @@ impl Context<'_> {
                         return None;
                     };
                     let def = self.resolvers.lookup(kind, &name)?;
-                    if kind == DefKind::Union && def.fields.len() > 1 {
+                    if kind == DefKind::Union && def.fields.len() > 1 && !active.contains_key(&name)
+                    {
                         let mut matching_arms = 0usize;
                         for arm in &def.fields {
                             if arm.bits.is_some() || rem < arm.offset {
@@ -5094,11 +5282,411 @@ impl Context<'_> {
             offset: 0,
             bits: None,
         });
-        let (path, ty) = self.member_lookup(&wrapper, rel, 0)?;
+        let active = self.active_arms_for_slot(start);
+        let (path, ty) = self.member_lookup_with_arms(&wrapper, rel, 0, &active)?;
         if path.is_empty() {
             return None;
         }
+        if self
+            .ambiguous_union_prefix(&var.ty, rel, 0, &path, &active)
+            .is_some()
+        {
+            return None;
+        }
         Some((var, path_text(&name, &path, false), ty))
+    }
+
+    /// When a rewritten expression has an `enum` type and is immediately
+    /// assigned or compared against an integer literal (`= 0x1d7;`,
+    /// `== 471`), substitutes the unique matching DWARF enumerator name.
+    fn enum_rhs_literal_edit(
+        &mut self,
+        text: &str,
+        expr_end: usize,
+        ty: &Ty,
+        planned: &[LineEdit],
+    ) -> Option<LineEdit> {
+        let Ty::Named {
+            kind: DefKind::Enum,
+            name: enum_name,
+        } = self.strip(ty)
+        else {
+            return None;
+        };
+        let rest = text.get(expr_end..)?;
+        let ws1 = rest.len() - rest.trim_start().len();
+        let after_ws1 = &rest[ws1..];
+        let op_len = if after_ws1.starts_with("==") || after_ws1.starts_with("!=") {
+            2
+        } else if after_ws1.starts_with('=') && !after_ws1.starts_with("==") {
+            1
+        } else {
+            return None;
+        };
+        let after_op = &after_ws1[op_len..];
+        let ws2 = after_op.len() - after_op.trim_start().len();
+        let lit_start = expr_end + ws1 + op_len + ws2;
+        let (value, lit_len) = parse_c_int_literal(text.get(lit_start..)?)?;
+        let lit_end = lit_start + lit_len;
+        // Require clean delimiter so we never rewrite `0x1d7 + x`.
+        let tail = text.get(lit_end..)?.trim_start();
+        let ok_tail = tail.is_empty()
+            || tail.starts_with([';', ')', ',', ':'])
+            || tail.starts_with("&&")
+            || tail.starts_with("||");
+        if !ok_tail {
+            return None;
+        }
+        if planned
+            .iter()
+            .any(|edit| lit_start < edit.end && lit_end > edit.start)
+        {
+            return None;
+        }
+        let enum_def = self.resolvers.lookup(DefKind::Enum, &enum_name)?;
+        let variant_name = unique_enum_variant_name(&enum_def, value)?;
+        self.note_type(&Ty::Named {
+            kind: DefKind::Enum,
+            name: enum_name,
+        });
+        Some(LineEdit {
+            start: lit_start,
+            end: lit_end,
+            text: variant_name,
+            kind: "enum",
+            was: text[lit_start..lit_end].to_owned(),
+        })
+    }
+
+    /// Collects all `(tag_offset, tag_size, enum_name, union_name)` tagged-union
+    /// descriptors embedded inside `ty` (recursing through base/nested structs).
+    fn collect_tagged_unions(&self, ty: &Ty) -> Vec<TaggedUnionSpec> {
+        let mut out = Vec::new();
+        self.collect_tagged_unions_inner(ty, 0, 0, &mut out);
+        out
+    }
+
+    fn collect_tagged_unions_inner(
+        &self,
+        ty: &Ty,
+        base_offset: u64,
+        depth: usize,
+        out: &mut Vec<TaggedUnionSpec>,
+    ) {
+        if depth > 8 {
+            return;
+        }
+        let Ty::Named {
+            kind: DefKind::Struct,
+            name,
+        } = self.strip(ty)
+        else {
+            return;
+        };
+        let Some(def) = self
+            .resolvers
+            .lookup(DefKind::Struct, &name)
+            .filter(|d| !d.declaration_only)
+        else {
+            return;
+        };
+        let mut enum_fields: Vec<(u64, u64, String)> = Vec::new();
+        let mut union_names: Vec<String> = Vec::new();
+        for f in &def.fields {
+            if f.bits.is_some() {
+                continue;
+            }
+            match self.strip(&f.ty) {
+                Ty::Named {
+                    kind: DefKind::Enum,
+                    name: ename,
+                } => {
+                    if let Some(sz) = self.size_of(&f.ty) {
+                        enum_fields.push((base_offset + f.offset, sz, ename));
+                    }
+                }
+                Ty::Named {
+                    kind: DefKind::Union,
+                    name: uname,
+                } => {
+                    if self
+                        .resolvers
+                        .lookup(DefKind::Union, &uname)
+                        .is_some_and(|u| !u.declaration_only && u.fields.len() > 1)
+                    {
+                        union_names.push(uname);
+                    }
+                }
+                Ty::Named {
+                    kind: DefKind::Struct,
+                    ..
+                } => {
+                    self.collect_tagged_unions_inner(&f.ty, base_offset + f.offset, depth + 1, out);
+                }
+                _ => {}
+            }
+        }
+        for (tag_offset, tag_size, enum_name) in enum_fields {
+            for union_name in &union_names {
+                out.push(TaggedUnionSpec {
+                    tag_offset,
+                    tag_size,
+                    enum_name: enum_name.clone(),
+                    union_name: union_name.clone(),
+                });
+            }
+        }
+    }
+
+    /// Discovers active tagged-union arms from enum discriminant writes
+    /// (`slot.tag = C`, `ptr->tag = C`) and guards (`if (ptr->tag == C)`,
+    /// `switch (ptr->tag) { case C: ... }`), scoped per braced block.
+    fn infer_active_union_arms(&mut self, lines: &[SourceLine]) {
+        // Fast path: skip functions with no tagged-union stack slots or pointer vars.
+        let mut slot_specs: BTreeMap<i64, Vec<TaggedUnionSpec>> = BTreeMap::new();
+        for (&start, var) in &self.slots {
+            let specs = self.collect_tagged_unions(&var.ty);
+            if !specs.is_empty() {
+                slot_specs.insert(start, specs);
+            }
+        }
+        let mut var_specs: HashMap<String, Vec<TaggedUnionSpec>> = HashMap::new();
+        for (ident, var) in &self.vars {
+            let pointee = match self.strip(&var.ty) {
+                Ty::Pointer { to, .. } => *to,
+                _ => continue,
+            };
+            let specs = self.collect_tagged_unions(&pointee);
+            if !specs.is_empty() {
+                var_specs.insert(ident.clone(), specs);
+            }
+        }
+        if slot_specs.is_empty() && var_specs.is_empty() {
+            return;
+        }
+
+        // Compute brace-block scopes for every line.
+        let (line_scopes, line_opens_block) = compute_line_scopes(lines);
+        self.line_scopes = line_scopes;
+
+        // Track block-level writes: (slot_start, block_id, union_name) -> Vec<(line_idx, arm_name)>
+        let mut slot_writes: HashMap<(i64, usize, String), Vec<(usize, String)>> = HashMap::new();
+        let mut var_writes: HashMap<(String, usize, String), Vec<(usize, String)>> = HashMap::new();
+        // Active `switch` tracking: switch_block_id -> (var_ident, Vec<TaggedUnionSpec>)
+        let mut switch_targets: HashMap<usize, (String, Vec<TaggedUnionSpec>)> = HashMap::new();
+        // Active `case` arm per switch_block_id: (var_ident, HashMap<union_name, arm_name>)
+        let mut active_case: HashMap<usize, (String, HashMap<String, String>)> = HashMap::new();
+
+        for (line_idx, line) in lines.iter().enumerate() {
+            let text = line.text.as_str();
+            let scopes = &self.line_scopes[line_idx];
+            let block_id = *scopes.last().unwrap_or(&0);
+            let trimmed = text.trim();
+
+            // Check `case <lit>:` / `default:` inside an active tagged-union `switch`.
+            if let Some((sw_var, sw_specs)) = switch_targets.get(&block_id).cloned() {
+                if let Some(after_case) = trimmed.strip_prefix("case ") {
+                    let after_ws = after_case.trim_start();
+                    if let Some((val, len)) = parse_c_int_literal(after_ws)
+                        && after_ws[len..].trim_start().starts_with(':')
+                    {
+                        let mut arms = HashMap::new();
+                        for spec in &sw_specs {
+                            if let Some(arm) = self.resolve_tagged_arm(spec, val) {
+                                arms.insert(spec.union_name.clone(), arm);
+                            }
+                        }
+                        if arms.is_empty() {
+                            active_case.remove(&block_id);
+                        } else {
+                            active_case.insert(block_id, (sw_var, arms));
+                        }
+                    }
+                } else if trimmed.starts_with("default:") {
+                    active_case.remove(&block_id);
+                } else if trimmed == "}" {
+                    active_case.remove(&block_id);
+                }
+            }
+            // Apply any enclosing active `case` arm to this line.
+            for &b in scopes {
+                if let Some((var_ident, arms)) = active_case.get(&b) {
+                    let entry = self
+                        .var_line_arms
+                        .entry((var_ident.clone(), line_idx))
+                        .or_default();
+                    for (u, a) in arms {
+                        entry.insert(u.clone(), a.clone());
+                    }
+                }
+            }
+
+            // Detect `switch (*(uintN_t*)(var + off))` opening a switch block.
+            if let Some(sw_block) = line_opens_block[line_idx]
+                && trimmed.starts_with("switch (")
+                && let Some((ident, offset, size)) = parse_var_deref_in_expr(trimmed)
+                && let Some(specs) = var_specs.get(&ident)
+            {
+                let matching: Vec<TaggedUnionSpec> = specs
+                    .iter()
+                    .filter(|s| s.tag_offset == offset && s.tag_size == size)
+                    .cloned()
+                    .collect();
+                if !matching.is_empty() {
+                    switch_targets.insert(sw_block, (ident, matching));
+                }
+            }
+
+            // Detect `if (... *(uintN_t*)(var + off) == C ...)` opening an if-body block.
+            if let Some(if_block) = line_opens_block[line_idx]
+                && trimmed.starts_with("if (")
+                && !trimmed.contains("||")
+                && let Some((ident, offset, size, val)) = parse_var_tag_eq_guard(trimmed)
+                && let Some(specs) = var_specs.get(&ident)
+            {
+                for spec in specs {
+                    if spec.tag_offset == offset
+                        && spec.tag_size == size
+                        && let Some(arm) = self.resolve_tagged_arm(spec, val)
+                    {
+                        self.var_union_arms
+                            .entry((ident.clone(), if_block))
+                            .or_default()
+                            .insert(spec.union_name.clone(), arm);
+                    }
+                }
+            }
+
+            // Detect direct assignment `*(uintN_t*)(...) = <int_lit>;`.
+            if !trimmed.starts_with("*(") {
+                continue;
+            }
+            let Some((end, node)) = Parser::new(trimmed, 0).deref(0) else {
+                continue;
+            };
+            let rest = trimmed[end..].trim_start();
+            let Some(after_eq) = rest.strip_prefix('=') else {
+                continue;
+            };
+            if after_eq.starts_with('=') {
+                continue;
+            }
+            let rhs = after_eq.trim_start();
+            let Some((val, len)) = parse_c_int_literal(rhs) else {
+                continue;
+            };
+            if !rhs[len..].trim_start().starts_with(';') {
+                continue;
+            }
+            let Node::Deref { size, operand } = node else {
+                continue;
+            };
+            let (base, offset) = match operand.as_ref() {
+                Node::Offset(b, off) => (b.as_ref(), *off),
+                other => (other, 0),
+            };
+            let Node::Ident(ident) = base else {
+                continue;
+            };
+
+            if ident == self.stack_pointer {
+                if let Some((&slot_start, specs)) = slot_specs.range(..=offset).next_back()
+                    && let Ok(rel) = u64::try_from(offset - slot_start)
+                {
+                    for spec in specs {
+                        if spec.tag_offset == rel
+                            && spec.tag_size == size
+                            && let Some(arm) = self.resolve_tagged_arm(spec, val)
+                        {
+                            slot_writes
+                                .entry((slot_start, block_id, spec.union_name.clone()))
+                                .or_default()
+                                .push((line_idx, arm));
+                        }
+                    }
+                }
+            } else if let Some(specs) = var_specs.get(ident.as_str())
+                && let Ok(rel) = u64::try_from(offset)
+            {
+                for spec in specs {
+                    if spec.tag_offset == rel
+                        && spec.tag_size == size
+                        && let Some(arm) = self.resolve_tagged_arm(spec, val)
+                    {
+                        var_writes
+                            .entry((ident.clone(), block_id, spec.union_name.clone()))
+                            .or_default()
+                            .push((line_idx, arm));
+                    }
+                }
+            }
+        }
+
+        // Materialize block-level (or sequential per-line) active arms.
+        for ((slot_start, block_id, union_name), writes) in slot_writes {
+            let unique_arm = writes.first().map(|(_, a)| a.as_str());
+            let all_same = writes.iter().all(|(_, a)| Some(a.as_str()) == unique_arm);
+            if all_same && let Some(arm) = unique_arm {
+                self.slot_union_arms
+                    .entry((slot_start, block_id))
+                    .or_default()
+                    .insert(union_name, arm.to_owned());
+            } else {
+                // Multiple distinct tags written sequentially to the same slot
+                // inside one block: assign each line its dominating write.
+                for (line_idx, scopes) in self.line_scopes.iter().enumerate() {
+                    if !scopes.contains(&block_id) {
+                        continue;
+                    }
+                    let arm = writes
+                        .iter()
+                        .rev()
+                        .find(|(w_line, _)| *w_line <= line_idx)
+                        .or_else(|| writes.first())
+                        .map(|(_, a)| a.clone());
+                    if let Some(arm) = arm {
+                        self.slot_line_arms
+                            .entry((slot_start, line_idx))
+                            .or_default()
+                            .insert(union_name.clone(), arm);
+                    }
+                }
+            }
+        }
+        for ((var_ident, block_id, union_name), writes) in var_writes {
+            let unique_arm = writes.first().map(|(_, a)| a.as_str());
+            let all_same = writes.iter().all(|(_, a)| Some(a.as_str()) == unique_arm);
+            if all_same && let Some(arm) = unique_arm {
+                self.var_union_arms
+                    .entry((var_ident, block_id))
+                    .or_default()
+                    .insert(union_name, arm.to_owned());
+            } else {
+                for (line_idx, scopes) in self.line_scopes.iter().enumerate() {
+                    if !scopes.contains(&block_id) {
+                        continue;
+                    }
+                    let arm = writes
+                        .iter()
+                        .rev()
+                        .find(|(w_line, _)| *w_line <= line_idx)
+                        .or_else(|| writes.first())
+                        .map(|(_, a)| a.clone());
+                    if let Some(arm) = arm {
+                        self.var_line_arms
+                            .entry((var_ident.clone(), line_idx))
+                            .or_default()
+                            .insert(union_name.clone(), arm);
+                    }
+                }
+            }
+        }
+    }
+
+    fn resolve_tagged_arm(&self, spec: &TaggedUnionSpec, value: i64) -> Option<String> {
+        let enum_def = self.resolvers.lookup(DefKind::Enum, &spec.enum_name)?;
+        let union_def = self.resolvers.lookup(DefKind::Union, &spec.union_name)?;
+        match_enum_to_union_arm(&enum_def, &union_def, value)
     }
 
     /// Propagates callee parameter pointer/reference struct types onto
@@ -5441,7 +6029,13 @@ impl Context<'_> {
                 } else {
                     inner.text
                 };
-                let (text, ty) = self.member(&base_text, &pointee, offset, *size)?;
+                let active = if let Node::Ident(ident) = base {
+                    self.active_arms_for_var(ident)
+                } else {
+                    HashMap::new()
+                };
+                let (text, ty) =
+                    self.member_with_arms(&base_text, &pointee, offset, *size, &active)?;
                 if let Node::Ident(ident) = base {
                     self.note_used(ident);
                 }
@@ -5455,6 +6049,394 @@ impl Context<'_> {
             }
         }
     }
+}
+
+/// A tagged-union relationship discovered inside a struct: an enum discriminant
+/// field at `(tag_offset, tag_size)` paired with a sibling multi-arm union.
+#[derive(Clone, Debug)]
+struct TaggedUnionSpec {
+    tag_offset: u64,
+    tag_size: u64,
+    enum_name: String,
+    union_name: String,
+}
+
+/// Formats a compiler-widened access (e.g. `uint64_t` store into `char[32]`)
+/// targeting a resolved leaf member inside an active union arm.
+fn format_widened_member_access(
+    member_expr: &str,
+    is_array: bool,
+    size: u64,
+    byte_rem: u64,
+) -> Option<String> {
+    let cast = match size {
+        1 => "uint8_t",
+        2 => "uint16_t",
+        4 => "uint32_t",
+        8 => "uint64_t",
+        _ => return None,
+    };
+    let addr = if is_array {
+        member_expr.to_owned()
+    } else {
+        format!("&{member_expr}")
+    };
+    if byte_rem == 0 {
+        Some(format!("*({cast}*){addr}"))
+    } else {
+        Some(format!("*({cast}*)((char*){addr} + 0x{byte_rem:x})"))
+    }
+}
+
+/// Parses a C decimal or hexadecimal integer literal (with optional leading `-`)
+/// at the start of `s`, returning `(value, byte_len)`.
+fn parse_c_int_literal(s: &str) -> Option<(i64, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let (neg, start) = if bytes[0] == b'-' {
+        (true, 1)
+    } else {
+        (false, 0)
+    };
+    let rest = s.get(start..)?;
+    if let Some(hex) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+        let digits = hex.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
+        if digits == 0 {
+            return None;
+        }
+        let raw = u64::from_str_radix(&hex[..digits], 16).ok()?;
+        let val = if neg { -(raw as i64) } else { raw as i64 };
+        return Some((val, start + 2 + digits));
+    }
+    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    let raw = rest[..digits].parse::<u64>().ok()?;
+    let val = if neg { -(raw as i64) } else { raw as i64 };
+    Some((val, start + digits))
+}
+
+/// Returns the unique enumerator name in `enum_def` matching `value` (trying
+/// exact `i64` equality and width-masked equality for 1/2/4-byte enums).
+fn unique_enum_variant_name(enum_def: &TypeDef, value: i64) -> Option<String> {
+    if enum_def.kind != DefKind::Enum || enum_def.enumerators.is_empty() {
+        return None;
+    }
+    let mask = match enum_def.size {
+        Some(1) => 0xffu64,
+        Some(2) => 0xffffu64,
+        Some(4) => 0xffff_ffffu64,
+        _ => u64::MAX,
+    };
+    let target = (value as u64) & mask;
+    let mut matched: Option<&str> = None;
+    for (name, v) in &enum_def.enumerators {
+        if name.is_empty() {
+            continue;
+        }
+        if (*v == value) || (((*v as u64) & mask) == target) {
+            if let Some(prev) = matched {
+                if prev != name {
+                    return None;
+                }
+            } else {
+                matched = Some(name.as_str());
+            }
+        }
+    }
+    matched.map(str::to_owned)
+}
+
+/// Finds the longest shared identifier prefix (ending at `_` or a
+/// `lower -> Upper` boundary) present in at least `min_ratio` (`num / den`) of
+/// `names`.
+fn majority_prefix<'a>(names: &[&'a str], num: usize, den: usize) -> &'a str {
+    if names.len() < 2 {
+        return "";
+    }
+    let mut candidates: Vec<&'a str> = Vec::new();
+    for &name in names {
+        let bytes = name.as_bytes();
+        for i in 1..bytes.len() {
+            if bytes[i - 1] == b'_'
+                || (bytes[i - 1].is_ascii_lowercase() && bytes[i].is_ascii_uppercase())
+            {
+                candidates.push(&name[..i]);
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    candidates.dedup();
+    for cand in candidates {
+        let count = names.iter().filter(|n| n.starts_with(cand)).count();
+        if count >= 2 && count * den >= names.len() * num {
+            return cand;
+        }
+    }
+    ""
+}
+
+/// Finds the longest shared identifier suffix (starting at `_` or a
+/// `lower -> Upper` boundary) present in at least `num / den` of `names`.
+fn majority_suffix<'a>(names: &[&'a str], num: usize, den: usize) -> &'a str {
+    if names.len() < 2 {
+        return "";
+    }
+    let mut candidates: Vec<&'a str> = Vec::new();
+    for &name in names {
+        let bytes = name.as_bytes();
+        for i in 1..bytes.len() {
+            if bytes[i] == b'_'
+                || (bytes[i - 1].is_ascii_lowercase() && bytes[i].is_ascii_uppercase())
+            {
+                candidates.push(&name[i..]);
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    candidates.dedup();
+    for cand in candidates {
+        let count = names.iter().filter(|n| n.ends_with(cand)).count();
+        if count >= 2 && count * den >= names.len() * num {
+            return cand;
+        }
+    }
+    ""
+}
+
+fn normalize_ident_key(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch != '_' {
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+fn strip_hungarian_pointer_prefix(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'p' && bytes[1].is_ascii_uppercase() {
+        &s[1..]
+    } else {
+        s
+    }
+}
+
+/// Matches an enum discriminant value `value` in `enum_def` to a unique union
+/// arm field name in `union_def` via common prefix/suffix stripping and
+/// case/underscore-insensitive identifier normalization.
+fn match_enum_to_union_arm(enum_def: &TypeDef, union_def: &TypeDef, value: i64) -> Option<String> {
+    if enum_def.kind != DefKind::Enum
+        || union_def.kind != DefKind::Union
+        || enum_def.enumerators.is_empty()
+        || union_def.fields.len() < 2
+    {
+        return None;
+    }
+    let mask = match enum_def.size {
+        Some(1) => 0xffu64,
+        Some(2) => 0xffffu64,
+        Some(4) => 0xffff_ffffu64,
+        _ => u64::MAX,
+    };
+    let target = (value as u64) & mask;
+    let matching_enum_names: Vec<&str> = enum_def
+        .enumerators
+        .iter()
+        .filter(|(n, v)| !n.is_empty() && (*v == value || ((*v as u64) & mask) == target))
+        .map(|(n, _)| n.as_str())
+        .collect();
+    if matching_enum_names.is_empty() {
+        return None;
+    }
+
+    let all_enum_names: Vec<&str> = enum_def
+        .enumerators
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .filter(|n| !n.is_empty())
+        .collect();
+    let all_union_names: Vec<&str> = union_def
+        .fields
+        .iter()
+        .map(|f| f.name.as_str())
+        .filter(|n| !n.is_empty())
+        .collect();
+    if all_union_names.len() < 2 {
+        return None;
+    }
+
+    // Prefer a high-agreement prefix (>= 80%), falling back to >= 50%.
+    let enum_prefix = {
+        let p = majority_prefix(&all_enum_names, 4, 5);
+        if p.is_empty() {
+            majority_prefix(&all_enum_names, 1, 2)
+        } else {
+            p
+        }
+    };
+    let union_prefix = {
+        let p = majority_prefix(&all_union_names, 4, 5);
+        if p.is_empty() {
+            majority_prefix(&all_union_names, 1, 2)
+        } else {
+            p
+        }
+    };
+    let union_suffix = {
+        let s = majority_suffix(&all_union_names, 4, 5);
+        if s.is_empty() {
+            majority_suffix(&all_union_names, 1, 2)
+        } else {
+            s
+        }
+    };
+
+    let mut arm_by_key: HashMap<String, Vec<&str>> = HashMap::new();
+    for &arm in &all_union_names {
+        let mut core = if !union_prefix.is_empty() {
+            arm.strip_prefix(union_prefix).unwrap_or(arm)
+        } else {
+            arm
+        };
+        if !union_suffix.is_empty() {
+            core = core.strip_suffix(union_suffix).unwrap_or(core);
+        }
+        core = strip_hungarian_pointer_prefix(core);
+        let key = normalize_ident_key(core);
+        if !key.is_empty() {
+            arm_by_key.entry(key).or_default().push(arm);
+        }
+    }
+
+    let mut found: Option<&str> = None;
+    for ename in matching_enum_names {
+        let core = if !enum_prefix.is_empty() {
+            ename.strip_prefix(enum_prefix).unwrap_or(ename)
+        } else {
+            ename
+        };
+        let key = normalize_ident_key(core);
+        if let Some(arms) = arm_by_key.get(&key)
+            && arms.len() == 1
+        {
+            if let Some(prev) = found {
+                if prev != arms[0] {
+                    return None;
+                }
+            } else {
+                found = Some(arms[0]);
+            }
+        }
+    }
+    found.map(str::to_owned)
+}
+
+/// Computes brace-block scope stacks for every line of `lines`, plus the child
+/// block ID opened by a line ending with `{` (if any).
+fn compute_line_scopes(lines: &[SourceLine]) -> (Vec<Vec<usize>>, Vec<Option<usize>>) {
+    let mut scopes_out = Vec::with_capacity(lines.len());
+    let mut opens_out = Vec::with_capacity(lines.len());
+    let mut stack: Vec<usize> = vec![0];
+    let mut next_block_id: usize = 1;
+    for line in lines {
+        let text = line.text.as_str();
+        // Leading `}` closes the previous block before recording this line's scope.
+        let trimmed = text.trim_start();
+        if trimmed.starts_with('}') && stack.len() > 1 {
+            stack.pop();
+        }
+        scopes_out.push(stack.clone());
+        let mut opened = None;
+        let mut in_str = false;
+        let mut in_char = false;
+        let mut escape = false;
+        let bytes = text.as_bytes();
+        let mut i = if trimmed.starts_with('}') {
+            (text.len() - trimmed.len()) + 1
+        } else {
+            0
+        };
+        while i < bytes.len() {
+            let b = bytes[i];
+            if escape {
+                escape = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' && (in_str || in_char) {
+                escape = true;
+                i += 1;
+                continue;
+            }
+            if !in_char && b == b'"' {
+                in_str = !in_str;
+            } else if !in_str && b == b'\'' {
+                in_char = !in_char;
+            } else if !in_str && !in_char {
+                if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    break;
+                }
+                if b == b'{' {
+                    let id = next_block_id;
+                    next_block_id += 1;
+                    stack.push(id);
+                    opened = Some(id);
+                } else if b == b'}' && stack.len() > 1 {
+                    stack.pop();
+                }
+            }
+            i += 1;
+        }
+        opens_out.push(opened);
+    }
+    (scopes_out, opens_out)
+}
+
+/// Parses the first `*(uintN_t*)(ident [+ off])` inside a `switch (...)` line.
+fn parse_var_deref_in_expr(line: &str) -> Option<(String, u64, u64)> {
+    let pos = line.find("*(")?;
+    let (_, node) = Parser::new(line, pos).deref(0)?;
+    let Node::Deref { size, operand } = node else {
+        return None;
+    };
+    let (base, offset) = match operand.as_ref() {
+        Node::Offset(b, off) => (b.as_ref(), *off),
+        other => (other, 0),
+    };
+    let Node::Ident(ident) = base else {
+        return None;
+    };
+    Some((ident.clone(), u64::try_from(offset).ok()?, size))
+}
+
+/// Parses an equality guard `*(uintN_t*)(ident [+ off]) == CONST` inside an
+/// `if (...)` header line.
+fn parse_var_tag_eq_guard(line: &str) -> Option<(String, u64, u64, i64)> {
+    let pos = line.find("*(")?;
+    let (end, node) = Parser::new(line, pos).deref(0)?;
+    let rest = line.get(end..)?.trim_start();
+    let after_eq = rest.strip_prefix("==")?.trim_start();
+    let (val, len) = parse_c_int_literal(after_eq)?;
+    let tail = after_eq[len..].trim_start();
+    if !(tail.starts_with(')') || tail.starts_with("&&")) {
+        return None;
+    }
+    let Node::Deref { size, operand } = node else {
+        return None;
+    };
+    let (base, offset) = match operand.as_ref() {
+        Node::Offset(b, off) => (b.as_ref(), *off),
+        other => (other, 0),
+    };
+    let Node::Ident(ident) = base else {
+        return None;
+    };
+    Some((ident.clone(), u64::try_from(offset).ok()?, size, val))
 }
 
 #[cfg(test)]
@@ -8148,6 +9130,91 @@ mod tests {
         assert!(
             summary["signature"]["header_partial"].is_string(),
             "{summary}"
+        );
+    }
+
+    #[test]
+    fn tagged_union_stack_slot_and_pointer_guards_resolve_arms_and_enums() {
+        const PKT_C: &str = r#"
+            enum ProtoNo {
+                PROTO_Login = 10,
+                PROTO_Chat = 20
+            };
+            struct LoginData {
+                uint32_t account_id;
+                uint16_t world_id;
+                uint8_t flags;
+                uint8_t count;
+                uint32_t tokens[4];
+            };
+            struct ChatData {
+                uint32_t channel;
+                char message[32];
+            };
+            union ProtoPayload {
+                struct LoginData protoLogin;
+                struct ChatData protoChat;
+            };
+            struct Packet {
+                enum ProtoNo protoNo;
+                uint32_t size;
+                union ProtoPayload payload;
+            };
+        "#;
+        let set = signature_set(PKT_C, "void handle_pkt(struct Packet *pkt)");
+        let lines = lexed_lines(&[
+            "void sub_1000(uint64_t rdi) {",
+            "    if (*(uint32_t*)rdi == 0xa) {",
+            "        *(uint32_t*)(rdi + 8) = 42;",
+            "        *(uint16_t*)(rdi + 0xc) = 7;",
+            "    }",
+            "    switch (*(uint32_t*)rdi) {",
+            "    case 0x14:",
+            "        *(uint32_t*)(rdi + 8) = 3;",
+            "        *(uint64_t*)(rdi + 0xc) = 0x4142;",
+            "        break;",
+            "    }",
+            "}",
+        ]);
+        let (shown, _) = shown_lines(&set, &lines, true);
+        assert_eq!(shown[1], "    if (pkt->protoNo == PROTO_Login) {");
+        assert_eq!(shown[2], "        pkt->payload.protoLogin.account_id = 42;");
+        assert_eq!(shown[3], "        pkt->payload.protoLogin.world_id = 7;");
+        assert_eq!(shown[7], "        pkt->payload.protoChat.channel = 3;");
+        assert_eq!(
+            shown[8],
+            "        *(uint64_t*)pkt->payload.protoChat.message = 0x4142;"
+        );
+
+        // Stack-slot tag write scheduled after payload field writes in the same block,
+        // plus address-of array member inside active union arm (`memcpy`).
+        let mut set2 = signature_set(PKT_C, "void build_pkt(uint64_t src)");
+        let mut sig_json = set2.get(store::SIGNATURE, "0x1000").unwrap().value.clone();
+        sig_json["slots"] = serde_json::json!([{
+            "offset": -64,
+            "name": "pkt",
+            "type": store::ty_to_json(&Ty::Named {
+                kind: DefKind::Struct,
+                name: "Packet".to_owned(),
+            }),
+            "base": "cfa"
+        }]);
+        set2.insert_for_tests(store::SIGNATURE, "0x1000", entry(sig_json));
+        let lines2 = lexed_lines(&[
+            "void sub_1000(uint64_t rdi) {",
+            "    if (rdi != 0) {",
+            "        *(uint32_t*)(rsp - 0x38) = 99;",
+            "        *(uint32_t*)(rsp - 0x40) = 0xa;",
+            "        memcpy(rsp - 0x30, rdi, 0x10);",
+            "    }",
+            "}",
+        ]);
+        let (shown2, _) = shown_lines(&set2, &lines2, true);
+        assert_eq!(shown2[2], "        pkt.payload.protoLogin.account_id = 99;");
+        assert_eq!(shown2[3], "        pkt.protoNo = PROTO_Login;");
+        assert_eq!(
+            shown2[4],
+            "        memcpy(pkt.payload.protoLogin.tokens, src, 0x10);"
         );
     }
 }
