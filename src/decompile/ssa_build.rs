@@ -2692,8 +2692,137 @@ impl<S: Sink> Lower<'_, S> {
                 operands,
                 destination.as_ref(),
             ),
+            Effect::PowerFloat {
+                op,
+                single,
+                operands,
+                destination,
+                cr_field,
+            } if !(destination.is_some() && cr_field.is_some()) => {
+                self.power_float(*op, *single, operands, destination.as_ref(), *cr_field)
+            }
+            Effect::PowerVector {
+                operands,
+                destination,
+                writes_memory,
+                cr6,
+                ..
+            } if !*cr6 => self.power_vector(effect, operands, destination.as_ref(), *writes_memory),
             _ => self.intrinsic_effect(effect),
         }
+    }
+
+    /// Lower a PowerPC scalar floating-point operation with every operand
+    /// evaluated as a real SSA value in instruction order (preserving memory
+    /// addresses, offsets, and repeated operands). Comparisons emit
+    /// `Op::FloatCmp` into the target CR field bits.
+    fn power_float(
+        &mut self,
+        op: crate::ir::PowerFloatOp,
+        single: bool,
+        operands: &[Value],
+        destination: Option<&RegisterSlice>,
+        cr_field: Option<u8>,
+    ) -> Result<(), Stop> {
+        let mut args = Vec::with_capacity(operands.len());
+        for operand in operands {
+            args.push(self.value(operand, 0)?);
+        }
+        if let Some(slice) = destination {
+            let result = self.value_op(
+                ValueOp::PowerFloat { op, single },
+                &args,
+                u16::from(slice.bits),
+            )?;
+            return self.write_slice(slice, result, false);
+        }
+        if let Some(field) = cr_field {
+            let compare = self.value_op(ValueOp::PowerFloat { op, single }, &args, 32)?;
+            let base = usize::from((field & 7) * 4);
+            let preds = [
+                super::hir::FloatPred::Olt,
+                super::hir::FloatPred::Ogt,
+                super::hir::FloatPred::Oeq,
+                super::hir::FloatPred::Uno,
+            ];
+            for (bit, pred) in preds.into_iter().enumerate() {
+                let cmp = self.sink.emit(
+                    Op::FloatCmp {
+                        pred,
+                        compare: compare.id,
+                    },
+                    1,
+                    Class::Int,
+                    Basis::Derived,
+                )?;
+                let var = self.sink.register(crate::power_ir::CR_BITS[base + bit])?;
+                self.sink.write(var, cmp)?;
+            }
+            return Ok(());
+        }
+        // Status-only FPSCR writes (e.g. `mtfsf`/`mtfsb0`): nothing tracked.
+        Ok(())
+    }
+
+    /// Lower a PowerPC vector / Cell PPU intrinsic with every operand
+    /// evaluated as a real SSA value in exact instruction order, keeping
+    /// effective addresses and repeated operands intact.
+    fn power_vector(
+        &mut self,
+        effect: &Effect,
+        operands: &[Value],
+        destination: Option<&RegisterSlice>,
+        writes_memory: bool,
+    ) -> Result<(), Stop> {
+        let mut args = Vec::with_capacity(operands.len() + usize::from(writes_memory));
+        for operand in operands {
+            args.push(self.value(operand, 0)?.id);
+        }
+        let mut writes = Vec::new();
+        if let Some(slice) = destination {
+            writes.push(Variable::Register {
+                root: slice.root.as_str().to_owned(),
+            });
+        }
+        if writes_memory {
+            let (_, mem) = self.memory()?;
+            args.push(mem.id);
+            writes.push(Variable::Memory);
+        }
+        let mut write_vars = Vec::with_capacity(writes.len());
+        for variable in &writes {
+            write_vars.push(self.sink.var(variable)?);
+        }
+        let name = self.sink.intrinsic(|| IntrinsicDef::Effect {
+            effect: Box::new(effect.clone()),
+            reads: Vec::new(),
+            writes: write_vars.clone(),
+            side_effect: writes_memory,
+        });
+        self.sink.note_intrinsic_effect();
+        let tuple = self.sink.emit(
+            Op::Intrinsic {
+                name,
+                args: args.into_boxed_slice(),
+            },
+            0,
+            Class::Tuple,
+            Basis::Derived,
+        )?;
+        for (index, (var, variable)) in write_vars.into_iter().zip(&writes).enumerate() {
+            let (bits, class) = var_type(variable);
+            let result = self.sink.emit(
+                Op::Result {
+                    of: tuple.id,
+                    index: index as u8,
+                },
+                bits,
+                class,
+                Basis::Derived,
+            )?;
+            self.sink.write(var, result)?;
+        }
+        Ok(())
     }
 
     /// A VFP operation (`Effect::Arm32Float`) as two pure values of its

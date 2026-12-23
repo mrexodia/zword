@@ -430,24 +430,145 @@ fn main() {
         &img.info.architecture,
     );
     let mut tls_symbols: HashMap<i64, String> = HashMap::new();
-    if matches!(
+    let mut data_symbols: HashMap<u64, String> = HashMap::new();
+    let mut vtable_slots: HashMap<(String, u64), String> = HashMap::new();
+    let is_ppc = matches!(
         img.info.architecture.as_str(),
         "cell_ppu" | "cell-ppu" | "ppc64" | "ppc64le" | "powerpc64" | "powerpc64le"
-    ) {
-        for sym in obj.symbols() {
-            if sym.kind() == SymbolKind::Tls
-                && let Ok(raw) = sym.name()
-                && !raw.is_empty()
-                && let Ok(tls_off) = i64::try_from(sym.address())
-            {
-                let disp = tls_off - 0x7000;
-                let shown = zword::decompile::callees::display_name(raw, "elf");
-                tls_symbols.entry(disp).or_insert(shown);
+    );
+    let mut code_short_names: HashMap<u64, String> = HashMap::new();
+    for f in &dinfo.functions {
+        if f.low != 0 && !f.name.is_empty() {
+            let short = f.name.rsplit("::").next().unwrap_or(&f.name);
+            code_short_names
+                .entry(f.low)
+                .or_insert_with(|| short.to_owned());
+        }
+    }
+    for sym in obj.symbols() {
+        if sym.kind() == SymbolKind::Text
+            && sym.address() != 0
+            && let Ok(raw) = sym.name()
+            && !raw.is_empty()
+        {
+            let stripped = raw.strip_prefix('.').unwrap_or(raw);
+            let shown = zword::decompile::callees::display_name(stripped, "elf");
+            let short = shown.rsplit("::").next().unwrap_or(&shown);
+            code_short_names
+                .entry(sym.address())
+                .or_insert_with(|| short.to_owned());
+        }
+    }
+    let read_be_u32 = |addr: u64| -> Option<u32> {
+        for sec in obj.sections() {
+            let start = sec.address();
+            let size = sec.size();
+            if addr >= start && addr + 4 <= start + size {
+                let data = sec.data().ok()?;
+                let off = usize::try_from(addr - start).ok()?;
+                let slice = data.get(off..off + 4)?;
+                return Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]));
+            }
+        }
+        None
+    };
+    let is_cell_ppu = matches!(img.info.architecture.as_str(), "cell_ppu" | "cell-ppu");
+    for sym in obj.symbols() {
+        let Ok(raw) = sym.name() else {
+            continue;
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        if is_ppc
+            && sym.kind() == SymbolKind::Tls
+            && let Ok(tls_off) = i64::try_from(sym.address())
+        {
+            let disp = tls_off - 0x7000;
+            let shown = zword::decompile::callees::display_name(raw, "elf");
+            tls_symbols.entry(disp).or_insert(shown);
+            continue;
+        }
+        if sym.address() == 0 {
+            continue;
+        }
+        if raw.starts_with("_ZTV") {
+            let demangled = zword::decompile::callees::display_name(raw, "elf");
+            let class_name = demangled
+                .strip_prefix("vtable for ")
+                .unwrap_or(&demangled)
+                .trim();
+            if !class_name.is_empty() {
+                let ptr_sz: u64 = if is_cell_ppu { 4 } else { 8 };
+                let vptr_addr = sym.address() + 2 * ptr_sz;
+                data_symbols
+                    .entry(vptr_addr)
+                    .or_insert_with(|| format!("&{class_name}::vftable"));
+                data_symbols
+                    .entry(sym.address())
+                    .or_insert_with(|| format!("&{class_name}::vftable_base"));
+                if is_cell_ppu && sym.size() > 8 {
+                    let opd_range = obj
+                        .section_by_name(".opd")
+                        .map(|s| (s.address(), s.address() + s.size()));
+                    let entries_bytes = (sym.size() - 8).min(4096);
+                    let mut off = 0u64;
+                    while off + 4 <= entries_bytes {
+                        if let Some(opd_ptr) = read_be_u32(vptr_addr + off)
+                            && opd_ptr != 0
+                        {
+                            let ptr = u64::from(opd_ptr);
+                            let code = if let Some((lo, hi)) = opd_range
+                                && ptr >= lo
+                                && ptr + 8 <= hi
+                                && let Some(target) = read_be_u32(ptr)
+                            {
+                                u64::from(target)
+                            } else {
+                                ptr
+                            };
+                            if let Some(method) = code_short_names.get(&code) {
+                                vtable_slots
+                                    .entry((class_name.to_owned(), off))
+                                    .or_insert_with(|| method.clone());
+                            }
+                        }
+                        off += 4;
+                    }
+                }
+            }
+        } else if sym.kind() == SymbolKind::Data && !raw.starts_with(".L") {
+            let shown = zword::decompile::callees::display_name(raw, "elf");
+            if !shown.is_empty() {
+                data_symbols
+                    .entry(sym.address())
+                    .or_insert_with(|| format!("&{shown}"));
             }
         }
     }
-    let batch_types = zword::types::present::BatchContext::new(&ann_set)
-        .map(|bt| bt.with_tls_symbols(tls_symbols));
+    let mut ro_segments: Vec<(u64, Vec<u8>)> = Vec::new();
+    for sec in obj.sections() {
+        let name = sec.name().unwrap_or("");
+        if matches!(
+            sec.kind(),
+            object::SectionKind::Text | object::SectionKind::ReadOnlyData
+        ) || name == ".rodata"
+            || name == ".text"
+        {
+            if let Ok(data) = sec.data()
+                && !data.is_empty()
+                && sec.address() != 0
+            {
+                ro_segments.push((sec.address(), data.to_vec()));
+            }
+        }
+    }
+    let batch_types = zword::types::present::BatchContext::new(&ann_set).map(|bt| {
+        bt.with_tls_symbols(tls_symbols)
+            .with_data_symbols(data_symbols)
+            .with_vtable_slots(vtable_slots)
+            .with_ro_segments(ro_segments)
+    });
     callees.set_dwarf_prototypes(&dinfo, &abi);
     let type_index_secs = t_type_index.elapsed().as_secs_f64();
     eprintln!(

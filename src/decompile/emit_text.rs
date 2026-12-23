@@ -2907,6 +2907,9 @@ impl Printer<'_> {
                 self.call_like(line, id, &name, &[*flags]);
             }
             Op::FloatCmp { pred, compare } => {
+                if self.power_float_compare(line, id, *pred, *compare, min) {
+                    return;
+                }
                 let name = format!("__float_{}", snake(&format!("{pred:?}")));
                 if !(self.float_compare_operands
                     && self.float_compare_by_role(line, id, &name, *compare))
@@ -2975,7 +2978,7 @@ impl Printer<'_> {
                     self.call_like(line, id, &name, &[*addr]);
                 }
             }
-            Op::Intrinsic { name, .. } => {
+            Op::Intrinsic { name, args } => {
                 // Big-endian code: a swapped little-endian load printed in
                 // place is a load in the target's byte order.
                 let target_order_load = emit::big_endian_memory(self.summary.convention)
@@ -3004,6 +3007,11 @@ impl Printer<'_> {
                 } else if let Some(divide) = emit::mips_division(function, id) {
                     self.mips_division(line, id, &divide);
                 } else if self.repeated_constant(line, id) {
+                } else if let Some(IntrinsicDef::Value {
+                    op: super::hir::ValueOp::PowerFloat { op, single },
+                }) = function.intrinsics.get(*name as usize)
+                {
+                    self.power_float_value(line, id, *op, *single, args, min);
                 } else {
                     let text = match function.intrinsics.get(*name as usize) {
                         Some(IntrinsicDef::Value {
@@ -3042,6 +3050,424 @@ impl Printer<'_> {
         }
     }
 
+    /// Unwrap PowerPC's architectural `target & ~3` instruction-fetch alignment
+    /// mask on `bctrl` / `bctr` indirect calls.
+    fn strip_power_target_align(&self, value: ValueId) -> ValueId {
+        if !matches!(
+            self.summary.convention,
+            Some(
+                crate::ir::CallConvention::Ppc64ElfV1
+                    | crate::ir::CallConvention::Ppc64ElfV2
+                    | crate::ir::CallConvention::CellPpuIlp32
+                    | crate::ir::CallConvention::Ppc32Sysv
+            )
+        ) {
+            return value;
+        }
+        if self.tree.var(value).is_none()
+            && let Op::Bin(BinaryOp::And, left, right) = self.function.value(value).op
+            && let Op::Const(c) = self.function.value(right).op
+        {
+            let bits = self.function.value(value).bits;
+            let align_mask = mask(bits) & !3_u128;
+            if (c.get() & mask(bits)) == align_mask {
+                return left;
+            }
+        }
+        value
+    }
+
+    /// Format a finite IEEE-754 single-precision constant as a readable C float literal.
+    fn format_f32_const(bits: u32) -> Option<String> {
+        let f = f32::from_bits(bits);
+        if !f.is_finite() {
+            return None;
+        }
+        if bits == 0 {
+            return Some("0.0f".to_owned());
+        }
+        if bits == 0x8000_0000 {
+            return Some("-0.0f".to_owned());
+        }
+        let s = format!("{f}");
+        if s.contains('.') || s.contains('e') || s.contains('E') {
+            Some(format!("{s}f"))
+        } else {
+            Some(format!("{s}.0f"))
+        }
+    }
+
+    /// Format a finite IEEE-754 double-precision constant as a readable C double literal.
+    fn format_f64_const(bits: u64) -> Option<String> {
+        let d = f64::from_bits(bits);
+        if !d.is_finite() {
+            return None;
+        }
+        if bits == 0 {
+            return Some("0.0".to_owned());
+        }
+        if bits == 0x8000_0000_0000_0000 {
+            return Some("-0.0".to_owned());
+        }
+        let s = format!("{d}");
+        if s.contains('.') || s.contains('e') || s.contains('E') {
+            Some(s)
+        } else {
+            Some(format!("{s}.0"))
+        }
+    }
+
+    /// Render a PowerPC float operand, decoding inline `.rodata` f64 constants
+    /// when `sccp` folded them to an `Op::Const`.
+    fn power_float_arg(&mut self, line: &mut Line, id: ValueId, min: u8) {
+        let value = self.function.value(id);
+        if self.tree.var(id).is_none()
+            && value.bits == 64
+            && let Op::Const(c) = value.op
+            && let Some(text) = Self::format_f64_const(c.get() as u64)
+        {
+            self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
+            return;
+        }
+        self.operand(line, id, min);
+    }
+
+    /// Render `Op::FloatCmp` whose compare source is a `ValueOp::PowerFloat`
+    /// (`fcmpu`/`fcmpo`) as a native C floating-point comparison (`a < b`, etc.).
+    fn power_float_compare(
+        &mut self,
+        line: &mut Line,
+        id: ValueId,
+        pred: super::hir::FloatPred,
+        compare: ValueId,
+        min: u8,
+    ) -> bool {
+        let function = self.function;
+        let Op::Intrinsic { name, args } = &function.value(compare).op else {
+            return false;
+        };
+        let Some(IntrinsicDef::Value {
+            op:
+                super::hir::ValueOp::PowerFloat {
+                    op:
+                        crate::ir::PowerFloatOp::CompareUnordered
+                        | crate::ir::PowerFloatOp::CompareOrdered,
+                    ..
+                },
+        }) = function.intrinsics.get(*name as usize)
+        else {
+            return false;
+        };
+        let [a, b] = args.as_ref() else {
+            return false;
+        };
+        let value = function.value(id);
+        use super::hir::FloatPred::*;
+        let (sym, prec) = match pred {
+            Oeq => ("==", EQUAL),
+            Une => ("!=", EQUAL),
+            Olt | Ult => ("<", RELATION),
+            Ole | Ule => ("<=", RELATION),
+            Ogt | Ugt => (">", RELATION),
+            Oge | Uge => (">=", RELATION),
+            Uno => {
+                let parens = LOGICAL < min;
+                if parens {
+                    line.text.push('(');
+                }
+                line.text.push_str("isnan(");
+                self.power_float_arg(line, *a, TOP);
+                line.text.push_str(") || isnan(");
+                self.power_float_arg(line, *b, TOP);
+                line.text.push(')');
+                if parens {
+                    line.text.push(')');
+                }
+                return true;
+            }
+            Ord => {
+                let parens = LOGICAL < min;
+                if parens {
+                    line.text.push('(');
+                }
+                line.text.push_str("!isnan(");
+                self.power_float_arg(line, *a, TOP);
+                line.text.push_str(") && !isnan(");
+                self.power_float_arg(line, *b, TOP);
+                line.text.push(')');
+                if parens {
+                    line.text.push(')');
+                }
+                return true;
+            }
+        };
+        let parens = prec < min;
+        if parens {
+            line.text.push('(');
+        }
+        self.power_float_arg(line, *a, prec + 1);
+        line.text.push(' ');
+        self.token(line, sym, TokenKind::Operator, value.origin, value.basis);
+        line.text.push(' ');
+        self.power_float_arg(line, *b, prec + 1);
+        if parens {
+            line.text.push(')');
+        }
+        true
+    }
+
+    /// Render `ValueOp::PowerFloat` as native C floating-point expressions and
+    /// typed `*(float*)(addr)` loads / `.rodata` float literals.
+    fn power_float_value(
+        &mut self,
+        line: &mut Line,
+        id: ValueId,
+        op: crate::ir::PowerFloatOp,
+        single: bool,
+        args: &[ValueId],
+        min: u8,
+    ) {
+        use crate::ir::PowerFloatOp;
+        let function = self.function;
+        let value = function.value(id);
+        match (op, args) {
+            (PowerFloatOp::SingleToDouble, [arg]) => {
+                // `lfs`: folded `.rodata` constant -> float literal (`1.0f`),
+                // memory load -> `*(float*)(addr)`, else `(double)(float)(arg)`.
+                if self.tree.var(*arg).is_none()
+                    && let Op::Const(c) = function.value(*arg).op
+                    && let Some(text) = Self::format_f32_const(c.get() as u32)
+                {
+                    self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
+                    return;
+                }
+                let load_addr = emit::big_endian_memory(self.summary.convention)
+                    .then(|| emit::whole_byte_swap(function, *arg))
+                    .flatten()
+                    .filter(|&inner| self.tree.var(inner).is_none())
+                    .or(Some(*arg))
+                    .filter(|&inner| self.tree.var(inner).is_none())
+                    .and_then(|inner| match function.value(inner).op {
+                        Op::Load { addr, .. } if function.value(inner).bits == 32 => Some(addr),
+                        _ => None,
+                    });
+                if let Some(addr) = load_addr {
+                    self.token(
+                        line,
+                        "*(float*)",
+                        TokenKind::Operator,
+                        value.origin,
+                        value.basis,
+                    );
+                    self.operand(line, addr, UNARY);
+                    return;
+                }
+                let parens = UNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                line.text.push_str("(float)");
+                self.operand(line, *arg, UNARY);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (PowerFloatOp::Add, [a, b]) => {
+                let parens = ADD < min;
+                if parens {
+                    line.text.push('(');
+                }
+                self.power_float_arg(line, *a, ADD);
+                line.text.push(' ');
+                self.token(line, "+", TokenKind::Operator, value.origin, value.basis);
+                line.text.push(' ');
+                self.power_float_arg(line, *b, ADD + 1);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (PowerFloatOp::Subtract, [a, b]) => {
+                let parens = ADD < min;
+                if parens {
+                    line.text.push('(');
+                }
+                self.power_float_arg(line, *a, ADD);
+                line.text.push(' ');
+                self.token(line, "-", TokenKind::Operator, value.origin, value.basis);
+                line.text.push(' ');
+                self.power_float_arg(line, *b, ADD + 1);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (PowerFloatOp::Multiply, [a, b]) => {
+                let parens = MULTIPLY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                self.power_float_arg(line, *a, MULTIPLY);
+                line.text.push(' ');
+                self.token(line, "*", TokenKind::Operator, value.origin, value.basis);
+                line.text.push(' ');
+                self.power_float_arg(line, *b, MULTIPLY + 1);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (PowerFloatOp::Divide, [a, b]) => {
+                let parens = MULTIPLY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                self.power_float_arg(line, *a, MULTIPLY);
+                line.text.push(' ');
+                self.token(line, "/", TokenKind::Operator, value.origin, value.basis);
+                line.text.push(' ');
+                self.power_float_arg(line, *b, MULTIPLY + 1);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (PowerFloatOp::MultiplyAdd | PowerFloatOp::MultiplySubtract, [a, c, b]) => {
+                let sym = if op == PowerFloatOp::MultiplyAdd {
+                    "+"
+                } else {
+                    "-"
+                };
+                let parens = ADD < min;
+                if parens {
+                    line.text.push('(');
+                }
+                self.power_float_arg(line, *a, MULTIPLY);
+                line.text.push_str(" * ");
+                self.power_float_arg(line, *c, MULTIPLY + 1);
+                line.text.push(' ');
+                self.token(line, sym, TokenKind::Operator, value.origin, value.basis);
+                line.text.push(' ');
+                self.power_float_arg(line, *b, ADD + 1);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (
+                PowerFloatOp::NegatedMultiplyAdd | PowerFloatOp::NegatedMultiplySubtract,
+                [a, c, b],
+            ) => {
+                let sym = if op == PowerFloatOp::NegatedMultiplyAdd {
+                    "+"
+                } else {
+                    "-"
+                };
+                let parens = UNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                line.text.push_str("-(");
+                self.power_float_arg(line, *a, MULTIPLY);
+                line.text.push_str(" * ");
+                self.power_float_arg(line, *c, MULTIPLY + 1);
+                line.text.push(' ');
+                self.token(line, sym, TokenKind::Operator, value.origin, value.basis);
+                line.text.push(' ');
+                self.power_float_arg(line, *b, ADD + 1);
+                line.text.push(')');
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (PowerFloatOp::Select, [a, c, b]) => {
+                let parens = TERNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                self.power_float_arg(line, *a, RELATION + 1);
+                line.text.push_str(" >= 0.0 ? ");
+                self.power_float_arg(line, *c, TERNARY + 1);
+                line.text.push_str(" : ");
+                self.power_float_arg(line, *b, TERNARY + 1);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (PowerFloatOp::RoundToSingle, [a]) => {
+                let parens = UNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                line.text.push_str("(float)");
+                self.power_float_arg(line, *a, UNARY);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (PowerFloatOp::FromSignedInt64 | PowerFloatOp::FromUnsignedInt64, [a]) => {
+                let parens = UNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                let ty = if op == PowerFloatOp::FromSignedInt64 {
+                    if single {
+                        "(float)(int64_t)"
+                    } else {
+                        "(double)(int64_t)"
+                    }
+                } else if single {
+                    "(float)(uint64_t)"
+                } else {
+                    "(double)(uint64_t)"
+                };
+                line.text.push_str(ty);
+                self.operand(line, *a, UNARY);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (
+                PowerFloatOp::ToSignedInt32
+                | PowerFloatOp::ToUnsignedInt32
+                | PowerFloatOp::ToSignedInt64
+                | PowerFloatOp::ToUnsignedInt64,
+                [a],
+            ) => {
+                let parens = UNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                let cast = match op {
+                    PowerFloatOp::ToSignedInt32 => "(int32_t)",
+                    PowerFloatOp::ToUnsignedInt32 => "(uint32_t)",
+                    PowerFloatOp::ToSignedInt64 => "(int64_t)",
+                    _ => "(uint64_t)",
+                };
+                line.text.push_str(cast);
+                self.power_float_arg(line, *a, UNARY);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (PowerFloatOp::SquareRoot, [a]) => {
+                let name = if single { "sqrtf" } else { "sqrt" };
+                self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
+                line.text.push('(');
+                self.power_float_arg(line, *a, TOP);
+                line.text.push(')');
+            }
+            // Keep estimate instructions (`fres`, `frsqrte`, etc.) explicit
+            // per hardware-accuracy semantics — never fold them.
+            _ => {
+                let name = format!("__{}", op.mnemonic(single));
+                self.token(line, &name, TokenKind::Intrinsic, value.origin, value.basis);
+                line.text.push('(');
+                for (index, &arg) in args.iter().enumerate() {
+                    if index > 0 {
+                        line.text.push_str(", ");
+                    }
+                    self.power_float_arg(line, arg, TERNARY + 1);
+                }
+                line.text.push(')');
+            }
+        }
+    }
     fn mips_division(&mut self, line: &mut Line, id: ValueId, divide: &emit::RenderedMipsDivision) {
         let value = self.function.value(id);
         if divide.guarded() {
@@ -4145,14 +4571,16 @@ impl Printer<'_> {
             (None, Target::Indirect { value }) if self.valid_c => {
                 // Valid C: the target is an integer the text holds, called
                 // through a function pointer of the convention's width that
-                // C does not check the arguments of.
-                let bits = if function.value(value).bits == 32 {
+                // C does not check the arguments of. Strip PowerPC's architectural
+                // `& ~3` instruction-fetch alignment mask on `bctrl`.
+                let shown = self.strip_power_target_align(value);
+                let bits = if function.value(shown).bits == 32 {
                     32
                 } else {
                     64
                 };
                 let _ = write!(line.text, "((uint{bits}_t (*)())");
-                self.operand(line, value, UNARY);
+                self.operand(line, shown, UNARY);
                 line.text.push(')');
                 self.token_with(
                     line,
@@ -4782,9 +5210,34 @@ impl Printer<'_> {
             };
             self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
             line.text.push('(');
-            // The operand-roles layer: the operands of an ARM effect in the
-            // instruction's order, where the registers read do not show it.
-            if self.operand_roles
+            // PowerPC vector / Cell PPU intrinsics lowered with exact ordered
+            // `ValueId` operands (`reads.is_empty()`): print every non-memory
+            // argument cleanly in instruction order.
+            if let Effect::PowerVector { op, .. } = effect.as_ref()
+                && reads.is_empty()
+            {
+                for (arg_idx, &arg) in args.iter().enumerate() {
+                    if function.value(arg).class == Class::Mem {
+                        continue;
+                    }
+                    if !std::mem::replace(&mut first, false) {
+                        line.text.push_str(", ");
+                    }
+                    // For 128-bit vector loads (`lvx`/`lvlx`/`lvrx`), print
+                    // the effective address rather than `__load_le128(...)`.
+                    if arg_idx == 0
+                        && matches!(
+                            op.as_str(),
+                            "lvx" | "lvxl" | "lvlx" | "lvlxl" | "lvrx" | "lvrxl"
+                        )
+                        && let Op::Load { addr, .. } = function.value(arg).op
+                    {
+                        self.operand(line, addr, TERNARY + 1);
+                    } else {
+                        self.operand(line, arg, TERNARY + 1);
+                    }
+                }
+            } else if self.operand_roles
                 && self.effect_operands_by_role(line, id, effect, reads, args, &status_only)
             {
                 first = false;
@@ -5624,7 +6077,7 @@ impl Printer<'_> {
     /// later. It is printed there only when it is itself a variable, a
     /// constant or an entry value.
     fn stored_swap_readable(&self, swap: ValueId, inner: ValueId) -> bool {
-        self.summary.convention != Some(crate::ir::CallConvention::M68kGcc)
+        !emit::big_endian_memory(self.summary.convention)
             || self.tree.var(swap).is_none()
             || self.tree.var(inner).is_some()
             || matches!(
@@ -5633,14 +6086,12 @@ impl Printer<'_> {
             )
     }
 
-    /// 68000 family: an assignment of a byte swap that only big-endian
+    /// Big-endian targets: an assignment of a byte swap that only big-endian
     /// stores read. Each of them prints the wrapped value
     /// ([`Self::stored_swap_readable`]), so no text reads the variable.
     fn unread_stored_swap(&self, value: ValueId) -> bool {
         let function = self.function;
-        if self.summary.convention != Some(crate::ir::CallConvention::M68kGcc)
-            || function.value(value).bits <= 8
-        {
+        if !emit::big_endian_memory(self.summary.convention) || function.value(value).bits <= 8 {
             return false;
         }
         let Some(inner) = emit::whole_byte_swap(function, value) else {

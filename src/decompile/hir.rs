@@ -445,6 +445,12 @@ pub enum ValueOp {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         exceptions: bool,
     },
+    /// A PowerPC scalar floating-point operation (`Effect::PowerFloat`) with
+    /// its operands evaluated in exact instruction order.
+    PowerFloat {
+        op: crate::ir::PowerFloatOp,
+        single: bool,
+    },
 }
 
 /// An operation without a first-class `Op`. LDG retains its known input

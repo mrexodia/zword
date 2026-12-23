@@ -1353,6 +1353,31 @@ fn hide_saves(
     let mut pushed = Vec::new();
     for block in &function.blocks {
         for &id in &block.body {
+            // Hide prologue saves of preserved PowerPC VMX registers
+            // (`stvx v20..v31, r0, r1`) when nothing printed reads the slot.
+            if let Op::Intrinsic { name, args } = &function.value(id).op
+                && let Some(IntrinsicDef::Effect { effect, .. }) =
+                    function.intrinsics.get(*name as usize)
+                && let crate::ir::Effect::PowerVector { op, .. } = effect.as_ref()
+                && matches!(op.as_str(), "stvx" | "stvxl")
+                && args.len() >= 2
+                && let Op::LiveIn(var) = function.value(args[1]).op
+                && let Some(Variable::Register { root }) =
+                    function.vars.get(usize::from(var)).map(|v| &v.variable)
+                && root.starts_with("ppc_v")
+                && convention.preserves_register(root)
+                && let Some(offset) = entry_stack_offset(function, args[0], sp)
+                && !frame.escapes(offset)
+                && !read.iter().any(|&(start, bytes)| {
+                    start < offset.saturating_add(16) && offset < start.saturating_add(bytes)
+                })
+            {
+                kind[id as usize] = Kind::HiddenSave;
+                if !hidden.contains(root) {
+                    hidden.push(root.clone());
+                }
+                continue;
+            }
             let Op::Store { addr, v, .. } = function.value(id).op else {
                 continue;
             };

@@ -16,15 +16,35 @@ use std::borrow::Cow;
 
 /// Whether `name` prints as itself: ASCII letters, digits and `_ $ @ . :`,
 /// with C++ template arguments (`<`, `>`, `,`, `*`, `&` and spaces, inside
-/// balanced angle brackets only) and `~` at the start or after `::` (a
-/// destructor). Not empty, and not starting with a digit.
+/// balanced angle brackets only), `~` at the start or after `::` (a
+/// destructor), and the standard C++ allocation operators `operator new`,
+/// `operator new[]`, `operator delete`, `operator delete[]`. Not empty, and
+/// not starting with a digit.
 pub fn is_plain(name: &str) -> bool {
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes[0].is_ascii_digit() {
         return false;
     }
+    // Strip an optional trailing C++ `operator new/delete[[]]` suffix so
+    // standard allocation calls print cleanly instead of `operator\u{20}delete`.
+    let head = if let Some(prefix) = name
+        .strip_suffix("operator new[]")
+        .or_else(|| name.strip_suffix("operator delete[]"))
+        .or_else(|| name.strip_suffix("operator new"))
+        .or_else(|| name.strip_suffix("operator delete"))
+    {
+        if prefix.is_empty() {
+            return true;
+        }
+        if !prefix.ends_with("::") {
+            return false;
+        }
+        prefix.as_bytes()
+    } else {
+        bytes
+    };
     let mut depth = 0_usize;
-    for (at, &byte) in bytes.iter().enumerate() {
+    for (at, &byte) in head.iter().enumerate() {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'$' | b'@' | b'.' | b':' => {}
             b'<' => depth += 1,
@@ -35,7 +55,7 @@ pub fn is_plain(name: &str) -> bool {
                 depth -= 1;
             }
             b',' | b'*' | b'&' | b' ' if depth > 0 => {}
-            b'~' if at == 0 || bytes[..at].ends_with(b"::") => {}
+            b'~' if at == 0 || head[..at].ends_with(b"::") => {}
             _ => return false,
         }
     }
@@ -265,5 +285,23 @@ mod tests {
         assert_eq!(shown.matches("/*").count(), 1, "{shown}");
         assert_eq!(shown.matches("*/").count(), 1, "{shown}");
         assert!(shown.contains("a\\u{2b}b"), "{shown}");
+    }
+
+    #[test]
+    fn cpp_allocation_operators_are_plain() {
+        for name in [
+            "operator new",
+            "operator new[]",
+            "operator delete",
+            "operator delete[]",
+            "Foo::Bar::operator delete",
+            "Foo::operator new[]",
+        ] {
+            assert_eq!(display(name), name, "{name}");
+        }
+        assert_ne!(
+            display("operator delete; evil()"),
+            "operator delete; evil()"
+        );
     }
 }

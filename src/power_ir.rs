@@ -734,18 +734,21 @@ fn match_srwi5_write(effects: &[Effect]) -> Option<(usize, usize)> {
     if !matches!(right.as_ref(), Value::Constant { value: 1, .. }) {
         return None;
     }
-    let Value::Binary {
-        op: BinaryOp::RotateLeft,
-        left: src,
-        right: amount,
-        bits: 32,
-    } = left.as_ref()
-    else {
-        return None;
+    let src = match left.as_ref() {
+        Value::Binary {
+            op: BinaryOp::RotateLeft,
+            left: src,
+            right: amount,
+            bits: 32,
+        } if matches!(amount.as_ref(), Value::Constant { value: 27, .. }) => src,
+        Value::Binary {
+            op: BinaryOp::ShiftRight,
+            left: src,
+            right: amount,
+            bits: 32,
+        } if matches!(amount.as_ref(), Value::Constant { value: 5, .. }) => src,
+        _ => return None,
     };
-    if !matches!(amount.as_ref(), Value::Constant { value: 27, .. }) {
-        return None;
-    }
     let Value::Read { location } = src.as_ref() else {
         return None;
     };
@@ -1409,13 +1412,11 @@ impl Lifter {
         exact(effects)
     }
 
-    fn compare_operands(&self, wide: bool, signed: bool, register: u8) -> Value {
-        if wide {
-            self.read(register)
-        } else if self.bits == 32 {
+    fn compare_operands(&self, wide: bool, register: u8) -> Value {
+        if wide || self.bits == 32 {
             self.read(register)
         } else {
-            extend(self.read32(register), 64, signed)
+            self.read32(register)
         }
     }
 
@@ -1425,13 +1426,18 @@ impl Lifter {
         if wide && self.bits == 32 {
             return None; // 64-bit compares are not 32-bit code.
         }
-        let left = self.compare_operands(wide, signed, ra(word));
+        let cmp_bits: u16 = if wide || self.bits == 32 {
+            self.bits
+        } else {
+            32
+        };
+        let left = self.compare_operands(wide, ra(word));
         let value = if signed {
             i64::from(word as u16 as i16) as u64
         } else {
             u64::from(word as u16)
         };
-        let right = self.c(value);
+        let right = constant(value, cmp_bits);
         let field = ((word >> 23) & 7) as u8;
         *compared = Some((
             field,
@@ -1455,8 +1461,8 @@ impl Lifter {
         if wide && self.bits == 32 {
             return None;
         }
-        let left = self.compare_operands(wide, signed, ra(word));
-        let right = self.compare_operands(wide, signed, rb(word));
+        let left = self.compare_operands(wide, ra(word));
+        let right = self.compare_operands(wide, rb(word));
         let field = ((word >> 23) & 7) as u8;
         *compared = Some((
             field,
@@ -1750,6 +1756,30 @@ impl Lifter {
                         ),
                         false,
                     )
+                } else if sh != 0 && mb <= me && 32 - sh <= mb {
+                    // Non-wrapping right-shift + mask (e.g. `(x >> 5) & 1`).
+                    let shifted = binary(
+                        BinaryOp::ShiftRight,
+                        self.read32(rs),
+                        constant((32 - sh).into(), 32),
+                        32,
+                    );
+                    self.widen(
+                        binary(BinaryOp::And, shifted, constant(mask(mb, me, 32), 32), 32),
+                        false,
+                    )
+                } else if sh != 0 && mb <= me && me <= 31 - sh {
+                    // Non-wrapping left-shift + mask (e.g. `(x << 2) & 0x3fc`).
+                    let shifted = binary(
+                        BinaryOp::ShiftLeft,
+                        self.read32(rs),
+                        constant(sh.into(), 32),
+                        32,
+                    );
+                    self.widen(
+                        binary(BinaryOp::And, shifted, constant(mask(mb, me, 32), 32), 32),
+                        false,
+                    )
                 } else {
                     self.rotated_word(rs, constant(sh.into(), 32), mb, me)
                 }
@@ -1803,6 +1833,14 @@ impl Lifter {
                         constant(mbe.into(), 64),
                         64,
                     )
+                } else if sh != 0 && 64 - sh <= mbe {
+                    let shifted = binary(
+                        BinaryOp::ShiftRight,
+                        source.clone(),
+                        constant((64 - sh).into(), 64),
+                        64,
+                    );
+                    and(shifted, m)
                 } else if mbe == 0 {
                     rotl(constant(sh.into(), 64))
                 } else {
@@ -1819,6 +1857,14 @@ impl Lifter {
                         constant(sh.into(), 64),
                         64,
                     )
+                } else if sh != 0 && mbe <= 63 - sh {
+                    let shifted = binary(
+                        BinaryOp::ShiftLeft,
+                        source.clone(),
+                        constant(sh.into(), 64),
+                        64,
+                    );
+                    and(shifted, m)
                 } else {
                     and(rotl(constant(sh.into(), 64)), m)
                 }
@@ -1826,7 +1872,17 @@ impl Lifter {
             // rldic: rotate, keep bits mb..63-sh.
             2 => {
                 let m = mask(mbe, 63 - sh, 64);
-                and(rotl(constant(sh.into(), 64)), m)
+                if sh != 0 && mbe <= 63 - sh {
+                    let shifted = binary(
+                        BinaryOp::ShiftLeft,
+                        source.clone(),
+                        constant(sh.into(), 64),
+                        64,
+                    );
+                    and(shifted, m)
+                } else {
+                    and(rotl(constant(sh.into(), 64)), m)
+                }
             }
             // rldimi: insert under MASK(mb, 63-sh).
             3 => {
@@ -2800,7 +2856,25 @@ impl Lifter {
                     ),
                 )])
             }
-            "subc" | "addc" | "adde" | "subfe" | "addze" | "subfze" | "addme" | "subfme" => {
+            "subc" => {
+                if instruction.oe || rc {
+                    return None;
+                }
+                // subfc RT,RA,RB (printed subc RT,RB,RA) = RB - RA; CA = (RB >=u RA).
+                let left = self.read(b);
+                let right = self.read(a);
+                let sum = self.bin(BinaryOp::Subtract, left.clone(), right.clone());
+                let carry = select(
+                    MipsPredicate::Ltu,
+                    left,
+                    right,
+                    constant(0, 1),
+                    constant(1, 1),
+                    1,
+                );
+                exact(vec![self.write(t, sum), write_loc(ca_loc(), carry)])
+            }
+            "addc" | "adde" | "subfe" | "addze" | "subfze" | "addme" | "subfme" => {
                 if instruction.oe || rc {
                     return None;
                 }
@@ -2808,8 +2882,6 @@ impl Lifter {
                 let not = |v: Value| self.bin(BinaryOp::Xor, v, self.c(u64::MAX));
                 let (x, y, carry_in): (Value, Value, Option<Value>) = match m {
                     "addc" => (self.read(a), self.read(b), None),
-                    // subfc RT,RA,RB (printed subc RT,RB,RA) = ~RA + RB + 1.
-                    "subc" => (not(self.read(a)), self.read(b), Some(self.c(1))),
                     "adde" => (self.read(a), self.read(b), Some(ca())),
                     "subfe" => (not(self.read(a)), self.read(b), Some(ca())),
                     "addze" => (self.read(a), self.c(0), Some(ca())),
@@ -2984,6 +3056,8 @@ impl Lifter {
                 };
                 let operands = if matches!(m, "lvsl" | "lvsr") {
                     vec![addr]
+                } else if mem_bits < 128 {
+                    vec![self.load(self.indexed(a, b), mem_bits, false)]
                 } else {
                     vec![read_loc(Location::Memory {
                         address: self.indexed(a, b),
