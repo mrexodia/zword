@@ -5843,13 +5843,39 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// Whether `(var, cause)` is a pending secondary call-result register
+    /// (such as `ppc_f1`, `xmm0`, `v0`, `ppc_r4`) that
+    /// `call_results::name_extra_results` will promote into `Op::CallResult`.
+    fn is_pending_call_result(
+        &self,
+        var: VarId,
+        cause: InsnIx,
+        call_convs: &IdMap<InsnIx, CallConvention>,
+    ) -> bool {
+        let Some(&convention) = call_convs.get(&cause) else {
+            return false;
+        };
+        let Variable::Register { root } = &self.var_list()[usize::from(var)].variable else {
+            return false;
+        };
+        super::call_results::extra_result_registers(convention).contains(&root.as_str())
+    }
+
     /// Whether a phi input is an unknown: uncreated, created, or a phi
     /// already found to merge only unknowns.
-    fn input_is_unknown(&self, reach: Reach, merged: &[bool]) -> bool {
+    fn input_is_unknown(
+        &self,
+        reach: Reach,
+        merged: &[bool],
+        call_convs: &IdMap<InsnIx, CallConvention>,
+    ) -> bool {
         match reach {
-            Reach::Lazy { .. } | Reach::Dropped(_) => true,
+            Reach::Lazy { cause, var } => !self.is_pending_call_result(var, cause, call_convs),
+            Reach::Dropped(_) => true,
             Reach::Value(id) => match &self.function.values[id as usize].op {
-                Op::Unknown { .. } => true,
+                Op::Unknown { var, cause } => {
+                    !self.is_pending_call_result(*var, *cause, call_convs)
+                }
                 Op::Phi { .. } => merged.get(id as usize).copied().unwrap_or(false),
                 _ => false,
             },
@@ -5866,24 +5892,28 @@ impl<'a> Builder<'a> {
             .iter()
             .flat_map(|block| block.phis.iter().copied())
             .collect();
+        // Index call instructions by `InsnIx` so phis carrying pending extra
+        // call-result registers (directly or copied via e.g. `fmr f31, f1`)
+        // stay intact until `call_results::name_extra_results` promotes them.
+        let mut call_convs: IdMap<InsnIx, CallConvention> = IdMap::default();
+        if self.options.call_results {
+            for block in &self.function.blocks {
+                for &id in &block.body {
+                    let value = &self.function.values[id as usize];
+                    if let Op::Call(site) = &value.op
+                        && let Some(convention) = site.convention
+                        && let [insn] = self.function.origins.members(value.origin)
+                    {
+                        call_convs.insert(*insn, convention);
+                    }
+                }
+            }
+        }
         // Greatest fixed point: assume every phi merges only unknowns and
         // withdraw the assumption wherever another value flows in.
         let mut merged = vec![false; self.function.values.len()];
         for &phi in &phis {
-            // Keep phis on PowerPC float/vector call-return registers so
-            // `call_results::name_extra_results` can promote each branch's
-            // call result separately (e.g. `if (c) f = a(); else f = b();`).
-            let keep_for_call_result = self.options.call_results
-                && matches!(
-                    self.function.values[phi as usize].op,
-                    Op::Phi { var, .. }
-                        if matches!(
-                            &self.var_list()[usize::from(var)].variable,
-                            Variable::Register { root }
-                                if matches!(root.as_str(), "ppc_f1" | "ppc_f2" | "ppc_v2")
-                        )
-                );
-            merged[phi as usize] = !keep_for_call_result;
+            merged[phi as usize] = true;
         }
         loop {
             let mut changed = false;
@@ -5898,7 +5928,7 @@ impl<'a> Builder<'a> {
                 self.budget.spend(inputs.len() as u64 + 1)?;
                 if inputs
                     .iter()
-                    .any(|&(_, reach)| !self.input_is_unknown(reach, &merged))
+                    .any(|&(_, reach)| !self.input_is_unknown(reach, &merged, &call_convs))
                 {
                     merged[phi as usize] = false;
                     changed = true;

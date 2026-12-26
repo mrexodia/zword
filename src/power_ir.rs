@@ -187,6 +187,10 @@ struct Lifter {
     /// (used to size PS3 Cell LV2 `sc` syscall operand lists without
     /// hallucinating unused incoming registers).
     last_r11_imm: Option<u32>,
+    /// True when the enclosing function never touches XER[SO] (`mtxer`,
+    /// `mfxer`, `mcrxr`, or `OE=1` arithmetic), so architected `CR[SO]`
+    /// copies from `XER[SO]` are constant zero rather than an unknown read.
+    assume_xer_so_zero: bool,
 }
 
 /// Recognized out-of-line PowerPC/SNC prologue callee-save millicode
@@ -811,9 +815,55 @@ pub(crate) fn fold_power_idioms(ir: &mut crate::ir::FunctionIr) {
     }
 }
 
+/// Whether any instruction in `graph` reads or writes `XER[SO]` (`mtxer`,
+/// `mfxer`, `mcrxr`, or an `OE=1` overflow-setting fixed-point op).
+pub(crate) fn graph_uses_xer_so(graph: &crate::analysis::FunctionGraph, variant: Variant) -> bool {
+    for block in &graph.blocks {
+        for record in &block.instructions {
+            let Some((word, _)) = record_words(variant, &record.bytes.as_str()) else {
+                continue;
+            };
+            if (word >> 26) != 31 {
+                continue;
+            }
+            let xo = (word >> 1) & 0x3ff;
+            match xo {
+                // mfxer / mtxer (SPR 1)
+                339 | 467 => {
+                    let spr = ((word >> 16) & 31) | (((word >> 11) & 31) << 5);
+                    if spr == 1 {
+                        return true;
+                    }
+                }
+                // mcrxr
+                512 => return true,
+                // OE=1 fixed-point overflow-setting forms (xo = base | 512)
+                520 | 522 | 552 | 616 | 648 | 650 | 712 | 714 | 744 | 745 | 746 | 747 | 778
+                | 969 | 971 | 1001 | 1003 => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 /// Lift every record of a block in order. `entry` is the function's entry
 /// address: on 64-bit ELFv2 code, r12 holds it there by the ABI.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by block-level unit tests")
+)]
 pub(crate) fn lift_block(block: &Block, variant: Variant, entry: u64) -> Vec<InstructionIr> {
+    lift_block_with_xer_so(block, variant, entry, false)
+}
+
+/// Like [`lift_block`], with function-level `assume_xer_so_zero` knowledge.
+pub(crate) fn lift_block_with_xer_so(
+    block: &Block,
+    variant: Variant,
+    entry: u64,
+    assume_xer_so_zero: bool,
+) -> Vec<InstructionIr> {
     let mut lifter = Lifter {
         variant,
         names: names(variant),
@@ -821,6 +871,7 @@ pub(crate) fn lift_block(block: &Block, variant: Variant, entry: u64) -> Vec<Ins
         fields: Default::default(),
         entry,
         last_r11_imm: None,
+        assume_xer_so_zero,
     };
     let mut previous_end = None;
     block
@@ -1160,11 +1211,16 @@ impl Lifter {
         };
         let eq = bit(MipsPredicate::Eq, left, right);
         let base = 4 * (field & 7);
+        let so = if self.assume_xer_so_zero {
+            constant(0, 1)
+        } else {
+            read_loc(reg(SO, 0, 1))
+        };
         vec![
             write_loc(Self::cr_bit(base), lt),
             write_loc(Self::cr_bit(base + 1), gt),
             write_loc(Self::cr_bit(base + 2), eq),
-            write_loc(Self::cr_bit(base + 3), read_loc(reg(SO, 0, 1))),
+            write_loc(Self::cr_bit(base + 3), so),
         ]
     }
 
@@ -3134,7 +3190,14 @@ impl Lifter {
                     write_loc(Self::cr_bit(0), constant(0, 1)),
                     write_loc(Self::cr_bit(1), constant(0, 1)),
                     write_loc(Self::cr_bit(2), constant(1, 1)),
-                    write_loc(Self::cr_bit(3), read_loc(reg(SO, 0, 1))),
+                    write_loc(
+                        Self::cr_bit(3),
+                        if self.assume_xer_so_zero {
+                            constant(0, 1)
+                        } else {
+                            read_loc(reg(SO, 0, 1))
+                        },
+                    ),
                 ]);
             }
             "tw" | "td" | "twu" | "trap" if rt(word) == 31 => {
@@ -3607,5 +3670,33 @@ mod tests {
                 reason: "PowerPC sc is not modelled".into()
             }]
         );
+    }
+
+    #[test]
+    fn xer_so_zero_elides_cr_so_read_when_function_never_touches_xer() {
+        // cmpwi cr0, r3, 0 = 0x2c03_0000
+        let block = Block {
+            start: 0x1000,
+            instructions: vec![record(0x1000, 0x2c03_0000, Variant::CellPpu, "next")],
+            successors: smallvec::SmallVec::new(),
+        };
+        let lifted_zero = lift_block_with_xer_so(&block, Variant::CellPpu, 0x1000, true);
+        assert!(matches!(
+            lifted_zero[0].effects.last(),
+            Some(Effect::Write {
+                destination: Location::Register { slice },
+                value: Value::Constant { value: 0, bits: 1 },
+                ..
+            }) if slice.root == "ppc_cr0_so"
+        ));
+        let lifted_raw = lift_block_with_xer_so(&block, Variant::CellPpu, 0x1000, false);
+        assert!(matches!(
+            lifted_raw[0].effects.last(),
+            Some(Effect::Write {
+                destination: Location::Register { slice },
+                value: Value::Read { .. },
+                ..
+            }) if slice.root == "ppc_cr0_so"
+        ));
     }
 }

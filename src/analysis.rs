@@ -135,6 +135,9 @@ impl TableProposals {
 /// for imports; a defined function that really never returns is still found
 /// by the bounded return-path traversal.
 pub(crate) fn is_noreturn_name(name: &str, defined: bool) -> bool {
+    // PowerPC64 ELFv1 / Cell PPU code symbols carry a leading `.` (e.g.
+    // `.__cxa_throw`, `.abort`, `._Unwind_Resume`).
+    let name = name.strip_prefix('.').unwrap_or(name);
     /// `err(3)` and friends of BSD libc, and the C++ `terminate`.
     const IMPORT_ONLY: &[&str] = &["err", "errx", "verr", "verrx", "terminate"];
     if defined && IMPORT_ONLY.contains(&name) {
@@ -186,9 +189,14 @@ pub(crate) fn is_noreturn_name(name: &str, defined: bool) -> bool {
         "_Unwind_Resume",
         "_ZSt9terminatev",
         "_ZSt10unexpectedv",
+        "_ZN10__cxxabiv112__unexpectedEPFvvE",
         "?terminate@@YAXXZ",
         "terminate",
         "__std_terminate",
+        // Cell LV2 thread/process termination
+        "sys_ppu_thread_exit",
+        "sys_process_exit",
+        "_sys_process_exit",
         "_CxxThrowException",
         "__ExceptionPtrRethrow",
         // Objective-C runtime (declared `__attribute__((noreturn))` in
@@ -4512,7 +4520,15 @@ pub(crate) fn settles_pe_noreturn_closure(image: &Image) -> bool {
 /// [`settles_noreturn_closure`] by format and architecture name, for the
 /// analyzer id of a stored graph.
 pub(crate) fn noreturn_closure_applies(format: &str, architecture: &str) -> bool {
-    format == "elf" && matches!(architecture, "x86_64" | "aarch64")
+    format == "elf"
+        && matches!(
+            architecture,
+            "x86_64"
+                | "aarch64"
+                | crate::power::PPC64_ARCHITECTURE
+                | crate::power::PPC64LE_ARCHITECTURE
+                | "cell_ppu"
+        )
 }
 
 /// `analyze_function` with PE x64 language handlers read by kind, whatever
@@ -10736,7 +10752,17 @@ mod tests {
             assert!(is_noreturn_name(name, false), "{name}");
             assert!(!is_noreturn_name(name, true), "{name}");
         }
-        for name in ["abort", "exit", "__stack_chk_fail", "ExitProcess"] {
+        for name in [
+            "abort",
+            "exit",
+            "__stack_chk_fail",
+            "ExitProcess",
+            ".abort",
+            ".__cxa_throw",
+            "._Unwind_Resume",
+            "._ZSt9terminatev",
+            ".sys_ppu_thread_exit",
+        ] {
             assert!(is_noreturn_name(name, false), "{name}");
             assert!(is_noreturn_name(name, true), "{name}");
         }

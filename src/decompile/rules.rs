@@ -170,9 +170,14 @@ pub const BIT_TEST_UPDATE: RuleId = 101;
 pub const COND_AARCH64_SIGNED_ADD: RuleId = 102;
 pub const MBA_ADD: RuleId = 103;
 pub const MBA_CARRY_ADD: RuleId = 104;
+pub const AND_AND_CONSTANT: RuleId = 105;
+pub const OR_OR_CONSTANT: RuleId = 106;
+pub const AND_OR_CONSTANT: RuleId = 107;
+pub const OR_AND_ABSORB: RuleId = 108;
+pub const EXTRACT_LOW_BITWISE: RuleId = 109;
 
 /// One past the largest rule identifier.
-pub const RULE_ID_LIMIT: usize = 105;
+pub const RULE_ID_LIMIT: usize = 110;
 
 macro_rules! rule {
     ($id:ident, $kind:ident, $apply:ident) => {
@@ -214,8 +219,12 @@ pub static RULES: &[Rule] = &[
     rule!(AND_ZERO, And, and_zero),
     rule!(AND_ONES, And, and_ones),
     rule!(AND_ZERO_EXTENDED, And, and_zero_extended),
+    rule!(AND_AND_CONSTANT, And, and_and_constant),
+    rule!(AND_OR_CONSTANT, And, and_or_constant),
     rule!(OR_ZERO, Or, or_zero),
     rule!(OR_ONES, Or, or_ones),
+    rule!(OR_OR_CONSTANT, Or, or_or_constant),
+    rule!(OR_AND_ABSORB, Or, or_and_absorb),
     rule!(MUL_ONE, Mul, mul_one),
     rule!(MUL_ZERO, Mul, mul_zero),
     rule!(SHIFT_ZERO_COUNT, Shift, shift_zero_count),
@@ -231,6 +240,7 @@ pub static RULES: &[Rule] = &[
     rule!(EXTRACT_EXT, Extract, extract_ext),
     rule!(EXTRACT_EXTRACT, Extract, extract_extract),
     rule!(EXTRACT_INSERT, Extract, extract_insert),
+    rule!(EXTRACT_LOW_BITWISE, Extract, extract_low_bitwise),
     rule!(FOLD_INSERT, Insert, fold_insert),
     rule!(INSERT_WHOLE, Insert, insert_whole),
     rule!(INSERT_SAME_BITS, Insert, insert_same_bits),
@@ -721,6 +731,111 @@ fn or_ones(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     (right == ones).then_some(Action::Rewrite(Op::constant(ones)))
 }
 
+/// `(x & c1) & c2` becomes `x & (c1 & c2)`.
+fn and_and_constant(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    let (a, outer) = binary_with_right_constant(cx, v, BinaryOp::And)?;
+    let (x, inner) = binary_with_right_constant(cx, a, BinaryOp::And)?;
+    let bits = cx.bits(v);
+    if cx.bits(a) != bits || cx.bits(x) != bits {
+        return None;
+    }
+    let (_, _, outer_constant) = cx.bin(v)?;
+    let (_, _, inner_constant) = cx.bin(a)?;
+    cx.consume(a);
+    cx.consume(inner_constant);
+    cx.consume(outer_constant);
+    let combined = inner & outer & low_mask(bits);
+    if combined == 0 {
+        return Some(Action::Rewrite(Op::constant(0)));
+    }
+    let mask = cx.make_const(combined, bits)?;
+    Some(Action::Rewrite(Op::Bin(BinaryOp::And, x, mask)))
+}
+
+/// `(x | c1) | c2` becomes `x | (c1 | c2)`.
+fn or_or_constant(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    let (a, outer) = binary_with_right_constant(cx, v, BinaryOp::Or)?;
+    let (x, inner) = binary_with_right_constant(cx, a, BinaryOp::Or)?;
+    let bits = cx.bits(v);
+    if cx.bits(a) != bits || cx.bits(x) != bits {
+        return None;
+    }
+    let (_, _, outer_constant) = cx.bin(v)?;
+    let (_, _, inner_constant) = cx.bin(a)?;
+    cx.consume(a);
+    cx.consume(inner_constant);
+    cx.consume(outer_constant);
+    let combined = (inner | outer) & low_mask(bits);
+    let mask = cx.make_const(combined, bits)?;
+    Some(Action::Rewrite(Op::Bin(BinaryOp::Or, x, mask)))
+}
+
+/// `((x & m) | c) & k` becomes `(x & (m & k)) | (c & k)` (collapsing to `c & k`
+/// when `m & k == 0`), and `(x | c) & k` becomes `x & k` when `c & k == 0`.
+fn and_or_constant(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    let (or_id, k) = binary_with_right_constant(cx, v, BinaryOp::And)?;
+    let (lhs, c) = binary_with_right_constant(cx, or_id, BinaryOp::Or)?;
+    let bits = cx.bits(v);
+    if cx.bits(or_id) != bits || cx.bits(lhs) != bits {
+        return None;
+    }
+    let (_, _, k_id) = cx.bin(v)?;
+    let (_, _, c_id) = cx.bin(or_id)?;
+    if let Some((x, m)) = binary_with_right_constant(cx, lhs, BinaryOp::And)
+        && cx.bits(x) == bits
+    {
+        let (_, _, m_id) = cx.bin(lhs)?;
+        let new_m = m & k & low_mask(bits);
+        let new_c = c & k & low_mask(bits);
+        cx.consume(or_id);
+        cx.consume(lhs);
+        cx.consume(m_id);
+        cx.consume(c_id);
+        cx.consume(k_id);
+        if new_m == 0 {
+            return Some(Action::Rewrite(Op::constant(new_c)));
+        }
+        let mask = cx.make_const(new_m, bits)?;
+        if new_c == 0 {
+            return Some(Action::Rewrite(Op::Bin(BinaryOp::And, x, mask)));
+        }
+        let masked = cx.make(Op::Bin(BinaryOp::And, x, mask), bits, Class::Int)?;
+        let kept = cx.make_const(new_c, bits)?;
+        return Some(Action::Rewrite(Op::Bin(BinaryOp::Or, masked, kept)));
+    }
+    if (c & k) == 0 {
+        cx.consume(or_id);
+        cx.consume(c_id);
+        return Some(Action::Rewrite(Op::Bin(BinaryOp::And, lhs, k_id)));
+    }
+    None
+}
+
+/// `(x & m) | c` drops mask bits already forced to 1 by `c`: `(x & (m & !c)) | c`.
+fn or_and_absorb(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    let (and_id, c) = binary_with_right_constant(cx, v, BinaryOp::Or)?;
+    let (x, m) = binary_with_right_constant(cx, and_id, BinaryOp::And)?;
+    let bits = cx.bits(v);
+    if cx.bits(and_id) != bits || cx.bits(x) != bits {
+        return None;
+    }
+    if (m & c) == 0 {
+        return None;
+    }
+    let (_, _, c_id) = cx.bin(v)?;
+    let (_, _, m_id) = cx.bin(and_id)?;
+    let new_m = (m & !c) & low_mask(bits);
+    cx.consume(and_id);
+    cx.consume(m_id);
+    if new_m == 0 {
+        cx.consume(c_id);
+        return Some(Action::Rewrite(Op::constant(c & low_mask(bits))));
+    }
+    let mask = cx.make_const(new_m, bits)?;
+    let masked = cx.make(Op::Bin(BinaryOp::And, x, mask), bits, Class::Int)?;
+    Some(Action::Rewrite(Op::Bin(BinaryOp::Or, masked, c_id)))
+}
+
 fn mul_one(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     let (a, right) = binary_with_right_constant(cx, v, BinaryOp::Multiply)?;
     (right == 1).then_some(Action::Forward(a))
@@ -936,6 +1051,41 @@ fn extract_insert(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
             return Some(Action::Forward(into));
         }
         return Some(Action::Rewrite(Op::Extract { lo, v: into }));
+    }
+    None
+}
+
+/// Low-bit extraction drops masked terms or constants whose bits lie entirely
+/// above the extracted width (e.g. `(uint32_t)((x & 0xffffffff00000000) | c)`).
+fn extract_low_bitwise(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    let Op::Extract { lo: 0, v: a } = cx.op(v) else {
+        return None;
+    };
+    let low = low_mask(cx.bits(v));
+    let zero_in_low = |cx: &mut Cx<'_>, id: ValueId| -> bool {
+        if let Some(c) = cx.constant(id) {
+            return (c & low) == 0;
+        }
+        if let Some((BinaryOp::And, _, k_id)) = cx.bin(id)
+            && let Some(k) = cx.constant(k_id)
+        {
+            return (k & low) == 0;
+        }
+        false
+    };
+    if zero_in_low(cx, a) {
+        cx.consume(a);
+        return Some(Action::Rewrite(Op::constant(0)));
+    }
+    if let Some((BinaryOp::Or, lhs, rhs)) = cx.bin(a) {
+        if zero_in_low(cx, lhs) {
+            cx.consume(a);
+            return Some(Action::Rewrite(Op::Extract { lo: 0, v: rhs }));
+        }
+        if zero_in_low(cx, rhs) {
+            cx.consume(a);
+            return Some(Action::Rewrite(Op::Extract { lo: 0, v: lhs }));
+        }
     }
     None
 }

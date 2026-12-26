@@ -64,7 +64,13 @@ const PIECE: usize = 1024;
 /// A64 or x86-64 function outside an ARM64X scope. The caller decides
 /// which images use it at all (`AnalysisProfile::Current` on ELF).
 pub(super) fn applies(isa: InstructionSet) -> bool {
-    matches!(isa, InstructionSet::X86 | InstructionSet::Aarch64) && !hybrid_scope::active()
+    matches!(
+        isa,
+        InstructionSet::X86
+            | InstructionSet::Aarch64
+            | InstructionSet::Power(_)
+            | InstructionSet::Cell(crate::cell_decode::CellIsa::Ppu)
+    ) && !hybrid_scope::active()
 }
 
 /// Calls in `graph` that evidence says do not return, as

@@ -5114,6 +5114,10 @@ fn lift_function_with_layers(
         && graph.architecture == "mipsel"
         && matches!(graph.format.as_str(), "elf" | "ps-x-exe"))
     .then(|| mips_delay::decoded_graph(graph));
+    let power_variant = crate::power::Variant::for_architecture(&graph.architecture)
+        .filter(|_| matches!(graph.format.as_str(), "elf" | "raw_region"));
+    let power_assume_xer_so_zero =
+        power_variant.is_some_and(|variant| !crate::power_ir::graph_uses_xer_so(graph, variant));
     let mut blocks: Vec<IrBlock> = graph
         .blocks
         .iter()
@@ -5126,11 +5130,15 @@ fn lift_function_with_layers(
             let mut riscv = crate::riscv::Xlen::for_architecture(&graph.architecture)
                 .filter(|_| graph.format == "elf")
                 .map(|xlen| crate::riscv_ir::lift_block(block, xlen).into_iter());
-            let mut power = crate::power::Variant::for_architecture(&graph.architecture)
-                .filter(|_| matches!(graph.format.as_str(), "elf" | "raw_region"))
-                .map(|variant| {
-                    crate::power_ir::lift_block(block, variant, graph.entry).into_iter()
-                });
+            let mut power = power_variant.map(|variant| {
+                crate::power_ir::lift_block_with_xer_so(
+                    block,
+                    variant,
+                    graph.entry,
+                    power_assume_xer_so_zero,
+                )
+                .into_iter()
+            });
             let mut sparc = crate::sparc::Variant::for_architecture(&graph.architecture)
                 .filter(|_| graph.format == "elf")
                 .map(|variant| crate::sparc_ir::lift_block(block, variant).into_iter());
