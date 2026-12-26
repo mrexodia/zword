@@ -2594,7 +2594,11 @@ pub(crate) fn pointer_format(image: &Image) -> (usize, bool, bool) {
             | InstructionSet::R5900
             | InstructionSet::Cell(_)
             | InstructionSet::Riscv(crate::riscv::Xlen::Rv32)
-            | InstructionSet::Power(crate::power::Variant::Ppc32 | crate::power::Variant::Espresso)
+            | InstructionSet::Power(
+                crate::power::Variant::Ppc32
+                | crate::power::Variant::Espresso
+                | crate::power::Variant::CellPpu,
+            )
             | InstructionSet::Sparc(crate::sparc::Variant::Sparc32),
         ) => (4, false),
         // NE data holds 16-bit offsets; far pointers carry a selector.
@@ -2622,7 +2626,9 @@ pub(crate) fn pointer_format(image: &Image) -> (usize, bool, bool) {
                 crate::power::Variant::Ppc32
                     | crate::power::Variant::Espresso
                     | crate::power::Variant::Ppc64
-            ) | InstructionSet::Sparc(_)
+                    | crate::power::Variant::CellPpu
+            ) | InstructionSet::Cell(_)
+                | InstructionSet::Sparc(_)
         )
     ) || matches!(isa, Some(InstructionSet::Mips(variant)) if variant.big_endian);
     (width, thumb, big_endian)

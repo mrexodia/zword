@@ -13,6 +13,7 @@
 //! Ghidra database is read, nothing read is executed, and zword runs
 //! nothing it writes.
 
+#[cfg(feature = "cli")]
 pub mod cli;
 pub mod export;
 pub mod ghidra_xml;

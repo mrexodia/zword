@@ -54,7 +54,9 @@ mod aarch64;
 mod aarch64_ext;
 mod aarch64_jump_table;
 pub mod aea;
+#[cfg(feature = "apple-crypto")]
 pub mod aea_crypto;
+#[cfg(feature = "apple-crypto")]
 pub mod aea_reader;
 pub mod analysis;
 pub mod android_jni;
@@ -86,7 +88,9 @@ pub mod cil_store;
 pub mod cil_sweep;
 pub mod clr;
 pub mod coff_obj;
+#[cfg(feature = "apple-crypto")]
 pub mod cryptex;
+#[cfg(feature = "apple-crypto")]
 pub mod cryptex_agent;
 mod dalvik_calls;
 mod dalvik_exceptions;
@@ -107,6 +111,7 @@ pub mod discovery;
 pub mod dmg;
 mod dyld_analysis;
 pub mod dyld_cache;
+#[cfg(feature = "cli")]
 pub mod dyld_cli;
 pub mod dyld_code;
 pub mod dyld_inplace;
@@ -136,7 +141,9 @@ pub mod image;
 pub mod img4;
 pub mod img4_decode;
 // Apple boot-chain, SEP and platform firmware formats.
+#[cfg(feature = "apple-crypto")]
 pub mod build_manifest;
+#[cfg(feature = "apple-crypto")]
 pub mod build_manifest_plist;
 pub mod devicetree;
 pub mod firmware_base;
@@ -146,6 +153,7 @@ mod i386_plt;
 pub mod i64;
 pub mod iboot;
 pub mod iboot_symbols;
+#[cfg(feature = "apple-crypto")]
 pub mod im4m;
 mod im4m_der;
 mod im4m_digest;
@@ -153,6 +161,7 @@ pub mod img4_crypt;
 mod img4_crypt_aes;
 pub mod instruction_window;
 mod io_stats;
+#[cfg(feature = "apple-crypto")]
 pub mod ipsw;
 pub mod ir;
 pub mod iso9660;
@@ -224,6 +233,7 @@ pub mod pe_resources;
 pub mod quick_refs;
 mod r5900;
 pub mod raw_firmware;
+#[cfg(feature = "cli")]
 pub mod raw_firmware_cli;
 #[cfg(test)]
 mod recursion_probe;
@@ -242,7 +252,9 @@ pub mod snapshot_verify;
 // Uses FFI the standard library does not cover (SUP-A1).
 #[allow(unsafe_code)]
 pub mod source_index;
+#[cfg(feature = "source-rust")]
 mod source_rust;
+#[cfg(feature = "source-rust")]
 pub mod source_symbols;
 pub mod ssa;
 // Uses FFI the standard library does not cover (SUP-A1).
@@ -288,6 +300,8 @@ pub mod debugger;
 // More processors: PowerPC (batch 10b, procs track).
 mod power;
 mod power_ir;
+pub use power_ir::power_prologue_frame_size;
+mod power_jump_table;
 mod power_plt;
 
 // Patching a binary (batch 10b, patch track).

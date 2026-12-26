@@ -29,6 +29,7 @@ mod asm_a64_samples;
 #[cfg(test)]
 mod asm_tests;
 mod asm_x86;
+#[cfg(feature = "cli")]
 pub mod cli;
 pub mod layout;
 pub mod preview;

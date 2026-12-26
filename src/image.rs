@@ -152,6 +152,21 @@ pub struct PeCliDirectory {
     pub size: u32,
 }
 
+/// Single-pass container metadata exposed for embedders from [`Image`]'s cached
+/// tables (imports, exports, import slots, ELF/PE/Mach-O function symbols, and
+/// Go `.gopclntab` symbols).
+#[derive(Debug, Clone, Default)]
+pub struct EmbedderMetadata {
+    /// `(slot_va, api_name)` pairs for IAT / GOT / Mach-O symbol pointer slots.
+    pub import_slots: Vec<(u64, String)>,
+    /// Canonical deduplicated import names (`dll!func` or symbol name).
+    pub imports: Vec<String>,
+    /// Deduplicated exported symbol names.
+    pub exports: Vec<String>,
+    /// Recovered function symbol names keyed by virtual address (Thumb bit cleared).
+    pub function_symbols: BTreeMap<u64, String>,
+}
+
 /// Tables read from the image the first time an analysis asks for them, each
 /// a function of the image's bytes alone. Every handle opened on one paged
 /// verified capture shares one set (see [`input::PagedSnapshot`]): a sweep
@@ -497,6 +512,10 @@ pub struct Image {
     pub info: ImageInfo,
     path: PathBuf,
     file: Mutex<ImageInput>,
+    /// Lock-free in-memory mirror of source 0 (up to 256 MiB) so hot code/data
+    /// reads (`traverse_for_refinement`, `proof_graph`, `stub_slot`, `jump_table`)
+    /// avoid per-read `Mutex::lock` + `File::seek`/`read` kernel syscalls.
+    source0_cache: OnceLock<Option<Arc<[u8]>>>,
     elf_metadata: ElfMetadata,
     function_evidence: FunctionEvidence,
     /// What opening the image left unread, and why.
@@ -1248,6 +1267,330 @@ impl Image {
         Self::open_input(path, file.into())
     }
 
+    /// Open an in-memory image snapshot without staging a temporary file.
+    pub fn open_bytes(label: &Path, bytes: Arc<[u8]>) -> Result<Self> {
+        Self::open_input(label, ImageInput::from_bytes(bytes))
+    }
+
+    /// Open an in-memory relocatable object (AMD64/ARM64 COFF `.obj` including
+    /// `/bigobj`, or ELF64 x86-64/AArch64 `.o`) by laying out its sections and
+    /// applying relocations into a synthetic linked PE32+ or ELF64 image.
+    pub fn open_relocatable_bytes(label: &Path, bytes: &[u8]) -> Result<Self> {
+        if let Some(kind) = crate::coff_obj::probe(bytes, bytes.len() as u64) {
+            if let Some(reason) = crate::coff_obj::unsupported_reason(kind) {
+                bail!("{reason}");
+            }
+            let laid_out = crate::coff_obj::layout(bytes, "")?;
+            return Self::open_bytes(label, Arc::from(laid_out.bytes));
+        }
+        if crate::elf_rel::relocatable_architecture(bytes).is_some() {
+            let laid_out = crate::elf_rel::layout(bytes, "")?;
+            return Self::open_bytes(label, Arc::from(laid_out.bytes));
+        }
+        if let Some(reason) = crate::elf_rel::unsupported_reason(bytes) {
+            bail!("{reason}");
+        }
+        bail!("unsupported or unrecognized relocatable object")
+    }
+
+    /// Open a headerless raw code / shellcode region mapped at `base_address`
+    /// without staging a temporary file.
+    ///
+    /// Supports `"i386"`, `"x86_64"`, `"arm"`, and `"aarch64"`. For `"arm"`,
+    /// `arm_thumb` selects whether the entry and core execute in Thumb mode.
+    pub fn from_raw_region(
+        architecture: &str,
+        base_address: u64,
+        bytes: Arc<[u8]>,
+        entry: Option<u64>,
+        arm_thumb: bool,
+    ) -> Result<Self> {
+        ensure!(!bytes.is_empty(), "raw code region must be non-empty");
+        let len = bytes.len() as u64;
+        let segment = Segment {
+            name: Some(".raw".to_owned()),
+            address: base_address,
+            memory_size: len,
+            file_offset: 0,
+            file_size: len,
+            readable: true,
+            writable: false,
+            executable: true,
+        };
+        Self::from_raw_segments(
+            architecture,
+            vec![segment],
+            bytes,
+            Some(entry.unwrap_or(base_address)),
+            arm_thumb,
+        )
+    }
+
+    /// Open an in-memory image built from explicit virtual [`Segment`]
+    /// mappings over a backing byte buffer without staging a temporary file.
+    ///
+    /// Supports `"i386"`, `"x86_64"`, `"arm"`, and `"aarch64"`. Every segment
+    /// must fit within `bytes` and within the architecture's virtual address
+    /// space.
+    pub fn from_raw_segments(
+        architecture: &str,
+        segments: Vec<Segment>,
+        bytes: Arc<[u8]>,
+        entry: Option<u64>,
+        arm_thumb: bool,
+    ) -> Result<Self> {
+        ensure!(!bytes.is_empty(), "raw segment backing must be non-empty");
+        ensure!(
+            !segments.is_empty(),
+            "raw image requires at least one segment"
+        );
+        let canonical_arch = match architecture {
+            "i386" | "x86" => "i386",
+            "x86_64" | "amd64" => "x86_64",
+            "arm" | "arm32" => "arm",
+            "aarch64" | "arm64" => "aarch64",
+            "ppc" => "ppc",
+            "ppc64" => "ppc64",
+            "ppc64le" => "ppc64le",
+            "cell_ppu" => "cell_ppu",
+            other => bail!("unsupported raw region architecture: {other}"),
+        };
+        let buf_len = bytes.len() as u64;
+        for seg in &segments {
+            let va_end = seg
+                .address
+                .checked_add(seg.memory_size)
+                .context("raw segment virtual address overflow")?;
+            if matches!(canonical_arch, "i386" | "arm" | "ppc" | "cell_ppu")
+                && va_end > (1_u64 << 32)
+            {
+                bail!("32-bit raw segment exceeds 4 GiB address space");
+            }
+            let file_end = seg
+                .file_offset
+                .checked_add(seg.file_size)
+                .context("raw segment file offset overflow")?;
+            ensure!(
+                file_end <= buf_len,
+                "raw segment file range [0x{:x}, 0x{:x}) exceeds buffer length 0x{:x}",
+                seg.file_offset,
+                file_end,
+                buf_len
+            );
+        }
+        let resolved_entry = entry.or_else(|| {
+            segments
+                .iter()
+                .find(|s| s.executable && s.memory_size > 0)
+                .or_else(|| segments.first())
+                .map(|s| s.address)
+        });
+        if let Some(ep) = resolved_entry {
+            let in_any = segments.iter().any(|s| {
+                let end = s.address.saturating_add(s.memory_size);
+                ep >= s.address && ep < end
+            });
+            ensure!(in_any, "raw image entry 0x{ep:x} outside mapped segments");
+        }
+        let arm32 = canonical_arch == "arm";
+        let cell_isa = (canonical_arch == "cell_ppu").then_some(CellIsa::Ppu);
+        let cell_code_ranges = cell_isa.and_then(|_| {
+            let mut ranges: Vec<Range<u64>> = segments
+                .iter()
+                .filter(|s| s.executable && s.file_size > 0)
+                .map(|s| s.address..s.address.saturating_add(s.file_size.min(s.memory_size)))
+                .collect();
+            ranges.sort_unstable_by_key(|r| (r.start, r.end));
+            merge_instruction_ranges(ranges)
+        });
+        Ok(Self {
+            info: ImageInfo {
+                format: "raw_region".to_owned(),
+                architecture: canonical_arch.to_owned(),
+                architecture_variant: None,
+                armv7_macho_entry: None,
+                entry: resolved_entry,
+                segments,
+                cli_directory: None,
+                encryption: None,
+            },
+            path: PathBuf::from("<memory-raw>"),
+            source0_cache: {
+                let c = OnceLock::new();
+                let _ = c.set(Some(Arc::clone(&bytes)));
+                c
+            },
+            file: Mutex::new(ImageInput::from_bytes(bytes)),
+            elf_metadata: ElfMetadata {
+                arm32,
+                arm32_entry_mode: arm32.then_some(if arm_thumb {
+                    ArmMode::Thumb
+                } else {
+                    ArmMode::Arm
+                }),
+                arm32_thumb_only: arm32 && arm_thumb,
+                cell_isa,
+                cell_code_ranges,
+                ..ElfMetadata::default()
+            },
+            function_evidence: FunctionEvidence::default(),
+            open_warnings: Vec::new(),
+            go_call_index: OnceLock::new(),
+            pe_import_index: OnceLock::new(),
+            ne_relocations: OnceLock::new(),
+            xbe_kernel_imports: Vec::new(),
+            vector_entries: Vec::new(),
+            macho_slice: None,
+            high_vm_segments: BTreeSet::new(),
+            fileset_header: None,
+            dyld: None,
+        })
+    }
+
+    /// Returns a cloned handle to the underlying in-memory byte buffer when
+    /// this image was opened via [`Self::open_bytes`] or [`Self::from_raw_region`].
+    #[must_use]
+    pub fn owned_bytes(&self) -> Option<Arc<[u8]>> {
+        self.file
+            .lock()
+            .ok()
+            .and_then(|source| source.owned_bytes().map(Arc::clone))
+    }
+
+    /// Returns parsed imports, exports, import slots, and function symbols
+    /// (including Go `.gopclntab` entries) from `Image`'s cached tables so
+    /// embedders do not need to re-parse container metadata.
+    #[must_use]
+    pub fn embedder_metadata(&self) -> EmbedderMetadata {
+        const EXPORT_LIMIT: usize = 65_536;
+        const SYMBOL_LIMIT: usize = 262_144;
+        let mut meta = EmbedderMetadata::default();
+        let mut import_set = BTreeSet::new();
+        let mut export_set = BTreeSet::new();
+
+        match self.info.format.as_str() {
+            "pe" => {
+                let pe_imports_ref: Option<&PeImportIndex> = if self.info.architecture == "i386" {
+                    self.pe32_import_index().map(Arc::as_ref)
+                } else {
+                    self.pe_import_index().ok().flatten()
+                };
+                if let Some(table) = pe_imports_ref {
+                    for (slot_va, target) in table.iter() {
+                        let dll = target.library.text.to_ascii_lowercase();
+                        if let Some(name) = target.name.as_ref() {
+                            if !name.text.is_empty() {
+                                meta.import_slots.push((slot_va, name.text.clone()));
+                                import_set.insert(format!("{dll}!{}", name.text));
+                            }
+                        } else if let Some(ord) = target.ordinal {
+                            import_set.insert(format!("{dll}!#{ord}"));
+                        }
+                    }
+                }
+                if let Ok((base, page)) = self.pe_discovery_exports(EXPORT_LIMIT) {
+                    for export in page.records {
+                        if let Some(name) = export.name
+                            && !name.text.is_empty()
+                        {
+                            export_set.insert(name.text.clone());
+                            if let Some(va) = base.checked_add(u64::from(export.target_rva)) {
+                                meta.function_symbols.entry(va).or_insert(name.text);
+                            }
+                        }
+                    }
+                }
+                if let Ok(Some(go)) = self.pe_go_discovery() {
+                    for row in &go.table.entries {
+                        if let Some(name) = row.name.as_ref()
+                            && !name.is_empty()
+                        {
+                            meta.function_symbols
+                                .entry(row.address)
+                                .or_insert_with(|| name.clone());
+                        }
+                    }
+                }
+            }
+            "elf" => {
+                for (&slot_va, slot) in self.import_slots() {
+                    if let Some((name, _)) = slot.name.as_ref()
+                        && !name.is_empty()
+                    {
+                        meta.import_slots.push((slot_va, name.clone()));
+                        import_set.insert(name.clone());
+                    }
+                }
+                if let Ok(syms) = self.function_symbols(SYMBOL_LIMIT) {
+                    for (&addr, sym) in &syms.entries {
+                        if let Some(name) = sym.name.as_ref()
+                            && !name.is_empty()
+                        {
+                            let clean_addr = if self.elf_metadata.arm32 {
+                                addr & !1
+                            } else {
+                                addr
+                            };
+                            meta.function_symbols
+                                .entry(clean_addr)
+                                .or_insert_with(|| name.clone());
+                            if sym.dynamic {
+                                export_set.insert(name.clone());
+                            }
+                        }
+                    }
+                    if let Some(go) = syms.go_functions {
+                        for row in &go.table.entries {
+                            if let Some(name) = row.name.as_ref()
+                                && !name.is_empty()
+                            {
+                                let clean_addr = if self.elf_metadata.arm32 {
+                                    row.address & !1
+                                } else {
+                                    row.address
+                                };
+                                meta.function_symbols
+                                    .entry(clean_addr)
+                                    .or_insert_with(|| name.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            "macho" => {
+                for (&slot_va, slot) in self.import_slots() {
+                    if let Some((name, _)) = slot.name.as_ref()
+                        && !name.is_empty()
+                    {
+                        let trimmed = name.strip_prefix('_').unwrap_or(name);
+                        meta.import_slots.push((slot_va, trimmed.to_owned()));
+                        import_set.insert(name.clone());
+                    }
+                }
+                if let Some(go) = self.go_call_index() {
+                    for row in &go.table.entries {
+                        if let Some(name) = row.name.as_ref()
+                            && !name.is_empty()
+                        {
+                            meta.function_symbols
+                                .entry(row.address)
+                                .or_insert_with(|| name.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        meta.imports = import_set.into_iter().collect();
+        meta.exports = export_set.into_iter().collect();
+        meta
+    }
+
+    pub(crate) fn is_known_noreturn_entry(&self, address: u64) -> bool {
+        self.noreturn_names().entries.contains_key(&address)
+    }
+
     /// The caller has already checked these exact captured bytes against
     /// the store's binary ID. Metadata and code use the same capture.
     pub(crate) fn open_snapshot_bytes(path: &Path, bytes: Arc<[u8]>) -> Result<Self> {
@@ -1551,6 +1894,7 @@ impl Image {
         Ok(Self {
             info,
             path: path.to_path_buf(),
+            source0_cache: OnceLock::new(),
             file: Mutex::new(source),
             elf_metadata,
             function_evidence,
@@ -1778,6 +2122,7 @@ impl Image {
             Self {
                 info,
                 path: path.to_path_buf(),
+                source0_cache: OnceLock::new(),
                 file: Mutex::new(source.into()),
                 elf_metadata: ElfMetadata::default(),
                 function_evidence: FunctionEvidence::default(),
@@ -1897,6 +2242,7 @@ impl Image {
                 ),
             },
             path: path.to_path_buf(),
+            source0_cache: OnceLock::new(),
             file: Mutex::new(source.into()),
             elf_metadata: ElfMetadata::default(),
             function_evidence: FunctionEvidence::default(),
@@ -1975,6 +2321,7 @@ impl Image {
                 encryption: None,
             },
             path: path.to_path_buf(),
+            source0_cache: OnceLock::new(),
             file: Mutex::new(source.into()),
             elf_metadata: ElfMetadata {
                 arm32,
@@ -2210,6 +2557,7 @@ impl Image {
                 ),
             },
             path: path.to_path_buf(),
+            source0_cache: OnceLock::new(),
             file: Mutex::new(opened.primary),
             elf_metadata: ElfMetadata::default(),
             function_evidence: FunctionEvidence::default(),
@@ -4294,9 +4642,15 @@ impl Image {
     /// names when `address` is a function descriptor (ELFv1): a
     /// non-executable address whose first doubleword is an executable one.
     pub(crate) fn power_descriptor_code(&self, address: u64) -> Option<u64> {
-        if self.info.architecture != crate::power::PPC64_ARCHITECTURE
-            || self.is_executable_address(address)
-        {
+        if self.is_executable_address(address) {
+            return None;
+        }
+        if self.info.architecture == crate::power::CELL_PPU_ARCHITECTURE {
+            let bytes = self.read_mapped_bytes(address, 4).ok()?;
+            let code = u64::from(u32::from_be_bytes(bytes.bytes.as_slice().try_into().ok()?));
+            return (code.is_multiple_of(4) && self.is_executable_address(code)).then_some(code);
+        }
+        if self.info.architecture != crate::power::PPC64_ARCHITECTURE {
             return None;
         }
         let bytes = self.read_mapped_bytes(address, 8).ok()?;
@@ -4305,9 +4659,16 @@ impl Image {
     }
 
     /// The 64-bit PowerPC TOC pointer (r2) the linkers define as `.got`
-    /// plus 0x8000 (`.toc` when the image has no `.got`). Inferred from the
+    /// plus 0x8000 (`.toc` when the image has no `.got`), or on Cell OS PPU
+    /// the TOC word from the entry `.opd` descriptor. Inferred from the
     /// section table; `None` without one.
     pub(crate) fn power_toc(&self) -> Option<u64> {
+        if self.info.architecture == crate::power::CELL_PPU_ARCHITECTURE
+            && let Some(entry) = self.ppu_entry_descriptor()
+            && entry.toc != 0
+        {
+            return Some(u64::from(entry.toc));
+        }
         self.power_toc_and_descriptors().0
     }
 
@@ -4316,7 +4677,11 @@ impl Image {
     fn power_toc_and_descriptors(&self) -> &(Option<u64>, Option<Range<u64>>) {
         if !matches!(
             crate::power::Variant::for_architecture(&self.info.architecture),
-            Some(crate::power::Variant::Ppc64 | crate::power::Variant::Ppc64Le)
+            Some(
+                crate::power::Variant::Ppc64
+                    | crate::power::Variant::Ppc64Le
+                    | crate::power::Variant::CellPpu
+            )
         ) || !self.elf_metadata.linked_sections
         {
             return &(None, None);
@@ -4343,6 +4708,29 @@ impl Image {
             };
             read().unwrap_or_default()
         })
+    }
+
+    /// Static PowerPC64 / Cell OS PPU `.got` / `.toc` bytes (for constant-folding
+    /// TOC-relative pointer loads in static executables).
+    pub(crate) fn power_got_region(&self) -> Option<(u64, Vec<u8>)> {
+        if self.info.format != "elf"
+            || self.info.architecture != crate::power::CELL_PPU_ARCHITECTURE
+        {
+            return None;
+        }
+        let file = self.file.lock().ok()?;
+        let cache = object::read::ReadCache::new(file.try_clone().ok()?);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let object = object::File::parse(&bounded).ok()?;
+        let section = object
+            .sections()
+            .find(|s| matches!(s.name_bytes().ok(), Some(b".got" | b".toc")))?;
+        let base = section.address();
+        let data = section.data().ok()?;
+        if data.is_empty() || data.len() > 8 * 1024 * 1024 {
+            return None;
+        }
+        Some((base, data.to_vec()))
     }
 
     /// MIPS32/MIPS64: the value non-PIC code finds in `$gp` (and PIC code
@@ -7606,14 +7994,22 @@ impl Image {
     /// where relocations into nonwritable LOAD segments require a text relocation
     /// declaration. This does not model subsequent runtime writes.
     pub(crate) fn read_static_elf_data(&self, address: u64, len: usize) -> Result<(u64, Vec<u8>)> {
-        if !matches!(
+        let is_power_or_ppu = matches!(
             self.info.architecture.as_str(),
-            "x86_64" | "aarch64" | crate::riscv::RV64_ARCHITECTURE
-        ) || !self.elf_metadata.little_endian_elf64
+            crate::power::PPC32_ARCHITECTURE
+                | crate::power::PPC64_ARCHITECTURE
+                | crate::power::PPC64LE_ARCHITECTURE
+                | crate::power::CELL_PPU_ARCHITECTURE
+        );
+        if (!is_power_or_ppu
+            && (!matches!(
+                self.info.architecture.as_str(),
+                "x86_64" | "aarch64" | crate::riscv::RV64_ARCHITECTURE
+            ) || !self.elf_metadata.little_endian_elf64))
             || self.elf_metadata.lifecycle_file_type.is_none()
         {
             bail!(
-                "static table reads require a linked little-endian x86-64, AArch64 or RV64 ELF image"
+                "static table reads require a linked x86-64, AArch64, RV64 or PowerPC/Cell PPU ELF image"
             );
         }
         self.read_verified_elf_data(address, len)
@@ -7934,6 +8330,36 @@ impl Image {
         if max_len == 0 || max_len > 64 * 1024 {
             bail!("code read size must be between 1 and 65536 bytes");
         }
+        if self.fileset_header.is_none()
+            && self.dyld.is_none()
+            && self.info.encryption.is_none()
+            && matches!(self.info.format.as_str(), "elf" | "pe")
+            && matches!(
+                self.info.architecture.as_str(),
+                "x86_64" | "i386" | "aarch64" | "arm"
+            )
+        {
+            let mut best: Option<(u64, u64, usize)> = None;
+            for segment in &self.info.segments {
+                if !segment.executable || address < segment.address {
+                    continue;
+                }
+                let span = segment.file_size.min(segment.memory_size);
+                let end = segment.address.saturating_add(span);
+                if address < end && best.is_none_or(|(best_end, _, _)| end > best_end) {
+                    let delta = address - segment.address;
+                    let available = (span - delta).min(max_len as u64) as usize;
+                    let offset = segment
+                        .file_offset
+                        .checked_add(delta)
+                        .context("file offset overflow")?;
+                    best = Some((end, offset, available));
+                }
+            }
+            let (_, offset, available) = best
+                .ok_or_else(|| anyhow!("0x{address:x} is not in file-backed executable memory"))?;
+            return Ok((0, offset, available));
+        }
         if self
             .fileset_header_range()
             .is_some_and(|range| range.contains(&address))
@@ -8186,6 +8612,28 @@ impl Image {
         }
     }
 
+    fn source0_bytes(&self) -> Option<&[u8]> {
+        const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+        self.source0_cache
+            .get_or_init(|| {
+                if self.dyld.is_some() {
+                    return None;
+                }
+                let mut file = self.file.lock().ok()?;
+                if let Some(owned) = file.owned_bytes() {
+                    return Some(Arc::clone(owned));
+                }
+                let len = file.len().ok()?;
+                if len == 0 || len > MAX_CACHE_BYTES {
+                    return None;
+                }
+                let mut buf = vec![0u8; len as usize];
+                file.read_exact_at(0, &mut buf).ok()?;
+                Some(Arc::from(buf))
+            })
+            .as_deref()
+    }
+
     pub(crate) fn read_source(
         &self,
         source_index: u32,
@@ -8199,6 +8647,17 @@ impl Image {
                     .is_none_or(|end| end > slice.end))
         {
             bail!("read extends beyond the selected Mach-O slice");
+        }
+        if source_index == 0
+            && let Some(buf) = self.source0_bytes()
+        {
+            let start = usize::try_from(offset).context("source offset out of range")?;
+            let end = start
+                .checked_add(bytes.len())
+                .filter(|&end| end <= buf.len())
+                .context("unexpected end of file")?;
+            bytes.copy_from_slice(&buf[start..end]);
+            return Ok(());
         }
         let source = self.source_file(source_index)?;
         let mut file = source.lock().map_err(|_| anyhow!("file lock poisoned"))?;
@@ -9393,8 +9852,12 @@ fn elf_executable_sections<'data>(
             (
                 object::Architecture::X86_64 | object::Architecture::Aarch64,
                 true
-            ) | (object::Architecture::I386, false)
+            ) | (
+                object::Architecture::I386 | object::Architecture::Arm,
+                false
+            )
         );
+
     for (count, section) in object.sections().enumerate() {
         if count == max_sections {
             bail!("ELF section table exceeds symbol discovery limits");
@@ -12371,19 +12834,34 @@ fn parse_object_info<'data, R: ReadRef<'data>>(
     length: u64,
     open_warnings: &mut Vec<String>,
 ) -> Result<(ImageInfo, BTreeSet<usize>)> {
-    let i386 = object.architecture() == object::Architecture::I386;
-    if i386 && matches!(object, object::File::Pe64(_)) {
-        bail!("i386 PE requires a PE32 optional header");
+    let is_pe = matches!(object, object::File::Pe32(_) | object::File::Pe64(_));
+    let i386_pe64_spoof = object.architecture() == object::Architecture::I386
+        && matches!(object, object::File::Pe64(_));
+    if i386_pe64_spoof {
+        open_warnings.push(
+            "COFF Machine=I386 conflicts with PE32+ optional header; treating as x86_64".to_owned(),
+        );
     }
+    let i386 = object.architecture() == object::Architecture::I386 && !i386_pe64_spoof;
     let mut segments = Vec::new();
     for segment in object.segments() {
-        let (file_offset, file_size) = segment.file_range();
+        let (file_offset, mut file_size) = segment.file_range();
         if file_size != 0
             && file_offset
                 .checked_add(file_size)
                 .is_none_or(|end| end > length)
         {
-            bail!("image segment extends beyond the file");
+            if is_pe {
+                // Windows PE loader zero-pads truncated section raw tails on load.
+                let clamped = length.saturating_sub(file_offset);
+                open_warnings.push(format!(
+                    "clamped truncated PE section '{}' raw size from 0x{file_size:x} to 0x{clamped:x}",
+                    segment.name().ok().flatten().unwrap_or("<unnamed>")
+                ));
+                file_size = clamped;
+            } else {
+                bail!("image segment extends beyond the file");
+            }
         }
         let flags = segment.flags();
         if i386
@@ -12432,7 +12910,7 @@ fn parse_object_info<'data, R: ReadRef<'data>>(
         .enumerate()
         .filter_map(|(index, (_, high_vm))| high_vm.then_some(index))
         .collect();
-    let segments: Vec<_> = segments.into_iter().map(|(segment, _)| segment).collect();
+    let mut segments: Vec<_> = segments.into_iter().map(|(segment, _)| segment).collect();
     let cli_entry = pe::IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR;
     let cli_directory = match object {
         object::File::Pe32(file) => file.data_directory(cli_entry),
@@ -12500,10 +12978,50 @@ fn parse_object_info<'data, R: ReadRef<'data>>(
         }
         _ => None,
     };
+    // Packed/dumped PEs sometimes strip `IMAGE_SCN_MEM_EXECUTE` from their
+    // code/entry section. If no PE segment is marked executable, recover the
+    // entry-point section (or `.text`/`CODE`) as executable with a warning.
+    if is_pe && !segments.is_empty() && !segments.iter().any(|s| s.executable) {
+        let mut recovered = false;
+        if let Some(ep) = entry {
+            for seg in &mut segments {
+                if seg.memory_size > 0
+                    && ep >= seg.address
+                    && ep < seg.address.saturating_add(seg.memory_size)
+                {
+                    seg.executable = true;
+                    recovered = true;
+                    open_warnings.push(format!(
+                        "PE has no executable sections; marking entry section '{}' executable",
+                        seg.name.as_deref().unwrap_or("<unnamed>")
+                    ));
+                    break;
+                }
+            }
+        }
+        if !recovered {
+            for seg in &mut segments {
+                if seg.memory_size > 0
+                    && seg
+                        .name
+                        .as_deref()
+                        .is_some_and(|n| matches!(n, ".text" | "CODE" | ".code" | "UPX0" | "UPX1"))
+                {
+                    seg.executable = true;
+                    open_warnings.push(format!(
+                        "PE has no executable sections; marking '{}' executable",
+                        seg.name.as_deref().unwrap_or("<unnamed>")
+                    ));
+                }
+            }
+        }
+    }
     let mut info = ImageInfo {
         format: format!("{:?}", object.format()).to_lowercase(),
         architecture: if object.sub_architecture() == Some(SubArchitecture::Arm64EC) {
             "arm64ec".to_owned()
+        } else if i386_pe64_spoof {
+            "x86_64".to_owned()
         } else {
             format!("{:?}", object.architecture()).to_lowercase()
         },
@@ -12901,7 +13419,7 @@ struct BoundedObjectRead<'a> {
 }
 
 impl<'a> BoundedObjectRead<'a> {
-    const MAX_SINGLE_READ: u64 = 8 * 1024 * 1024;
+    const MAX_SINGLE_READ: u64 = 32 * 1024 * 1024;
 
     fn new(cache: &'a object::read::ReadCache<ImageInput>, slice: Option<&'a Range<u64>>) -> Self {
         let mut reader = Self {
