@@ -170,6 +170,7 @@ pub struct GraphSideInfo {
 /// it occurs, so none of them makes the whole function partial.
 const ACCOUNTED_GRAPH_WARNINGS: [&str; 18] = [
     "unresolved indirect call at ",
+    crate::analysis::INDIRECT_CALL_WARNINGS_OMITTED,
     "unresolved indirect branch at ",
     "interrupt or exception at ",
     crate::analysis::NORETURN_WARNING_PREFIX,
@@ -211,6 +212,7 @@ pub(crate) fn leaves_gap(warning: &str) -> bool {
     !ACCOUNTED_GRAPH_WARNINGS
         .iter()
         .any(|prefix| warning.starts_with(prefix))
+        && !warning.contains(crate::analysis::PPU_SYMBOL_EXTENT_WARNING_MARKER)
 }
 
 /// [`GraphSideInfo::toc_set_at_entry`] of `graph`.
@@ -487,6 +489,97 @@ fn discharge_terminal_noreturn_abi(function: &mut hir::Function, side: &GraphSid
     }
 }
 
+/// Local scratch-`r3` heuristic for uncalled stripped PowerPC64 / Cell PPU
+/// functions: SNC routinely reuses `r3` as a scratch register for the final
+/// store right before `blr` (`li r3, 0; stb r3, off(r31); blr` or
+/// `lwz r3, off(r3); stb r5, off(r3); blr`). If *every* return in `function`
+/// either leaves `r3` untouched or holds a `Const`/`Load` already consumed by
+/// an `Op::Store` in the same return block (and no return produces `ppc_f1`),
+/// the function is `void`.
+fn ppc_scratch_r3_void(function: &hir::Function) -> bool {
+    let mut saw_scratch = false;
+    let mut saw_return = false;
+    for block in &function.blocks {
+        let Terminator::Return { values, .. } = &block.term else {
+            continue;
+        };
+        saw_return = true;
+        // If any return produces a live floating-point result (`ppc_f1`), keep it.
+        if values.iter().any(|&(loc, val)| match loc {
+            hir::RetLoc::Vector(var) => {
+                function.var_is(var, "ppc_f1") && summary::returned_value(function, var, val)
+            }
+            _ => false,
+        }) {
+            return false;
+        }
+        let Some((var, ret_val)) = values.iter().find_map(|&(loc, val)| match loc {
+            hir::RetLoc::Integer(var) => Some((var, val)),
+            _ => None,
+        }) else {
+            continue;
+        };
+        if !summary::returned_value(function, var, ret_val) {
+            continue;
+        }
+        let is_scratch_op = matches!(
+            function.value(ret_val).op,
+            Op::Const(_) | Op::Load { .. } | Op::Bin(crate::ir::BinaryOp::Add, ..) | Op::Ext { .. }
+        );
+        if !is_scratch_op {
+            return false;
+        }
+        // Check whether `ret_val` is consumed internally as a store value,
+        // store address (directly or via `ret_val + offset` / cast), or a
+        // guard comparison whose fallthrough/branch reaches this return.
+        let addr_uses = |a: hir::ValueId| -> bool {
+            if a == ret_val {
+                return true;
+            }
+            match function.value(a).op {
+                Op::Bin(crate::ir::BinaryOp::Add, x, y) => x == ret_val || y == ret_val,
+                Op::Ext { v, .. } | Op::Extract { v, .. } => v == ret_val,
+                _ => false,
+            }
+        };
+        let consumed_by_store = block.body.iter().any(|&id| match function.value(id).op {
+            Op::Store { addr, v, .. } => addr_uses(addr) || v == ret_val || addr_uses(v),
+            _ => false,
+        });
+        // Also recognize early-out guard checks (`if (r3 == 0) return;` or
+        // `if (r3 != 0) return;`) where `r3` was loaded only to test a guard
+        // in a predecessor block and this return block performs no work.
+        let consumed_by_guard = !consumed_by_store
+            && block.body.is_empty()
+            && function.blocks.iter().any(|pred| {
+                let Terminator::Branch { cond, then_, else_ } = pred.term else {
+                    return false;
+                };
+                let target_idx = block.start;
+                let reaches_here = function
+                    .blocks
+                    .get(then_ as usize)
+                    .is_some_and(|b| b.start == target_idx)
+                    || function
+                        .blocks
+                        .get(else_ as usize)
+                        .is_some_and(|b| b.start == target_idx);
+                if !reaches_here {
+                    return false;
+                }
+                match function.value(cond).op {
+                    Op::Cmp { a, b, .. } => addr_uses(a) || addr_uses(b),
+                    _ => false,
+                }
+            });
+        if !consumed_by_store && !consumed_by_guard {
+            return false;
+        }
+        saw_scratch = true;
+    }
+    saw_return && saw_scratch
+}
+
 /// Why a function whose body reads both register classes is partial.
 const MIXED_PARAMETERS: &str = "the order between integer and floating-point parameters is not determined by the registers the body reads";
 
@@ -679,6 +772,126 @@ impl Output {
 /// lifting.
 pub fn run(graph: &FunctionGraph, context: &Context) -> Output {
     run_with(graph, context, &NoCallees)
+}
+
+/// Decompile a batch of function graphs across `workers` threads using a
+/// lock-free atomic work queue, preserving input order and producing
+/// bit-identical [`Decompilation`] outputs to sequential [`run`] calls while
+/// releasing intermediate IR/SSA/Emitted artifacts on each worker thread.
+pub fn decompile_batch_parallel(
+    graphs: &[FunctionGraph],
+    context: &Context,
+    workers: usize,
+) -> Vec<Decompilation> {
+    if graphs.is_empty() {
+        return Vec::new();
+    }
+    let threads = workers.max(1).min(graphs.len());
+    if threads == 1 {
+        return graphs
+            .iter()
+            .map(|g| run(g, context).decompilation)
+            .collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut slots: Vec<Option<Decompilation>> = (0..graphs.len()).map(|_| None).collect();
+    let chunks: Vec<Vec<(usize, Decompilation)>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let next_ref = &next;
+            handles.push(s.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= graphs.len() {
+                        break;
+                    }
+                    local.push((idx, run(&graphs[idx], context).decompilation));
+                }
+                local
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("decompile worker panicked"))
+            .collect()
+    });
+    for local in chunks {
+        for (idx, out) in local {
+            slots[idx] = Some(out);
+        }
+    }
+    slots
+        .into_iter()
+        .map(|o| o.expect("every graph decompiled"))
+        .collect()
+}
+
+/// Analyze CFGs (no assembly text) and decompile a batch of function entry
+/// addresses in parallel across `workers` threads, preserving input order and
+/// producing bit-identical [`Decompilation`] outputs while releasing each
+/// function's intermediate `FunctionGraph`/`FunctionIr`/`PrunedSsa` on the
+/// worker thread.
+pub fn analyze_and_decompile_parallel(
+    image: &crate::image::Image,
+    entries: &[u64],
+    limits: crate::analysis::Limits,
+    context: &Context,
+    workers: usize,
+) -> Vec<anyhow::Result<Decompilation>> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let threads = workers.max(1).min(entries.len());
+    if threads == 1 {
+        return entries
+            .iter()
+            .map(|&addr| {
+                let graph = crate::analysis::analyze_function_no_text(image, addr, limits, None)?;
+                Ok(run_owned(graph, context).decompilation)
+            })
+            .collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut slots: Vec<Option<anyhow::Result<Decompilation>>> =
+        (0..entries.len()).map(|_| None).collect();
+    let chunks: Vec<Vec<(usize, anyhow::Result<Decompilation>)>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let next_ref = &next;
+            handles.push(s.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= entries.len() {
+                        break;
+                    }
+                    let res = crate::analysis::analyze_function_no_text(
+                        image,
+                        entries[idx],
+                        limits,
+                        None,
+                    )
+                    .map(|graph| run_owned(graph, context).decompilation);
+                    local.push((idx, res));
+                }
+                local
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("analyze_and_decompile worker panicked"))
+            .collect()
+    });
+    for local in chunks {
+        for (idx, out) in local {
+            slots[idx] = Some(out);
+        }
+    }
+    slots
+        .into_iter()
+        .map(|o| o.expect("every entry processed"))
+        .collect()
 }
 
 /// As `run`, with names and prototypes of callees from `callees`; see
@@ -2078,6 +2291,18 @@ fn native_forked(
         if profile.has_use_types() {
             super::pe_stack_probe::keep_registers(&mut ir, callees);
         }
+        crate::power_ir::rewrite_save_millicode_calls(&mut ir, |address| {
+            callees.power_save_millicode(address)
+        });
+        if let Some(toc) = callees.power_toc() {
+            crate::power_ir::resolve_cell_ppu_toc(
+                &mut ir,
+                toc,
+                |address| callees.power_toc_slot_u32(address),
+                |address| callees.power_toc_slot_u64(address),
+            );
+        }
+        crate::power_ir::fold_power_idioms(&mut ir);
     }
     // An ARM32 image that declares the hard-float AAPCS32 passes
     // floating-point arguments in D0-D7 at its calls.
@@ -2108,10 +2333,11 @@ fn native_forked(
     } else {
         super::xmm_results::Observed::Definitions
     };
-    let renders_float_returns = profile.renders_float_returns();
+    let ppc64_float = float_convention == Some(super::xmm_results::FloatConvention::Ppc64);
+    let renders_float_returns = profile.renders_float_returns() || ppc64_float;
     let float_sites_from =
         |ir: &FunctionIr, entries: &[super::xmm_results::Hidden]| match float_convention {
-            Some(_) if renders_float_returns && profile.renders_xmm_values() => {
+            Some(_) if renders_float_returns && (profile.renders_xmm_values() || ppc64_float) => {
                 super::xmm_results::sites_from(entries)
             }
             // Row 83 places no argument: the positional rule its calls
@@ -2882,6 +3108,7 @@ fn native_forked(
                 } else if convention() == Some(crate::ir::CallConvention::Aapcs32Vfp) {
                     super::arm32_float_results::widen(&mut function);
                 }
+                super::narrow_args::narrow_ilp32_call_arguments(&mut function);
                 // The arena still has the room construction and rewriting
                 // needed; most of those values are gone, and nothing from
                 // here on adds one.
@@ -3004,9 +3231,15 @@ fn native_forked(
                 {
                     super::pair_results::name_handed_on(&mut function, &table, pair, callees);
                 }
+                super::call_results::name_extra_results_from_table(
+                    &mut function,
+                    side.as_ref(),
+                    &objc_arc_calls,
+                    &table,
+                );
                 // The floating-point values the recovered calls and
                 // returns show are no longer missing from the text.
-                let float_kept = if profile.renders_float_returns()
+                let float_kept = if (profile.renders_float_returns() || ppc64_float)
                     && let Some(convention) = float_convention
                 {
                     super::xmm_results::discharge(
@@ -3485,6 +3718,38 @@ fn typed_text(
     if unread.is_none() {
         super::void_callees::keep_at_jumps(function, callees, &void_tails);
     }
+    let convention = calls::function_convention(ir, side, profile);
+    // Honor known void-return facts from DWARF or interprocedural caller
+    // analysis, plus the PowerPC scratch-`r3` local heuristic for uncalled
+    // stripped functions whose final `r3` write is solely consumed by a store.
+    let self_void = if unread.is_some() {
+        true
+    } else {
+        match callees.known_returns_void(&calls::Callee::Address(function.entry)) {
+            Some(true) => true,
+            Some(false) => false,
+            None => {
+                matches!(
+                    convention,
+                    Some(
+                        crate::ir::CallConvention::CellPpuIlp32
+                            | crate::ir::CallConvention::Ppc64ElfV1
+                            | crate::ir::CallConvention::Ppc64ElfV2
+                    )
+                ) && ppc_scratch_r3_void(function)
+            }
+        }
+    };
+    if self_void && unread.is_none() {
+        for block in &mut function.blocks {
+            if let Terminator::Return { values, .. } = &mut block.term {
+                values.retain(|(loc, _)| {
+                    !matches!(loc, hir::RetLoc::Integer(_) | hir::RetLoc::Vector(_))
+                });
+            }
+        }
+        function.recount();
+    }
     // A return those layers left no value names no second
     // register either.
     if let Some(plan) = pair_plan {
@@ -3503,13 +3768,15 @@ fn typed_text(
         .map(|convention| calls::i386::with_tail_pops(convention, function));
     // So is one that only some paths set, but a caller has to know of it: the
     // signature shows it as well.
-    if profile.has_outputs_027() && unread.is_none() {
+    if profile.has_outputs_027() && !self_void && unread.is_none() {
         super::one_path_results::settle(function, ir);
     }
     let floats = convention.and_then(|convention| {
         if profile.has_outputs_025_later() {
             FloatArguments::of(convention)
         } else if profile.renders_float_parameters()
+            || super::xmm_results::FloatConvention::of(convention)
+                == Some(super::xmm_results::FloatConvention::Ppc64)
             || side.is_some_and(|side| side.arm32_vfp_arguments)
         {
             FloatArguments::shown(convention)
@@ -3540,8 +3807,7 @@ fn typed_text(
     // Every return of a DOS program's function with a result states AX: nothing
     // says that a caller did not pass a value there.
     let dos = function.dos_program;
-    let explicit =
-        (profile.has_explicit_returns() || dos) && unread.is_none() && purpose == Purpose::Output;
+    let explicit = (profile.has_explicit_returns() || dos) && !self_void && purpose == Purpose::Output;
     super::explicit_returns::settle(
         function,
         explicit,
@@ -3571,7 +3837,7 @@ fn typed_text(
             && side.is_some_and(|side| {
                 super::shared_results::has_layer(&side.format, &side.architecture, side.arm_mode)
             })
-            && unread.is_none()
+            && !self_void
             && purpose == Purpose::Output,
         returned_under,
         side.map_or("", |side| side.format.as_str()),
@@ -3594,7 +3860,7 @@ fn typed_text(
         function.undecided_result = false;
         function.integer_left = None;
     }
-    if unread.is_some() || by_address {
+    if self_void || by_address {
         // Its tail calls hand on no result either.
         summary.returns = summary::Returns::Nothing;
     } else if function.upper_part_dropped {

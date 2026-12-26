@@ -24,6 +24,7 @@
 
 use super::hir::{Function, Op, Terminator, ValueId};
 use super::origin::InsnIx;
+use crate::ir::BinaryOp;
 use crate::ir::CallConvention;
 
 /// Rewrite the narrow argument merges of `function`; returns how many.
@@ -117,6 +118,139 @@ pub fn narrow_arguments(function: &mut Function) -> u32 {
         function.recount();
     }
     changed
+}
+
+/// On ILP32-on-64-bit conventions (`CellPpuIlp32`), 32-bit bitfield insertion
+/// (`rlwimi`) into a register clobbered by an earlier call produces
+/// `(unknown_from_call & hi_mask) | lo32` where `(hi_mask & 0xffff_ffff) == 0`
+/// and `lo32` fits in 32 bits. When that merged value is read only as a call
+/// argument, the call-clobbered upper 32 bits are undefined padding and the
+/// argument passed is `lo32`.
+pub fn narrow_ilp32_call_arguments(function: &mut Function) -> u32 {
+    function.recount();
+    let count = function.values.len();
+    let mut argument_reads = vec![0u32; count];
+    let mut count_args = |site: &super::hir::CallSite| {
+        if site.convention != Some(CallConvention::CellPpuIlp32) {
+            return;
+        }
+        for arg in &site.args {
+            if let Some(slot) = argument_reads.get_mut(arg.value as usize) {
+                *slot += 1;
+            }
+        }
+    };
+    for value in &function.values {
+        if let Op::Call(site) = &value.op {
+            count_args(site);
+        }
+    }
+    for block in &function.blocks {
+        if let Terminator::TailCall { site, .. } = &block.term {
+            count_args(site);
+        }
+    }
+    let calls_at: std::collections::BTreeSet<InsnIx> = function
+        .values
+        .iter()
+        .filter(|value| matches!(value.op, Op::Call(_)))
+        .flat_map(|value| function.origins.members(value.origin).iter().copied())
+        .collect();
+
+    let call_unknown = |id: ValueId| -> bool {
+        matches!(
+            function.value(id).op,
+            Op::Unknown { cause, .. } if calls_at.contains(&cause)
+        )
+    };
+    let is_hi_masked_call_unknown = |id: ValueId| -> bool {
+        let Op::Bin(BinaryOp::And, a, b) = function.value(id).op else {
+            return false;
+        };
+        let (x, c) = match (&function.value(a).op, &function.value(b).op) {
+            (_, Op::Const(c)) => (a, c.get()),
+            (Op::Const(c), _) => (b, c.get()),
+            _ => return false,
+        };
+        if (c & 0xffff_ffff) != 0 {
+            return false;
+        }
+        match &function.value(x).op {
+            Op::Phi { inputs, .. } => {
+                !inputs.is_empty() && inputs.iter().all(|&(_, input)| call_unknown(input))
+            }
+            _ => call_unknown(x),
+        }
+    };
+    let fits_u32 = |id: ValueId| -> bool {
+        fn check(function: &Function, id: ValueId, depth: u8) -> bool {
+            if depth == 0 {
+                return false;
+            }
+            let val = function.value(id);
+            if val.bits <= 32 {
+                return true;
+            }
+            match &val.op {
+                Op::Const(c) => c.get() <= 0xffff_ffff,
+                Op::Ext { signed: false, v } => function.value(*v).bits <= 32,
+                Op::Bin(BinaryOp::And, a, b) => {
+                    matches!(function.value(*b).op, Op::Const(c) if c.get() <= 0xffff_ffff)
+                        || matches!(function.value(*a).op, Op::Const(c) if c.get() <= 0xffff_ffff)
+                }
+                Op::Bin(BinaryOp::Or | BinaryOp::Xor, a, b) => {
+                    check(function, *a, depth - 1) && check(function, *b, depth - 1)
+                }
+                _ => false,
+            }
+        }
+        check(function, id, 4)
+    };
+
+    let mut rewrites: Vec<(ValueId, ValueId)> = Vec::new();
+    for id in 0..count {
+        let value = &function.values[id];
+        if value.bits != 64 || value.uses == 0 || argument_reads[id] != value.uses {
+            continue;
+        }
+        let Op::Bin(BinaryOp::Or, a, b) = value.op else {
+            continue;
+        };
+        let replacement = if is_hi_masked_call_unknown(a) && fits_u32(b) {
+            Some(b)
+        } else if is_hi_masked_call_unknown(b) && fits_u32(a) {
+            Some(a)
+        } else {
+            None
+        };
+        if let Some(lo) = replacement {
+            rewrites.push((id as ValueId, lo));
+        }
+    }
+    if rewrites.is_empty() {
+        return 0;
+    }
+    let map: std::collections::HashMap<ValueId, ValueId> = rewrites.iter().copied().collect();
+    for value in &mut function.values {
+        if let Op::Call(site) = &mut value.op {
+            for arg in &mut site.args {
+                if let Some(&lo) = map.get(&arg.value) {
+                    arg.value = lo;
+                }
+            }
+        }
+    }
+    for block in &mut function.blocks {
+        if let Terminator::TailCall { site, .. } = &mut block.term {
+            for arg in &mut site.args {
+                if let Some(&lo) = map.get(&arg.value) {
+                    arg.value = lo;
+                }
+            }
+        }
+    }
+    function.recount();
+    rewrites.len() as u32
 }
 
 #[cfg(test)]

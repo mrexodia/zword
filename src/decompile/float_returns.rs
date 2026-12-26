@@ -134,7 +134,8 @@ fn registers(convention: FloatConvention) -> Option<Registers> {
         FloatConvention::Aapcs64 => ("x0", "sp", CallConvention::Aapcs64),
         FloatConvention::GoInternalAmd64
         | FloatConvention::GoInternalArm64
-        | FloatConvention::Aapcs32Vfp => return None,
+        | FloatConvention::Aapcs32Vfp
+        | FloatConvention::Ppc64 => return None,
     };
     Some(Registers {
         integer,

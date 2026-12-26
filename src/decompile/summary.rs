@@ -1075,6 +1075,39 @@ pub(super) fn summarize(
                 push_integer(&mut params, index);
             }
             integer_listed = integer_count.max(words);
+        } else if let Some(float) = floats.filter(|floats| floats.order == Order::Shadowed) {
+            // PowerPC64 ELFv1/ELFv2 and Cell PPU ILP32 assign floating-point
+            // parameters sequentially to f1..f13 while also advancing the
+            // positional GPR parameter slot counter r3..r10. Every unread GPR
+            // gap before the last read GPR can therefore be filled in order by
+            // the read f1..f13 registers, and any remaining floats follow after.
+            let floats: Vec<Option<VarId>> =
+                float.registers.iter().map(|root| float_var(root)).collect();
+            let float_count = floats
+                .iter()
+                .rposition(Option::is_some)
+                .map_or(0, |last| last + 1);
+            let mut next_float = 0usize;
+            for index in 0..integer_count {
+                let int_used = read[index].is_some_and(|(_, used)| used);
+                if !int_used && next_float < float_count {
+                    let root = float.registers[next_float];
+                    push_float(&mut params, root, floats[next_float]);
+                    next_float += 1;
+                    continue;
+                }
+                push_integer(&mut params, index);
+            }
+            for (index, root) in float
+                .registers
+                .iter()
+                .enumerate()
+                .take(float_count)
+                .skip(next_float)
+            {
+                push_float(&mut params, root, floats[index]);
+            }
+            integer_listed = integer_count;
         } else {
             for index in 0..integer_count {
                 push_integer(&mut params, index);
