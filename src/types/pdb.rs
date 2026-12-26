@@ -1740,6 +1740,9 @@ impl<'a> Ctx<'a> {
             linkage_name: None,
             address,
             ty,
+            source_file: None,
+            decl_line: None,
+            compile_unit: None,
         });
     }
 
@@ -2231,6 +2234,9 @@ impl<'a> Ctx<'a> {
                             go: false,
                             reordered: false,
                             name_only: false,
+                            source_file: None,
+                            decl_line: None,
+                            compile_unit: None,
                         },
                         sig_known,
                         frame_flags: None,

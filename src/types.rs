@@ -21,9 +21,11 @@
 //! - [`present`]: read-time application to `decompile`.
 //! - [`tools`], [`cli`]: the tools shared by the CLI and the MCP server.
 
+mod bitfield;
 pub mod builtin;
 pub mod c;
 pub(crate) mod call_arguments;
+#[cfg(feature = "cli")]
 pub mod cli;
 pub mod debug;
 pub mod dwarf;
