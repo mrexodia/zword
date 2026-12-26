@@ -215,7 +215,8 @@ pub(super) fn applies(isa: InstructionSet) -> bool {
         | InstructionSet::Aarch64
         | InstructionSet::Riscv(_)
         | InstructionSet::Power(_)
-        | InstructionSet::Arm32(_) => !hybrid_scope::active(),
+        | InstructionSet::Arm32(_)
+        | InstructionSet::Cell(crate::cell_decode::CellIsa::Ppu) => !hybrid_scope::active(),
         _ => false,
     }
 }

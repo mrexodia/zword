@@ -1256,6 +1256,7 @@ fn named_root_bits(root: &str) -> u8 {
     if root.starts_with("xmm")
         || root.starts_with("r5900_r")
         || root == X86_MEMORY_OPERAND
+        || root.starts_with("ppc_v")
         || aarch64_vector_index(root).is_some()
     {
         128
@@ -1273,6 +1274,7 @@ fn named_root_bits(root: &str) -> u8 {
         || root == "spu_lslr"
         || root.starts_with("ppc32_")
         || root == crate::power_ir::XER
+        || root == crate::power_ir::VRSAVE
         || root.starts_with("sparc32_")
         || root == crate::sparc_ir::Y
         || root.starts_with("xt_")
@@ -1903,6 +1905,9 @@ pub enum CallConvention {
     /// The 64-bit ELFv1 PowerPC ABI (big-endian Linux): ELFv2's registers
     /// with a 48-byte linkage area.
     Ppc64ElfV1,
+    /// PlayStation 3 Cell OS PPU ILP32 ABI: 64-bit big-endian PPC64 GPRs,
+    /// FPRs and VMX registers with 32-bit pointers and a 48-byte linkage area.
+    CellPpuIlp32,
     /// The System V 32-bit PowerPC ABI.
     Ppc32Sysv,
     /// The SPARC V8 (32-bit) System V ABI, integer subset.
@@ -1994,21 +1999,23 @@ impl CallConvention {
                 Some(Self::Aapcs64)
             }
             ("elf", crate::riscv::RV64_ARCHITECTURE) => Some(Self::RiscvLp64),
-            ("elf", architecture) => crate::power::Variant::for_architecture(architecture)
-                .map(crate::power_ir::convention)
-                .or_else(|| {
-                    crate::sparc::Variant::for_architecture(architecture)
-                        .map(crate::sparc_ir::convention)
-                })
-                .or_else(|| (architecture == crate::avr::ARCHITECTURE).then_some(Self::AvrGcc))
-                .or_else(|| {
-                    crate::xtensa::is_xtensa(architecture)
-                        .then(|| crate::xtensa_ir::convention(architecture))
-                })
-                .or_else(|| {
-                    crate::mips64::Variant::for_architecture(architecture)
-                        .map(crate::mips64_ir::convention)
-                }),
+            ("elf" | "raw_region", architecture) => {
+                crate::power::Variant::for_architecture(architecture)
+                    .map(crate::power_ir::convention)
+                    .or_else(|| {
+                        crate::sparc::Variant::for_architecture(architecture)
+                            .map(crate::sparc_ir::convention)
+                    })
+                    .or_else(|| (architecture == crate::avr::ARCHITECTURE).then_some(Self::AvrGcc))
+                    .or_else(|| {
+                        crate::xtensa::is_xtensa(architecture)
+                            .then(|| crate::xtensa_ir::convention(architecture))
+                    })
+                    .or_else(|| {
+                        crate::mips64::Variant::for_architecture(architecture)
+                            .map(crate::mips64_ir::convention)
+                    })
+            }
             ("raw_firmware", architecture)
                 if crate::m68k::Abi::for_architecture(architecture)
                     == Some(crate::m68k::Abi::Gcc) =>
@@ -2029,6 +2036,7 @@ impl CallConvention {
             Self::RiscvLp64 => "riscv_lp64",
             Self::Ppc64ElfV2 => "ppc64_elfv2",
             Self::Ppc64ElfV1 => "ppc64_elfv1",
+            Self::CellPpuIlp32 => "cell_ppu_ilp32",
             Self::Ppc32Sysv => "ppc32_sysv",
             Self::Sparc32 => "sparc32",
             Self::Sparc64 => "sparc64",
@@ -2101,7 +2109,7 @@ impl CallConvention {
                 "ppc_r1", "ppc_r3", "ppc_r4", "ppc_r5", "ppc_r6", "ppc_r7", "ppc_r8", "ppc_r9",
                 "ppc_r10", "ppc_r12",
             ],
-            Self::Ppc64ElfV1 => &[
+            Self::Ppc64ElfV1 | Self::CellPpuIlp32 => &[
                 "ppc_r1", "ppc_r3", "ppc_r4", "ppc_r5", "ppc_r6", "ppc_r7", "ppc_r8", "ppc_r9",
                 "ppc_r10",
             ],
@@ -2265,19 +2273,35 @@ impl CallConvention {
                     | "fs10"
                     | "fs11"
             ),
-            // 64-bit PowerPC ELF ABIs: r1, r2 (TOC), r13 (thread pointer),
-            // r14-r31 and f14-f31 are nonvolatile.
-            Self::Ppc64ElfV2 | Self::Ppc64ElfV1 => {
+            // 64-bit PowerPC ELF ABIs (and PS3 Cell PPU ILP32): r1, r2 (TOC),
+            // r13 (thread pointer), r14-r31, f14-f31, v20-v31 and CR2-CR4 are nonvolatile.
+            Self::Ppc64ElfV2 | Self::Ppc64ElfV1 | Self::CellPpuIlp32 => {
                 root.strip_prefix("ppc_r").is_some_and(|number| {
                     number
                         .parse::<u8>()
                         .is_ok_and(|n| matches!(n, 1 | 2 | 13 | 14..=31))
                 }) || root.strip_prefix("ppc_f").is_some_and(|number| {
                     number.parse::<u8>().is_ok_and(|n| (14..=31).contains(&n))
-                })
+                }) || root.strip_prefix("ppc_v").is_some_and(|number| {
+                    number.parse::<u8>().is_ok_and(|n| (20..=31).contains(&n))
+                }) || matches!(
+                    root,
+                    "ppc_cr2_lt"
+                        | "ppc_cr2_gt"
+                        | "ppc_cr2_eq"
+                        | "ppc_cr2_so"
+                        | "ppc_cr3_lt"
+                        | "ppc_cr3_gt"
+                        | "ppc_cr3_eq"
+                        | "ppc_cr3_so"
+                        | "ppc_cr4_lt"
+                        | "ppc_cr4_gt"
+                        | "ppc_cr4_eq"
+                        | "ppc_cr4_so"
+                )
             }
             // System V PowerPC: r1, r2 (thread pointer), r13 (small data),
-            // r14-r31 and f14-f31 are nonvolatile.
+            // r14-r31, f14-f31 and CR2-CR4 are nonvolatile.
             Self::Ppc32Sysv => {
                 root.strip_prefix("ppc32_r").is_some_and(|number| {
                     number
@@ -2285,7 +2309,21 @@ impl CallConvention {
                         .is_ok_and(|n| matches!(n, 1 | 2 | 13 | 14..=31))
                 }) || root.strip_prefix("ppc_f").is_some_and(|number| {
                     number.parse::<u8>().is_ok_and(|n| (14..=31).contains(&n))
-                })
+                }) || matches!(
+                    root,
+                    "ppc_cr2_lt"
+                        | "ppc_cr2_gt"
+                        | "ppc_cr2_eq"
+                        | "ppc_cr2_so"
+                        | "ppc_cr3_lt"
+                        | "ppc_cr3_gt"
+                        | "ppc_cr3_eq"
+                        | "ppc_cr3_so"
+                        | "ppc_cr4_lt"
+                        | "ppc_cr4_gt"
+                        | "ppc_cr4_eq"
+                        | "ppc_cr4_so"
+                )
             }
             // SPARC: the window keeps the ins and locals; %sp and the
             // application and system globals are not changed by a callee.
@@ -2950,6 +2988,82 @@ impl Aarch64VectorFloatOp {
     }
 }
 
+/// A PowerPC / Cell PPU scalar floating-point operation ([`Effect::PowerFloat`]).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerFloatOp {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    MultiplyAdd,
+    MultiplySubtract,
+    NegatedMultiplyAdd,
+    NegatedMultiplySubtract,
+    SquareRoot,
+    Reciprocal,
+    ReciprocalSqrt,
+    Select,
+    RoundToSingle,
+    FromSignedInt64,
+    FromUnsignedInt64,
+    ToSignedInt64,
+    ToUnsignedInt64,
+    ToSignedInt32,
+    ToUnsignedInt32,
+    CompareUnordered,
+    CompareOrdered,
+    SingleToDouble,
+    DoubleToSingle,
+    MoveFromFpscr,
+    MoveToFpscr,
+}
+
+impl PowerFloatOp {
+    pub(crate) const fn mnemonic(self, single: bool) -> &'static str {
+        match (self, single) {
+            (Self::Add, true) => "fadds",
+            (Self::Add, false) => "fadd",
+            (Self::Subtract, true) => "fsubs",
+            (Self::Subtract, false) => "fsub",
+            (Self::Multiply, true) => "fmuls",
+            (Self::Multiply, false) => "fmul",
+            (Self::Divide, true) => "fdivs",
+            (Self::Divide, false) => "fdiv",
+            (Self::MultiplyAdd, true) => "fmadds",
+            (Self::MultiplyAdd, false) => "fmadd",
+            (Self::MultiplySubtract, true) => "fmsubs",
+            (Self::MultiplySubtract, false) => "fmsub",
+            (Self::NegatedMultiplyAdd, true) => "fnmadds",
+            (Self::NegatedMultiplyAdd, false) => "fnmadd",
+            (Self::NegatedMultiplySubtract, true) => "fnmsubs",
+            (Self::NegatedMultiplySubtract, false) => "fnmsub",
+            (Self::SquareRoot, true) => "fsqrts",
+            (Self::SquareRoot, false) => "fsqrt",
+            (Self::Reciprocal, true) => "fres",
+            (Self::Reciprocal, false) => "fre",
+            (Self::ReciprocalSqrt, true) => "frsqrtes",
+            (Self::ReciprocalSqrt, false) => "frsqrte",
+            (Self::Select, _) => "fsel",
+            (Self::RoundToSingle, _) => "frsp",
+            (Self::FromSignedInt64, true) => "fcfids",
+            (Self::FromSignedInt64, false) => "fcfid",
+            (Self::FromUnsignedInt64, true) => "fcfidus",
+            (Self::FromUnsignedInt64, false) => "fcfidu",
+            (Self::ToSignedInt64, _) => "fctidz",
+            (Self::ToUnsignedInt64, _) => "fctiduz",
+            (Self::ToSignedInt32, _) => "fctiwz",
+            (Self::ToUnsignedInt32, _) => "fctiwuz",
+            (Self::CompareUnordered, _) => "fcmpu",
+            (Self::CompareOrdered, _) => "fcmpo",
+            (Self::SingleToDouble, _) => "f32_to_f64",
+            (Self::DoubleToSingle, _) => "f64_to_f32",
+            (Self::MoveFromFpscr, _) => "mffs",
+            (Self::MoveToFpscr, _) => "mtfsf",
+        }
+    }
+}
+
 /// A VFP scalar floating-point operation ([`Effect::Arm32Float`]), as the
 /// Arm ARM (Armv7-A/R and Armv7-M) defines its instruction. `d`, `n` and
 /// `m` are the instruction's Vd, Vn and Vm operands; FPMul, FPAdd, FPMulAdd
@@ -3390,6 +3504,27 @@ pub enum Effect {
         fraction_bits: Option<u8>,
         operands: Vec<Value>,
         destination: Option<RegisterSlice>,
+    },
+    /// A PowerPC / Cell PPU scalar floating-point operation.
+    PowerFloat {
+        op: PowerFloatOp,
+        single: bool,
+        operands: Vec<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination: Option<RegisterSlice>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cr_field: Option<u8>,
+    },
+    /// A PowerPC / Cell PPU VMX (AltiVec) or cache-line vector operation.
+    PowerVector {
+        op: String,
+        operands: Vec<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination: Option<RegisterSlice>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        writes_memory: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cr6: bool,
     },
     /// A branch target identification marker. Its guarded-page check is
     /// outside the successful register and memory state modeled by the IR.
@@ -5181,6 +5316,10 @@ fn lift_function_with_layers(
         && graph.architecture == "mipsel"
         && matches!(graph.format.as_str(), "elf" | "ps-x-exe"))
     .then(|| mips_delay::decoded_graph(graph));
+    let power_variant = crate::power::Variant::for_architecture(&graph.architecture)
+        .filter(|_| matches!(graph.format.as_str(), "elf" | "raw_region"));
+    let power_assume_xer_so_zero =
+        power_variant.is_some_and(|variant| !crate::power_ir::graph_uses_xer_so(graph, variant));
     let mut blocks: Vec<IrBlock> = graph
         .blocks
         .iter()
@@ -5194,11 +5333,15 @@ fn lift_function_with_layers(
             let mut riscv = crate::riscv::Xlen::for_architecture(&graph.architecture)
                 .filter(|_| graph.format == "elf")
                 .map(|xlen| crate::riscv_ir::lift_block(block, xlen).into_iter());
-            let mut power = crate::power::Variant::for_architecture(&graph.architecture)
-                .filter(|_| graph.format == "elf")
-                .map(|variant| {
-                    crate::power_ir::lift_block(block, variant, graph.entry).into_iter()
-                });
+            let mut power = power_variant.map(|variant| {
+                crate::power_ir::lift_block_with_xer_so(
+                    block,
+                    variant,
+                    graph.entry,
+                    power_assume_xer_so_zero,
+                )
+                .into_iter()
+            });
             let mut sparc = crate::sparc::Variant::for_architecture(&graph.architecture)
                 .filter(|_| graph.format == "elf")
                 .map(|variant| crate::sparc_ir::lift_block(block, variant).into_iter());

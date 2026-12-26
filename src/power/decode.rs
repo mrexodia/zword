@@ -885,6 +885,15 @@ fn op31(w: W) -> Option<Insn> {
         199 => return vmx_mem("stvewx"),
         231 => return vmx_mem("stvx"),
         487 => return vmx_mem("stvxl"),
+        // Cell BE VMX unaligned vector load/store extensions (PowerPC 2.02 / Cell PPU).
+        519 => return vmx_mem("lvlx"),
+        551 => return vmx_mem("lvrx"),
+        647 => return vmx_mem("stvlx"),
+        679 => return vmx_mem("stvrx"),
+        775 => return vmx_mem("lvlxl"),
+        807 => return vmx_mem("lvrxl"),
+        903 => return vmx_mem("stvlxl"),
+        935 => return vmx_mem("stvrxl"),
         19 => {
             if rc || word & (1 << 11) != 0 {
                 return None;
@@ -1064,6 +1073,30 @@ fn op31(w: W) -> Option<Insn> {
                 name,
                 if rt == 0 { b } else { b.i(i64::from(rt)) },
             ));
+        }
+        342 | 374 if !rc => {
+            // AltiVec / Cell PPU data stream touch (`dst[t]` / `dstst[t]`).
+            let transient = (rt & 16) != 0;
+            let strm = rt & 3;
+            let name = match (xo, transient) {
+                (342, false) => "dst",
+                (342, true) => "dstt",
+                (374, false) => "dstst",
+                _ => "dststt",
+            };
+            return Some(insn(word, name, B::new().r(ra).r(rb).i(i64::from(strm))));
+        }
+        822 if !rc && ra == 0 && rb == 0 => {
+            // AltiVec / Cell PPU data stream stop (`dss` / `dssall`).
+            return Some(if (rt & 16) != 0 {
+                insn(word, "dssall", B::new())
+            } else {
+                insn(word, "dss", B::new().i(i64::from(rt & 3)))
+            });
+        }
+        310 | 438 if !rc => {
+            let name = if xo == 310 { "eciwx" } else { "ecowx" };
+            return Some(insn(word, name, B::new().r(rt).ra0(ra).r(rb)));
         }
         598 if !rc => {
             let l = (word >> 21) & 3;
