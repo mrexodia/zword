@@ -22,6 +22,7 @@ pub(crate) const PPC32_ARCHITECTURE: &str = "ppc";
 pub(crate) const ESPRESSO_ARCHITECTURE: &str = "ppc_espresso";
 pub(crate) const PPC64_ARCHITECTURE: &str = "ppc64";
 pub(crate) const PPC64LE_ARCHITECTURE: &str = "ppc64le";
+pub(crate) const CELL_PPU_ARCHITECTURE: &str = "cell_ppu";
 /// ELF `e_machine` values.
 pub(crate) const EM_PPC: u16 = 20;
 pub(crate) const EM_PPC64: u16 = 21;
@@ -37,6 +38,9 @@ pub(crate) enum Variant {
     Ppc64,
     /// 64-bit little-endian, ELFv2.
     Ppc64Le,
+    /// PlayStation 3 Cell OS PPU: 64-bit big-endian PowerPC ISA with a 32-bit
+    /// address space and ILP32 pointer/data model.
+    CellPpu,
 }
 
 impl Variant {
@@ -46,6 +50,7 @@ impl Variant {
             ESPRESSO_ARCHITECTURE => Some(Self::Espresso),
             PPC64_ARCHITECTURE => Some(Self::Ppc64),
             PPC64LE_ARCHITECTURE => Some(Self::Ppc64Le),
+            CELL_PPU_ARCHITECTURE => Some(Self::CellPpu),
             _ => None,
         }
     }
@@ -97,6 +102,7 @@ impl Variant {
             Self::Espresso => ESPRESSO_ARCHITECTURE,
             Self::Ppc64 => PPC64_ARCHITECTURE,
             Self::Ppc64Le => PPC64LE_ARCHITECTURE,
+            Self::CellPpu => CELL_PPU_ARCHITECTURE,
         }
     }
 
@@ -111,14 +117,14 @@ impl Variant {
     /// One past the highest address.
     pub(crate) const fn address_space_end(self) -> u64 {
         match self {
-            Self::Ppc32 | Self::Espresso => 1 << 32,
+            Self::Ppc32 | Self::Espresso | Self::CellPpu => 1 << 32,
             _ => u64::MAX,
         }
     }
 
     pub(crate) fn wrap(self, address: u64) -> u64 {
         match self {
-            Self::Ppc32 | Self::Espresso => address & 0xffff_ffff,
+            Self::Ppc32 | Self::Espresso | Self::CellPpu => address & 0xffff_ffff,
             _ => address,
         }
     }
@@ -149,7 +155,10 @@ pub(crate) fn decode(variant: Variant, address: u64, bytes: &[u8]) -> (Option<In
         .filter(|_| address % 64 != 60)
         .map(|next| variant.word(next.try_into().expect("four bytes")));
     match decode_words(variant, word, next, address) {
-        Some(instruction) => {
+        Some(mut instruction) => {
+            if let Some(target) = instruction.target {
+                instruction.target = Some(variant.wrap(target));
+            }
             let len = usize::from(instruction.len);
             (Some(instruction), len)
         }
