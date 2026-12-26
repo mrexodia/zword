@@ -6728,7 +6728,9 @@ pub fn decompile(
     // Only the caller vouches for an assumed entry. The image entry and a PE
     // export are known starts and do not come through here.
     if result["address_match"] == "assumed_entry"
-        && let Some(Ok(entry)) = result["address"].as_str().map(debugger::parse_hex)
+        && let Some(entry) = result["address"]
+            .as_str()
+            .and_then(|s| u64::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16).ok())
         && let Some(graph) = result["graph"]["artifact_id"].as_str()
         && let Ok(Some(warning)) = assumed_entry_warning(session, entry, graph)
     {
@@ -6754,7 +6756,12 @@ fn undecided_calls(session: &Session<'_>, result: &Value) -> Vec<String> {
         return Vec::new();
     }
     let (Some(Ok(entry)), Some(graph)) = (
-        result["address"].as_str().map(debugger::parse_hex),
+        result["address"].as_str().map(|s| {
+            u64::from_str_radix(
+                s.trim().trim_start_matches("0x").trim_start_matches("0X"),
+                16,
+            )
+        }),
         result["graph"]["artifact_id"].as_str(),
     ) else {
         return Vec::new();
@@ -8626,9 +8633,11 @@ pub mod dataflow;
 mod objc_callers;
 
 /// The emulator tools: run a function, or run until an address.
+#[cfg(feature = "cli")]
 pub mod emulate;
 
 /// The live-debugger tools: a GDB remote protocol connection per binary.
+#[cfg(feature = "cli")]
 pub mod debugger;
 
 /// Excerpts of saved pseudocode around listed uses.

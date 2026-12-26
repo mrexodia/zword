@@ -227,7 +227,7 @@ fn parse_image<'data, Headers: ImageNtHeaders>(
         module.backed <= MAX_MODULE_SEARCH_BYTES,
         "Go PE module search exceeds its data limit"
     );
-    let mut functions = find_index(
+    let found = find_index(
         data,
         scan,
         module.raw.start..module.raw.start + module.backed,
@@ -236,8 +236,12 @@ fn parse_image<'data, Headers: ImageNtHeaders>(
         pointer_size,
         quantum,
         limit,
-    )?
-    .context("Go PE build info found without a verified module and function table")?;
+    )?;
+    let mut functions = match found {
+        Some(table) => table,
+        None => find_legacy_index(data, readonly, text, pointer_size, quantum, limit)?
+            .context("Go PE build info found without a verified module and function table")?,
+    };
     functions.stack_abi_version = stack_abi_version;
     Ok(Some(functions))
 }
@@ -332,6 +336,40 @@ fn find_index<'data>(
         start += chunk_bytes - overlap as u64;
     }
     Ok(found)
+}
+
+fn find_legacy_index<'data>(
+    data: impl ReadRef<'data>,
+    readonly: &Section,
+    executable: &Section,
+    pointer_size: usize,
+    quantum: u8,
+    limit: usize,
+) -> Result<Option<GoImageFunctions>> {
+    let code = executable.backed_vm();
+    let scan_len = readonly.backed.min(go_pclntab::MAX_TABLE_BYTES as u64);
+    let rdata = bytes(data, readonly.raw.start, scan_len)?;
+    let mut off = 0usize;
+    while off + PC_HEADER_PREFIX_BYTES <= rdata.len() {
+        if matches!(
+            &rdata[off..off + PC_HEADER_PREFIX_BYTES],
+            [0xfa | 0xfb, 0xff, 0xff, 0xff, 0, 0, q, ps]
+                if *q == quantum && usize::from(*ps) == pointer_size
+        ) {
+            let slice = &rdata[off..];
+            if let Ok(table) = go_pclntab::parse(slice, code.clone(), limit) {
+                return Ok(Some(GoImageFunctions {
+                    table_file_offset: readonly.raw.start + off as u64,
+                    table,
+                    build_id_range: None,
+                    stack_abi_version: None,
+                    recovery_non_code: Ok(Vec::new()),
+                }));
+            }
+        }
+        off += pointer_size;
+    }
+    Ok(None)
 }
 
 fn candidate(

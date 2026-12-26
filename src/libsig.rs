@@ -16,6 +16,7 @@
 //! signature never replaces a name the image's tables give, and an
 //! annotation wins over it.
 
+#[cfg(feature = "cli")]
 pub mod cli;
 pub mod format;
 pub mod generate;

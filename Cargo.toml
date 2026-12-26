@@ -21,6 +21,14 @@ exclude = [
 ]
 
 [features]
+# Full zword binary/server feature set enabled by default for standalone zword builds;
+# library embedders can pass `default-features = false` to drop CLI, HTTP, MCP,
+# tokio, Apple crypto/IPSW/cryptex, and rust-analyzer parser dependencies.
+default = ["cli", "server", "source-rust", "apple-crypto"]
+apple-crypto = ["dep:aes", "dep:aes-gcm", "dep:ctr", "dep:hkdf", "dep:p256"]
+cli = ["apple-crypto", "dep:clap"]
+server = ["cli", "dep:axum", "dep:rmcp", "dep:tokio"]
+source-rust = ["dep:ra_ap_parser", "dep:ra_ap_syntax"]
 # mimalloc as the global allocator: 10 to 17% less sweep CPU, 24 to 46% more
 # peak RSS (benchmarks/results/speed-batch7). Off by default.
 mimalloc = ["dep:mimalloc"]
@@ -31,6 +39,31 @@ mimalloc = ["dep:mimalloc"]
 # (tests/bench_switches.rs; scripts/release_hardening.py fails a release
 # executable that contains one).
 bench-switches = []
+
+[[bin]]
+name = "zword"
+path = "src/main.rs"
+required-features = ["cli", "source-rust"]
+
+[[bin]]
+name = "zword-mcp"
+path = "src/bin/zword-mcp.rs"
+required-features = ["server", "source-rust"]
+
+[[bin]]
+name = "zword-bench"
+path = "src/bin/zword-bench.rs"
+required-features = ["cli"]
+
+[[bin]]
+name = "zword-capsule"
+path = "src/bin/zword-capsule.rs"
+required-features = ["cli"]
+
+[[bin]]
+name = "zword-release"
+path = "src/bin/zword-release.rs"
+required-features = ["cli"]
 
 # Lint levels for every target of the package. `unsafe` is denied except
 # where an `allow(unsafe_code)` opts out, for foreign calls the standard
@@ -73,24 +106,24 @@ todo = "deny"
 unimplemented = "deny"
 
 [dependencies]
-aes = "0.8"
-aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+aes = { version = "0.8", optional = true }
+aes-gcm = { version = "0.10", optional = true, default-features = false, features = ["aes", "alloc"] }
 anyhow = "1.0"
 # Optional global allocator (feature `mimalloc`); see src/lib.rs and
 # benchmarks/results/speed-batch7. Pinned exactly. `v2` (mimalloc 2.3.2)
 # measured half the peak-RSS increase of the default 3.3.2 at the same CPU.
 mimalloc = { version = "=0.1.52", optional = true, features = ["v2"] }
-axum = "0.8"
+axum = { version = "0.8", optional = true }
 base64 = "0.23"
-clap = { version = "4.5", features = ["derive"] }
-ctr = "0.9"
+clap = { version = "4.5", optional = true, features = ["derive"] }
+ctr = { version = "0.9", optional = true }
 # The zlib-rs backend (zip enables it too): batch containers switch one
 # compressor between levels, which needs `Compress::set_level`.
 flate2 = { version = "1.1", features = ["zlib-rs"] }
 # The hasher of maps keyed by what an input shapes, seeded from the
 # standard library's random keys (src/decompile/id_hash.rs).
 foldhash = { version = "0.2", default-features = false }
-hkdf = "0.12"
+hkdf = { version = "0.12", optional = true }
 hmac = "0.12"
 # Decoder, the MASM formatter, instruction info, and the encoder with its
 # op-code tables for the patch assembler (src/patch/asm_x86.rs). The block
@@ -98,13 +131,13 @@ hmac = "0.12"
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "encoder", "op_code_info", "instr_info", "masm"] }
 lzfse_rust = "0.2.1"
 object = "0.41"
-p256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdh", "pem", "pkcs8", "std"] }
+p256 = { version = "0.14", optional = true, default-features = false, features = ["arithmetic", "ecdh", "pem", "pkcs8", "std"] }
 quick-xml = "0.41"
-ra_ap_parser = "=0.0.360"
-ra_ap_syntax = "=0.0.360"
+ra_ap_parser = { version = "=0.0.360", optional = true }
+ra_ap_syntax = { version = "=0.0.360", optional = true }
 # 3.12 made chrono (unmaintained, RUSTSEC-2026-0543) an optional default
 # feature; the defaults are listed here without it.
-rmcp = { version = "3.12", default-features = false, features = ["base64", "macros", "server", "transport-io", "transport-streamable-http-server"] }
+rmcp = { version = "3.12", optional = true, default-features = false, features = ["base64", "macros", "server", "transport-io", "transport-streamable-http-server"] }
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
 sha2 = "0.10"
@@ -113,7 +146,7 @@ sha2 = "0.10"
 # through hyper and ra_ap_syntax; `union` keeps a SmallVec as small as a Vec.
 smallvec = { version = "1.16", features = ["serde", "union"] }
 sha2_fast = { package = "sha2", version = "0.11" }
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", optional = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 wasmparser = { version = "0.263.0", default-features = false, features = ["std", "validate", "features", "simd"] }
 yaxpeax-arch = "0.3"
 yaxpeax-arm = "0.4"
