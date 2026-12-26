@@ -127,8 +127,9 @@ pub struct GraphSideInfo {
 /// is a tail call, or an unrecovered continuation where the decompiler
 /// cannot show it as one. Each is reported, or assumed and counted, where
 /// it occurs, so none of them makes the whole function partial.
-const ACCOUNTED_GRAPH_WARNINGS: [&str; 16] = [
+const ACCOUNTED_GRAPH_WARNINGS: [&str; 17] = [
     "unresolved indirect call at ",
+    crate::analysis::INDIRECT_CALL_WARNINGS_OMITTED,
     "unresolved indirect branch at ",
     "interrupt or exception at ",
     crate::analysis::NORETURN_WARNING_PREFIX,
@@ -2430,6 +2431,7 @@ fn native_forked(
                 {
                     super::float_calls::restore_popped_returns(&ir, &mut function, convention);
                 }
+                super::narrow_args::narrow_ilp32_call_arguments(&mut function);
                 // The arena still has the room construction and rewriting
                 // needed; most of those values are gone, and nothing from
                 // here on adds one.
@@ -2450,6 +2452,12 @@ fn native_forked(
                     profile.has_floats_and_saves(),
                     profile.has_stack_store_coverage(),
                     profile.has_x64_call_evidence(),
+                );
+                super::call_results::name_extra_results_from_table(
+                    &mut function,
+                    side.as_ref(),
+                    &objc_arc_calls,
+                    &table,
                 );
                 // The floating-point values the recovered calls and
                 // returns show are no longer missing from the text.

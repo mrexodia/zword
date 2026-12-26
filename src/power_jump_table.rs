@@ -359,10 +359,24 @@ fn infer_from_guard(
     instructions: &[InstructionRecord],
 ) -> Option<Dispatch> {
     let guard = parse_guard(variant, instructions)?;
-    let dispatch = graph
-        .blocks
-        .iter()
-        .find(|block| block.start == guard.dispatch_start)?;
+    // Resolve an optional 1-instruction unconditional jump bridge (`b dispatch`)
+    // between the guard branch and the dispatch block.
+    let resolve_dispatch = |start: u64| -> Option<&crate::analysis::Block> {
+        let block = graph.blocks.iter().find(|block| block.start == start)?;
+        if block.instructions.len() == 1
+            && block.instructions[0].flow == "jump"
+            && block.successors.len() == 1
+        {
+            graph
+                .blocks
+                .iter()
+                .find(|next| next.start == block.successors[0])
+        } else {
+            Some(block)
+        }
+    };
+    let dispatch = resolve_dispatch(guard.dispatch_start)?;
+    let dispatch_start = dispatch.start;
     let [setup @ .., jump_record] = dispatch.instructions.as_slice() else {
         return None;
     };
@@ -466,7 +480,7 @@ fn infer_from_guard(
             && image.is_executable_address(target)
             && target != guard.branch_address
             && target != guard.compare_address
-            && !(guard.dispatch_start..dispatch_end).contains(&target)
+            && !(dispatch_start..dispatch_end).contains(&target)
     };
     let table_bytes_len = (guard.count as usize).checked_mul(4)?;
     let (table_file_offset, bytes) = image.read_static_jump_table(table, table_bytes_len).ok()?;
@@ -490,11 +504,12 @@ fn infer_from_guard(
     }
 
     // Check if another block in the same function is a second matching guard
-    // entering `guard.dispatch_start` (e.g. a duplicated bounds check).
+    // entering `dispatch_start` directly or through a 1-instruction `b` bridge.
     let alternate_guard_address = graph.blocks.iter().find_map(|other| {
         let alt = parse_guard(variant, &other.instructions)?;
+        let alt_dispatch = resolve_dispatch(alt.dispatch_start)?.start;
         (alt.branch_address != guard.branch_address
-            && alt.dispatch_start == guard.dispatch_start
+            && alt_dispatch == dispatch_start
             && alt.selector == guard.selector
             && alt.count <= guard.count)
             .then_some(alt.branch_address)
@@ -502,7 +517,7 @@ fn infer_from_guard(
 
     Some(Dispatch {
         jump_address: jump_record.address,
-        protected_start: guard.dispatch_start,
+        protected_start: dispatch_start,
         compare_address: guard.branch_address,
         evidence: JumpTableEvidence {
             encoding: "power_table_relative_i32".to_owned(),

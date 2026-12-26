@@ -200,10 +200,11 @@ fn insert_bytes(
 struct Evaluate<'a> {
     function: &'a Function,
     sel: ValueId,
-    /// When `sel` is a 32-bit low extraction of a 64-bit value (e.g. PowerPC
-    /// `cmplwi`), holds `(wide_id, upper_bits)` so we can prove the dispatch
-    /// expression masks away the upper bits identically for `0` and `!0 << 32`.
-    sel_wide: Option<(ValueId, u128)>,
+    /// When `sel` is a low-bit mask/extract of a wider value `base` (e.g.
+    /// `cmplwi` on `x & 0xff` while `rlwinm` indexes `(x << 2) & 0x3fc`),
+    /// `(base, known_mask, outside_fill)` supplies `base`'s value so we can
+    /// prove the dispatch target is independent of bits outside `known_mask`.
+    sel_masked: Option<(ValueId, u128, u128)>,
     /// With the unoptimized-switches layer, the memory state and address of
     /// the selector when it is a load: another load of the same address in
     /// the same memory state reads the selector again.
@@ -335,10 +336,13 @@ impl Evaluate<'_> {
         if id == self.sel {
             return Some(self.value & mask(self.function.value(id).bits));
         }
-        if let Some((wide, upper)) = self.sel_wide
-            && id == wide
+        if let Some((base, known_mask, outside_fill)) = self.sel_masked
+            && id == base
         {
-            return Some(((self.value & mask(32)) | upper) & mask(self.function.value(id).bits));
+            return Some(
+                ((self.value & known_mask) | (outside_fill & !known_mask))
+                    & mask(self.function.value(id).bits),
+            );
         }
         if self.reloads(id) {
             self.reloaded.get_or_insert(id);
@@ -473,6 +477,44 @@ impl Evaluate<'_> {
     }
 }
 
+/// Unwrap zero-extending extracts and constant bitmasks around `sel` to find
+/// `(base, known_mask)` such that `(base & known_mask) == sel` (zero-extended).
+fn unwrap_sel_mask(function: &Function, sel: ValueId) -> Option<(ValueId, u128)> {
+    let mut cur = sel;
+    let mut known_mask = mask(function.value(sel).bits);
+    let mut unwrapped = false;
+    for _ in 0..4 {
+        let value = function.value(cur);
+        match value.op {
+            Op::Extract { lo: 0, v } => {
+                known_mask &= mask(value.bits);
+                cur = v;
+                unwrapped = true;
+            }
+            Op::Ext { signed: false, v } => {
+                known_mask &= mask(function.value(v).bits);
+                cur = v;
+                unwrapped = true;
+            }
+            Op::Bin(BinaryOp::And, a, b) => {
+                if let Op::Const(c) = function.value(b).op {
+                    known_mask &= c.get();
+                    cur = a;
+                    unwrapped = true;
+                } else if let Op::Const(c) = function.value(a).op {
+                    known_mask &= c.get();
+                    cur = b;
+                    unwrapped = true;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    (unwrapped && cur != sel && known_mask != 0).then_some((cur, known_mask))
+}
+
 /// The switch of one dispatch block, if it is shown as described above.
 /// With `reloads`, a load of the guard's selector from the same address in
 /// the same memory state is the selector too: unoptimized code compares a
@@ -538,14 +580,7 @@ fn recover_one(
         Op::Load { mem, addr } if reloads => Some((mem, addr)),
         _ => None,
     };
-    let wide_sel = match function.value(sel).op {
-        Op::Extract { lo: 0, v }
-            if function.value(sel).bits == 32 && function.value(v).bits == 64 =>
-        {
-            Some(v)
-        }
-        _ => None,
-    };
+    let masked_sel = unwrap_sel_mask(function, sel);
     let mut read = BTreeMap::new();
     let mut reloaded = None;
     let mut cases = Vec::new();
@@ -560,7 +595,7 @@ fn recover_one(
         let mut evaluate = Evaluate {
             function,
             sel,
-            sel_wide: wide_sel.map(|w| (w, 0u128)),
+            sel_masked: masked_sel.map(|(base, km)| (base, km, 0u128)),
             reload,
             reloaded,
             forward: reloads,
@@ -577,26 +612,28 @@ fn recover_one(
         if address != u128::from(expected) {
             return None;
         }
-        // If `sel` was a 32-bit extract of a 64-bit value, also verify the
-        // target is invariant when the upper 32 bits are all ones (proving
-        // `rldic`/`rlwinm` masked away the upper half).
-        if let Some(w) = wide_sel {
-            let mut verify_hi = Evaluate {
-                function,
-                sel,
-                sel_wide: Some((w, 0xffff_ffff_0000_0000u128)),
-                reload,
-                reloaded,
-                forward: reloads,
-                value: u128::from(value),
-                table: &table,
-                read: BTreeMap::new(),
-                nodes: 0,
-                memo: Default::default(),
-                selects: clamped || clamps,
-            };
-            if verify_hi.eval(*target)? != u128::from(expected) {
-                return None;
+        // If `sel` was a masked/narrowed view of a wider value `base`, verify
+        // that the target is invariant for different values of bits outside
+        // `known_mask` (proving `rldic`/`rlwinm` masked those bits away).
+        if let Some((base, km)) = masked_sel {
+            for fill in [!0u128, 0x5555_5555_5555_5555u128] {
+                let mut verify_hi = Evaluate {
+                    function,
+                    sel,
+                    sel_masked: Some((base, km, fill)),
+                    reload,
+                    reloaded,
+                    forward: reloads,
+                    value: u128::from(value),
+                    table: &table,
+                    read: BTreeMap::new(),
+                    nodes: 0,
+                    memo: Default::default(),
+                    selects: clamped || clamps,
+                };
+                if verify_hi.eval(*target)? != u128::from(expected) {
+                    return None;
+                }
             }
         }
         let next = targets
@@ -667,7 +704,7 @@ fn recover_masked(
         let mut evaluate = Evaluate {
             function,
             sel,
-            sel_wide: None,
+            sel_masked: None,
             reload: None,
             reloaded: None,
             forward: false,

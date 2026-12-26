@@ -767,8 +767,8 @@ fn main() {
     // ------------------------------------------------------------------
     let t_analysis = Instant::now();
     let limits = zword::analysis::Limits {
-        max_instructions: 8_000,
-        max_blocks: 2_048,
+        max_instructions: 65_536,
+        max_blocks: 16_384,
     };
     let next_idx = AtomicUsize::new(0);
     let done_analysis = AtomicUsize::new(0);

@@ -33,7 +33,7 @@
 
 use std::collections::BTreeMap;
 
-use super::calls::ObjcArcRegister;
+use super::calls::{CallTable, ObjcArcRegister};
 use super::hir::{Function, Op, RetLoc, Target, Terminator, ValueId, VarId};
 use super::id_hash::IdMap;
 use super::origin::{Basis, InsnIx};
@@ -151,6 +151,105 @@ pub(super) fn name_extra_results_with_objc_arc(
         return 0;
     }
     let read = really_read(function);
+    promote_read_unknowns(function, &calls, &read)
+}
+
+/// Promote any remaining `Op::Unknown` of an extra result register (such as
+/// `ppc_f1` or `xmm0`) that is read through a settled call argument in `table`.
+///
+/// Before `calls::recover_with_objc_arc`, `site.args` still holds candidate
+/// caller-saved registers so `really_read` intentionally skips them. Once
+/// `table` settles each call's real arguments, any unknown extra result
+/// reachable from a settled argument is genuinely read by the program.
+pub(super) fn name_extra_results_from_table(
+    function: &mut Function,
+    side: Option<&GraphSideInfo>,
+    objc_arc_calls: &BTreeMap<u64, ObjcArcRegister>,
+    table: &CallTable,
+) -> u32 {
+    let outputs: &[(u64, Vec<String>)] = side.map_or(&[], |side| &side.callee_outputs);
+    let mut calls: IdMap<InsnIx, (ValueId, usize, Vec<&str>)> = IdMap::default();
+    for (index, block) in function.blocks.iter().enumerate() {
+        for &id in &block.body {
+            let value = function.value(id);
+            let Op::Call(site) = &value.op else {
+                continue;
+            };
+            let Some(convention) = site.convention else {
+                continue;
+            };
+            let [instruction] = function.origins.members(value.origin) else {
+                continue;
+            };
+            if site.darwin_stack_check(function).is_some()
+                || function
+                    .insns
+                    .get(*instruction as usize)
+                    .is_some_and(|insn| objc_arc_calls.contains_key(&insn.address))
+            {
+                continue;
+            }
+            let mut registers: Vec<&str> = extra_result_registers(convention).to_vec();
+            if let Target::Direct { address } = site.target
+                && let Some((_, written)) = outputs.iter().find(|(callee, _)| *callee == address)
+            {
+                registers.extend(written.iter().map(String::as_str));
+            }
+            if registers.is_empty() {
+                continue;
+            }
+            calls.insert(*instruction, (id, index, registers));
+        }
+    }
+    if calls.is_empty() {
+        return 0;
+    }
+    let count = function.values.len();
+    let mut read = vec![false; count];
+    let mut worklist: Vec<ValueId> = Vec::new();
+    for call in &table.calls {
+        for arg in &call.args {
+            if let Some(slot) = read.get_mut(arg.value as usize)
+                && !*slot
+            {
+                *slot = true;
+                worklist.push(arg.value);
+            }
+        }
+    }
+    while let Some(id) = worklist.pop() {
+        if let Some(value) = function.values.get(id as usize) {
+            match &value.op {
+                Op::Phi { inputs, .. } => {
+                    for &(_, input) in inputs {
+                        if let Some(slot) = read.get_mut(input as usize)
+                            && !*slot
+                        {
+                            *slot = true;
+                            worklist.push(input);
+                        }
+                    }
+                }
+                Op::Call(_) => {}
+                op => op.for_each_operand(|operand| {
+                    if let Some(slot) = read.get_mut(operand as usize)
+                        && !*slot
+                    {
+                        *slot = true;
+                        worklist.push(operand);
+                    }
+                }),
+            }
+        }
+    }
+    promote_read_unknowns(function, &calls, &read)
+}
+
+fn promote_read_unknowns(
+    function: &mut Function,
+    calls: &IdMap<InsnIx, (ValueId, usize, Vec<&str>)>,
+    read: &[bool],
+) -> u32 {
     let mut named = Vec::new();
     for (id, value) in function.values.iter().enumerate() {
         let Op::Unknown { var, cause } = value.op else {

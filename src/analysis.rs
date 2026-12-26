@@ -27,6 +27,12 @@ const MAX_INSTRUCTIONS_PER_BLOCK: usize = 256;
 const HARD_MAX_INSTRUCTIONS: usize = 250_000;
 const HARD_MAX_BLOCKS: usize = 20_000;
 const MAX_WARNINGS: usize = 128;
+/// Sentinel appended past [`MAX_WARNINGS`] when every omitted warning was an
+/// `"unresolved indirect call at ..."` notice. Still contains
+/// `"additional warnings omitted"`, and the decompiler treats it as accounted
+/// rather than a CFG gap because every indirect call is already visible in HIR.
+pub(crate) const INDIRECT_CALL_WARNINGS_OMITTED: &str =
+    "additional warnings omitted after limit (indirect calls only)";
 /// Prefix of the warning that records why a call has no fallthrough edge.
 pub const NORETURN_WARNING_PREFIX: &str = "noreturn: ";
 /// The evidence of a Linux system call that does not return to the next
@@ -7436,6 +7442,7 @@ fn verified_dispatch(
                     || warning.starts_with("unresolved indirect branch at")
                     || warning.starts_with("interrupt or exception at")
                     || warning.contains("outside the PPU symbol extent")
+                    || warning == INDIRECT_CALL_WARNINGS_OMITTED
             }));
     if !acceptable {
         return None;
@@ -7461,16 +7468,36 @@ fn verified_dispatch(
     let alternate_entry = dispatch
         .evidence
         .alternate_guard_address
+        .map(|alternate| (alternate, dispatch.protected_start));
+    // Also allow a single-instruction unconditional jump block (`b dispatch`)
+    // whose sole predecessor is `alternate_guard_address`.
+    let alternate_bridge = dispatch
+        .evidence
+        .alternate_guard_address
         .and_then(|alternate| {
-            let primary_guard = graph
+            let alt_guard = graph
                 .blocks
                 .iter()
                 .filter_map(|block| block.instructions.last())
-                .find(|record| record.address == dispatch.evidence.guard_address)?;
-            let fallthrough = primary_guard
-                .address
-                .checked_add(u64::from(primary_guard.size))?;
-            Some((alternate, fallthrough))
+                .find(|record| record.address == alternate)?;
+            alt_guard.successors.iter().copied().find_map(|succ| {
+                let bridge = graph.blocks.iter().find(|b| b.start == succ)?;
+                if bridge.instructions.len() == 1
+                    && bridge.instructions[0].flow == "jump"
+                    && bridge.successors.as_slice() == [dispatch.protected_start]
+                {
+                    let only_alt = graph.blocks.iter().all(|pred| {
+                        !pred.successors.contains(&bridge.start)
+                            || pred
+                                .instructions
+                                .last()
+                                .is_some_and(|r| r.address == alternate)
+                    });
+                    only_alt.then_some((bridge.instructions[0].address, dispatch.protected_start))
+                } else {
+                    None
+                }
+            })
         });
     if graph
         .call_targets
@@ -7489,6 +7516,7 @@ fn verified_dispatch(
             for &target in &record.successors {
                 if !protected.contains(&target)
                     || alternate_entry == Some((record.address, target))
+                    || alternate_bridge == Some((record.address, target))
                     || (record.address == dispatch.evidence.guard_address
                         && target == dispatch.protected_start)
                     || ((record.address == graph.entry
@@ -9433,7 +9461,17 @@ fn push_warning(warnings: &mut Vec<String>, message: String) {
     if warnings.len() < MAX_WARNINGS {
         warnings.push(message);
     } else if warnings.len() == MAX_WARNINGS {
-        warnings.push("additional warnings omitted after limit".to_owned());
+        if message.starts_with("unresolved indirect call at ") {
+            warnings.push(INDIRECT_CALL_WARNINGS_OMITTED.to_owned());
+        } else {
+            warnings.push("additional warnings omitted after limit".to_owned());
+        }
+    } else if !message.starts_with("unresolved indirect call at ")
+        && let Some(slot) = warnings
+            .iter_mut()
+            .find(|w| w.as_str() == INDIRECT_CALL_WARNINGS_OMITTED)
+    {
+        *slot = "additional warnings omitted after limit".to_owned();
     }
 }
 
