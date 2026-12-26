@@ -40,6 +40,10 @@ pub const DARWIN_EXIT_WARNING_PREFIX: &str = "noreturn: system call at ";
 /// Prefix of the warning that records why a direct jump's target is not
 /// traversed: it is the start of another function.
 pub const TAIL_JUMP_WARNING_PREFIX: &str = "tail jump: ";
+/// Warning prefix when Cell PPU control flow leaves the symbol's `[entry, end)`
+/// extent (typically a tail call to another function; any non-tail unresolved
+/// branch still marks the function partial via `Terminator::Unrecovered`).
+pub(crate) const PPU_SYMBOL_EXTENT_WARNING_MARKER: &str = " outside the PPU symbol extent ";
 /// Prefix of the warning that records why the code after a call is not
 /// traversed although nothing proves that the callee does not return: the
 /// bytes there belong to another function, by the image's own tables. The
@@ -7923,6 +7927,7 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
     queue.extend(extra_entries.iter().copied());
     let mut leaders = BTreeSet::from([entry]);
     leaders.extend(extra_entries.iter().copied());
+    let mut borrowed_returns: BTreeSet<u64> = BTreeSet::new();
     let mut decoded = DecodedInstructions::default();
     // Instructions starting above this byte cannot intersect an existing record.
     let mut highest_decoded_byte = 0;
@@ -8056,6 +8061,8 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
             {
                 if let Some(m_end) = power_restore_millicode_end(source, cursor) {
                     Some(m_end)
+                } else if borrowed_returns.contains(&cursor) {
+                    Some(cursor.saturating_add(4))
                 } else {
                     // Keep the observed outgoing edge without absorbing another
                     // symbol's instructions or assuming a call does not return.
@@ -8328,14 +8335,20 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                             if let Some(target) = instruction
                                 .direct_target(current)
                                 .or_else(|| {
-                                    power_return_site(
+                                    let site = power_return_site(
                                         source,
                                         &instruction,
                                         &bytes[position..],
                                         current,
                                         entry,
                                         read_end,
-                                    )
+                                    )?;
+                                    if let Some(end) = ppu_symbol_end
+                                        && !(entry..end).contains(&site)
+                                    {
+                                        borrowed_returns.insert(site);
+                                    }
+                                    Some(site)
                                 })
                                 .or_else(|| {
                                     arm32_return_site(source, &instruction, current, read_end)

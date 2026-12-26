@@ -436,13 +436,27 @@ fn main() {
         img.info.architecture.as_str(),
         "cell_ppu" | "cell-ppu" | "ppc64" | "ppc64le" | "powerpc64" | "powerpc64le"
     );
+    let short_method_name = |demangled: &str| -> String {
+        // Strip parameter list `(args...)` (and trailing `const`) before taking the last `::` component.
+        let no_params = if let Some(paren) = demangled.find('(') {
+            &demangled[..paren]
+        } else {
+            demangled
+        };
+        let trimmed = no_params
+            .strip_prefix("non-virtual thunk to ")
+            .or_else(|| no_params.strip_prefix("virtual thunk to "))
+            .unwrap_or(no_params)
+            .trim();
+        trimmed.rsplit("::").next().unwrap_or(trimmed).to_owned()
+    };
     let mut code_short_names: HashMap<u64, String> = HashMap::new();
     for f in &dinfo.functions {
         if f.low != 0 && !f.name.is_empty() {
-            let short = f.name.rsplit("::").next().unwrap_or(&f.name);
-            code_short_names
-                .entry(f.low)
-                .or_insert_with(|| short.to_owned());
+            let short = short_method_name(&f.name);
+            if !short.is_empty() {
+                code_short_names.entry(f.low).or_insert(short);
+            }
         }
     }
     for sym in obj.symbols() {
@@ -452,11 +466,13 @@ fn main() {
             && !raw.is_empty()
         {
             let stripped = raw.strip_prefix('.').unwrap_or(raw);
-            let shown = zword::decompile::callees::display_name(stripped, "elf");
-            let short = shown.rsplit("::").next().unwrap_or(&shown);
-            code_short_names
-                .entry(sym.address())
-                .or_insert_with(|| short.to_owned());
+            let full = zword::symbols::demangle(stripped)
+                .map(|(s, _)| s)
+                .unwrap_or_else(|| zword::decompile::callees::display_name(stripped, "elf"));
+            let short = short_method_name(&full);
+            if !short.is_empty() {
+                code_short_names.entry(sym.address()).or_insert(short);
+            }
         }
     }
     let read_be_u32 = |addr: u64| -> Option<u32> {
@@ -493,7 +509,9 @@ fn main() {
             continue;
         }
         if raw.starts_with("_ZTV") {
-            let demangled = zword::decompile::callees::display_name(raw, "elf");
+            let demangled = zword::symbols::demangle(raw)
+                .map(|(s, _)| s)
+                .unwrap_or_else(|| zword::decompile::callees::display_name(raw, "elf"));
             let class_name = demangled
                 .strip_prefix("vtable for ")
                 .unwrap_or(&demangled)
@@ -528,9 +546,12 @@ fn main() {
                                 ptr
                             };
                             if let Some(method) = code_short_names.get(&code) {
-                                vtable_slots
-                                    .entry((class_name.to_owned(), off))
-                                    .or_insert_with(|| method.clone());
+                                let key = (class_name.to_owned(), off);
+                                if method != "__cxa_pure_virtual"
+                                    || !vtable_slots.contains_key(&key)
+                                {
+                                    vtable_slots.insert(key, method.clone());
+                                }
                             }
                         }
                         off += 4;
@@ -561,6 +582,59 @@ fn main() {
             {
                 ro_segments.push((sec.address(), data.to_vec()));
             }
+        }
+    }
+    // Seed DWARF `DW_AT_vtable_elem_location` virtual methods (covers pure-virtual
+    // interfaces where `_ZTV` only holds `__cxa_pure_virtual` and classes without `_ZTV`).
+    let vptr_slot_stride: u64 = if is_cell_ppu { 4 } else { 8 };
+    for ((class_name, slot), method) in &dinfo.vtable_methods {
+        let key = (class_name.clone(), slot * vptr_slot_stride);
+        let replace = match vtable_slots.get(&key) {
+            None => true,
+            Some(existing) => existing == "__cxa_pure_virtual",
+        };
+        if replace {
+            vtable_slots.insert(key, method.clone());
+        }
+    }
+    // Propagate concrete derived-class vtable method names up to pure-virtual
+    // primary-base (`__base_0` at offset 0) slots. In C++ single primary
+    // inheritance, a concrete override at slot `off` shares the exact method
+    // name of the pure-virtual base slot (excluding destructors `~Class`).
+    let mut primary_base: HashMap<String, String> = HashMap::new();
+    for td in &dinfo.types {
+        if td.kind == zword::types::model::DefKind::Struct
+            && let Some(base) = td
+                .fields
+                .iter()
+                .find(|f| f.name == "__base_0" && f.offset == 0)
+            && let zword::types::model::Ty::Named {
+                kind: zword::types::model::DefKind::Struct,
+                name: base_name,
+            } = &base.ty
+        {
+            primary_base.insert(td.name.clone(), base_name.clone());
+        }
+    }
+    let concrete_slots: Vec<(String, u64, String)> = vtable_slots
+        .iter()
+        .filter(|(_, m)| !m.is_empty() && *m != "__cxa_pure_virtual" && !m.starts_with('~'))
+        .map(|((c, off), m)| (c.clone(), *off, m.clone()))
+        .collect();
+    for (derived, off, method) in concrete_slots {
+        let mut cur = derived.as_str();
+        for _ in 0..8 {
+            let Some(base) = primary_base.get(cur) else {
+                break;
+            };
+            let key = (base.clone(), off);
+            if vtable_slots
+                .get(&key)
+                .is_some_and(|existing| existing == "__cxa_pure_virtual")
+            {
+                vtable_slots.insert(key, method.clone());
+            }
+            cur = base.as_str();
         }
     }
     let batch_types = zword::types::present::BatchContext::new(&ann_set).map(|bt| {

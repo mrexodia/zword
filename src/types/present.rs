@@ -6827,10 +6827,7 @@ fn fold_cell_ppu_opd_calls(
                 let byte_off = slot * 4;
                 let method_note =
                     lookup_vtable_method(obj, byte_off, vars, vtable_slots, resolvers);
-                let folded = match method_note {
-                    Some(m) => format!("{obj}->_vptr$[{slot} /* {m} */]"),
-                    None => format!("{obj}->_vptr$[{slot}]"),
-                };
+                let folded = format_vtable_call(obj, slot, method_note.as_deref());
                 out.push_str(&text[cursor..start]);
                 out.push_str(&folded);
                 cursor = outer_close + 1;
@@ -6853,16 +6850,19 @@ fn fold_cell_ppu_opd_calls(
                     let slot = byte_off / 4;
                     let method_note =
                         lookup_vtable_method(obj, byte_off, vars, vtable_slots, resolvers);
-                    match method_note {
-                        Some(m) => format!("{obj}->_vptr$[{slot} /* {m} */]"),
-                        None => format!("{obj}->_vptr$[{slot}]"),
-                    }
+                    format_vtable_call(obj, slot, method_note.as_deref())
                 } else if let Some(deref_vptr) = base_clean.strip_prefix("*(uint32_t*)")
                     && byte_off % 4 == 0
                 {
                     let obj = strip_outer_u64_cast(deref_vptr.trim());
                     let slot = byte_off / 4;
-                    format!("(*(void (***)()){obj})[{slot}]")
+                    if let Some(m) =
+                        lookup_vtable_method(obj, byte_off, vars, vtable_slots, resolvers)
+                    {
+                        format_vtable_call(obj, slot, Some(&m))
+                    } else {
+                        format!("(*(void (***)()){obj})[{slot}]")
+                    }
                 } else {
                     format!("((void (*)()){opd_inner})")
                 };
@@ -6920,21 +6920,15 @@ fn split_trailing_add_const(s: &str) -> (&str, u64) {
     (s, 0)
 }
 
-fn lookup_vtable_method(
-    obj_expr: &str,
-    byte_off: u64,
-    vars: &HashMap<String, Var>,
-    vtable_slots: &HashMap<(String, u64), String>,
-    resolvers: &Resolvers<'_>,
-) -> Option<String> {
-    if vtable_slots.is_empty() {
-        return None;
+fn format_vtable_call(obj: &str, slot: u64, method: Option<&str>) -> String {
+    match method {
+        Some("__cxa_pure_virtual") => format!("{obj}->_vptr$[{slot} /* pure_virtual */]"),
+        Some(m) if !m.is_empty() => format!("{obj}->_vptr$->{m}"),
+        _ => format!("{obj}->_vptr$[{slot}]"),
     }
-    // Find `obj_expr` in `vars` (matching raw key or renamed display name).
-    let var = vars
-        .get(obj_expr)
-        .or_else(|| vars.values().find(|v| v.name.as_deref() == Some(obj_expr)))?;
-    let mut ty = var.ty.clone();
+}
+
+fn unwrap_class_name(mut ty: Ty, resolvers: &Resolvers<'_>) -> Option<String> {
     for _ in 0..8 {
         ty = match ty {
             Ty::Qualified { ty, .. } => *ty,
@@ -6945,40 +6939,117 @@ fn lookup_vtable_method(
             } => resolvers
                 .lookup(DefKind::Typedef, name)
                 .and_then(|d| d.target)?,
-            other => {
-                ty = other;
-                break;
-            }
+            Ty::Named {
+                kind: DefKind::Struct,
+                name,
+            } => return Some(name),
+            _ => return None,
         };
-    }
-    let Ty::Named {
-        kind: DefKind::Struct,
-        name: class_name,
-    } = ty
-    else {
-        return None;
-    };
-    if let Some(m) = vtable_slots.get(&(class_name.clone(), byte_off)) {
-        return Some(m.clone());
-    }
-    // Walk primary `__base_0` inheritance chain if the derived class omits its own vtable symbol.
-    let mut cur = class_name;
-    for _ in 0..8 {
-        let def = resolvers.lookup(DefKind::Struct, &cur)?;
-        let base_field = def.fields.iter().find(|f| f.name == "__base_0")?;
-        let Ty::Named {
-            kind: DefKind::Struct,
-            name: base_name,
-        } = &base_field.ty
-        else {
-            break;
-        };
-        if let Some(m) = vtable_slots.get(&(base_name.clone(), byte_off)) {
-            return Some(m.clone());
-        }
-        cur = base_name.clone();
     }
     None
+}
+
+fn resolve_expr_ty(
+    expr: &str,
+    vars: &HashMap<String, Var>,
+    resolvers: &Resolvers<'_>,
+) -> Option<Ty> {
+    let trimmed = strip_outer_u64_cast(expr).trim();
+    if let Some(var) = vars
+        .get(trimmed)
+        .or_else(|| vars.values().find(|v| v.name.as_deref() == Some(trimmed)))
+    {
+        return Some(var.ty.clone());
+    }
+    // Walk member access chains (`this->m_pMgr`, `v1->m_sub.m_handler`).
+    let mut parts: Vec<&str> = Vec::new();
+    let mut rest = trimmed;
+    loop {
+        if let Some(idx) = rest.find("->").or_else(|| rest.find('.')) {
+            let sep_len = if rest[idx..].starts_with("->") { 2 } else { 1 };
+            parts.push(rest[..idx].trim());
+            rest = rest[idx + sep_len..].trim();
+        } else {
+            parts.push(rest);
+            break;
+        }
+    }
+    if parts.len() < 2 {
+        return None;
+    }
+    let root = vars
+        .get(parts[0])
+        .or_else(|| vars.values().find(|v| v.name.as_deref() == Some(parts[0])))?;
+    let mut cur_ty = root.ty.clone();
+    for &field_raw in &parts[1..] {
+        let field_name = field_raw.split('[').next().unwrap_or(field_raw).trim();
+        let class_name = unwrap_class_name(cur_ty, resolvers)?;
+        let mut found = None;
+        let mut search_class = class_name;
+        for _ in 0..8 {
+            let Some(def) = resolvers.lookup(DefKind::Struct, &search_class) else {
+                break;
+            };
+            if let Some(f) = def.fields.iter().find(|f| f.name == field_name) {
+                found = Some(f.ty.clone());
+                break;
+            }
+            if let Some(base) = def.fields.iter().find(|f| f.name == "__base_0")
+                && let Some(bn) = unwrap_class_name(base.ty.clone(), resolvers)
+            {
+                search_class = bn;
+            } else {
+                break;
+            }
+        }
+        cur_ty = found?;
+        if field_raw.contains('[')
+            && let Ty::Array { of, .. } = cur_ty
+        {
+            cur_ty = *of;
+        }
+    }
+    Some(cur_ty)
+}
+
+fn lookup_vtable_method(
+    obj_expr: &str,
+    byte_off: u64,
+    vars: &HashMap<String, Var>,
+    vtable_slots: &HashMap<(String, u64), String>,
+    resolvers: &Resolvers<'_>,
+) -> Option<String> {
+    if vtable_slots.is_empty() {
+        return None;
+    }
+    let ty = resolve_expr_ty(obj_expr, vars, resolvers)?;
+    let class_name = unwrap_class_name(ty, resolvers)?;
+    if let Some(m) = vtable_slots.get(&(class_name.clone(), byte_off))
+        && m != "__cxa_pure_virtual"
+    {
+        return Some(m.clone());
+    }
+    // Walk primary `__base_0` inheritance chain if the derived class omits its own vtable symbol
+    // or leaves a pure-virtual entry.
+    let mut cur = class_name.clone();
+    for _ in 0..8 {
+        let Some(def) = resolvers.lookup(DefKind::Struct, &cur) else {
+            break;
+        };
+        let Some(base_field) = def.fields.iter().find(|f| f.name == "__base_0") else {
+            break;
+        };
+        let Some(base_name) = unwrap_class_name(base_field.ty.clone(), resolvers) else {
+            break;
+        };
+        if let Some(m) = vtable_slots.get(&(base_name.clone(), byte_off))
+            && m != "__cxa_pure_virtual"
+        {
+            return Some(m.clone());
+        }
+        cur = base_name;
+    }
+    vtable_slots.get(&(class_name, byte_off)).cloned()
 }
 
 /// Counts `%` conversion specifiers in a C string literal (`"..."`), ignoring
@@ -10396,7 +10467,16 @@ mod tests {
                 &vslots,
                 &resolvers,
             ),
-            "    this->_vptr$[174 /* OnReload */](this);"
+            "    this->_vptr$->OnReload(this);"
+        );
+        assert_eq!(
+            fold_cell_ppu_opd_calls(
+                "    ((uint64_t (*)())(uint64_t)*(uint32_t*)((uint64_t)*(uint32_t*)((uint64_t)*(uint32_t*)this + 0x2b8)))(this);",
+                &vars,
+                &vslots,
+                &resolvers,
+            ),
+            "    this->_vptr$->OnReload(this);"
         );
     }
 }

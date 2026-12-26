@@ -162,6 +162,7 @@ fn warnings_leave_gaps(status: AnalysisStatus, warnings: &[String]) -> bool {
                 !ACCOUNTED_GRAPH_WARNINGS
                     .iter()
                     .any(|prefix| warning.starts_with(prefix))
+                    && !warning.contains(crate::analysis::PPU_SYMBOL_EXTENT_WARNING_MARKER)
             }))
 }
 

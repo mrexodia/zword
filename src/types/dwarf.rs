@@ -199,6 +199,7 @@ mod tag {
     pub const CONST_TYPE: u16 = 0x26;
     pub const ENUMERATOR: u16 = 0x28;
     pub const SUBPROGRAM: u16 = 0x2e;
+    pub const TEMPLATE_TYPE_PARAMETER: u16 = 0x2f;
     pub const VARIABLE: u16 = 0x34;
     pub const VOLATILE_TYPE: u16 = 0x35;
     pub const RESTRICT_TYPE: u16 = 0x37;
@@ -239,6 +240,7 @@ mod at {
     pub const SPECIFICATION: u16 = 0x47;
     pub const TYPE: u16 = 0x49;
     pub const VIRTUALITY: u16 = 0x4c;
+    pub const VTABLE_ELEM_LOCATION: u16 = 0x4d;
     pub const ENTRY_PC: u16 = 0x52;
     pub const RANGES: u16 = 0x55;
     pub const DATA_BIT_OFFSET: u16 = 0x6b;
@@ -641,6 +643,29 @@ struct Die<'a> {
     children: bool,
     next: usize,
     attrs: Vec<Attr<'a>>,
+}
+
+/// Parse a DWARF `DW_AT_vtable_elem_location` attribute into its zero-based
+/// vtable slot index.
+fn vtable_slot_of(attrs: &[Attr<'_>], le: bool) -> Option<u64> {
+    match &find(attrs, at::VTABLE_ELEM_LOCATION)?.val {
+        Val::U(v) => Some(*v),
+        Val::S(v) => u64::try_from(*v).ok(),
+        Val::Block(b) => {
+            let mut r = Rd::new(b, 0, le);
+            match r.u8().ok()? {
+                0x10 => r.uleb().ok(),                                     // DW_OP_constu
+                0x11 => r.sleb().ok().and_then(|v| u64::try_from(v).ok()), // DW_OP_consts
+                0x08 => r.u8().ok().map(u64::from),                        // DW_OP_const1u
+                0x0a => r.u16().ok().map(u64::from),                       // DW_OP_const2u
+                0x0c => r.u32().ok().map(u64::from),                       // DW_OP_const4u
+                0x0e => r.u64().ok(),                                      // DW_OP_const8u
+                op @ 0x30..=0x4f => Some(u64::from(op - 0x30)),            // DW_OP_lit0..31
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 fn find<'b, 'a>(attrs: &'b [Attr<'a>], name: u16) -> Option<&'b Attr<'a>> {
@@ -2461,6 +2486,17 @@ impl<'a, 'l> Ctx<'a, 'l> {
                         if let Some(n) = &own {
                             let q = self.qualified(n);
                             self.note_scope(d, u, &q);
+                            if let Some(di) = parent.def
+                                && let Some(slot) = vtable_slot_of(attrs, self.rd.le)
+                            {
+                                let class_name = self.defs[di].name.clone();
+                                if !class_name.is_empty() && !n.is_empty() {
+                                    self.out
+                                        .vtable_methods
+                                        .entry((class_name, slot))
+                                        .or_insert_with(|| n.clone());
+                                }
+                            }
                         }
                     }
                 }
@@ -2809,6 +2845,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                     size: size.or(Some(u.addr_size as u64)),
                 }
             }
+            tag::TEMPLATE_TYPE_PARAMETER => self.ty_opt(inner, depth + 1),
             tag::UNSPECIFIED_TYPE => {
                 let name = self.rd.name(u, a, at::NAME).unwrap_or_default();
                 if name == "decltype(nullptr)" || name == "nullptr_t" || name == "std::nullptr_t" {

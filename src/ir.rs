@@ -2191,7 +2191,7 @@ impl CallConvention {
                     | "fs11"
             ),
             // 64-bit PowerPC ELF ABIs (and PS3 Cell PPU ILP32): r1, r2 (TOC),
-            // r13 (thread pointer), r14-r31, f14-f31 and v20-v31 are nonvolatile.
+            // r13 (thread pointer), r14-r31, f14-f31, v20-v31 and CR2-CR4 are nonvolatile.
             Self::Ppc64ElfV2 | Self::Ppc64ElfV1 | Self::CellPpuIlp32 => {
                 root.strip_prefix("ppc_r").is_some_and(|number| {
                     number
@@ -2201,10 +2201,24 @@ impl CallConvention {
                     number.parse::<u8>().is_ok_and(|n| (14..=31).contains(&n))
                 }) || root.strip_prefix("ppc_v").is_some_and(|number| {
                     number.parse::<u8>().is_ok_and(|n| (20..=31).contains(&n))
-                })
+                }) || matches!(
+                    root,
+                    "ppc_cr2_lt"
+                        | "ppc_cr2_gt"
+                        | "ppc_cr2_eq"
+                        | "ppc_cr2_so"
+                        | "ppc_cr3_lt"
+                        | "ppc_cr3_gt"
+                        | "ppc_cr3_eq"
+                        | "ppc_cr3_so"
+                        | "ppc_cr4_lt"
+                        | "ppc_cr4_gt"
+                        | "ppc_cr4_eq"
+                        | "ppc_cr4_so"
+                )
             }
             // System V PowerPC: r1, r2 (thread pointer), r13 (small data),
-            // r14-r31 and f14-f31 are nonvolatile.
+            // r14-r31, f14-f31 and CR2-CR4 are nonvolatile.
             Self::Ppc32Sysv => {
                 root.strip_prefix("ppc32_r").is_some_and(|number| {
                     number
@@ -2212,7 +2226,21 @@ impl CallConvention {
                         .is_ok_and(|n| matches!(n, 1 | 2 | 13 | 14..=31))
                 }) || root.strip_prefix("ppc_f").is_some_and(|number| {
                     number.parse::<u8>().is_ok_and(|n| (14..=31).contains(&n))
-                })
+                }) || matches!(
+                    root,
+                    "ppc_cr2_lt"
+                        | "ppc_cr2_gt"
+                        | "ppc_cr2_eq"
+                        | "ppc_cr2_so"
+                        | "ppc_cr3_lt"
+                        | "ppc_cr3_gt"
+                        | "ppc_cr3_eq"
+                        | "ppc_cr3_so"
+                        | "ppc_cr4_lt"
+                        | "ppc_cr4_gt"
+                        | "ppc_cr4_eq"
+                        | "ppc_cr4_so"
+                )
             }
             // SPARC: the window keeps the ins and locals; %sp and the
             // application and system globals are not changed by a callee.

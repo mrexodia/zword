@@ -5870,7 +5870,20 @@ impl<'a> Builder<'a> {
         // withdraw the assumption wherever another value flows in.
         let mut merged = vec![false; self.function.values.len()];
         for &phi in &phis {
-            merged[phi as usize] = true;
+            // Keep phis on PowerPC float/vector call-return registers so
+            // `call_results::name_extra_results` can promote each branch's
+            // call result separately (e.g. `if (c) f = a(); else f = b();`).
+            let keep_for_call_result = self.options.call_results
+                && matches!(
+                    self.function.values[phi as usize].op,
+                    Op::Phi { var, .. }
+                        if matches!(
+                            &self.var_list()[usize::from(var)].variable,
+                            Variable::Register { root }
+                                if matches!(root.as_str(), "ppc_f1" | "ppc_f2" | "ppc_v2")
+                        )
+                );
+            merged[phi as usize] = !keep_for_call_result;
         }
         loop {
             let mut changed = false;

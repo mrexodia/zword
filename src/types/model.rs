@@ -444,6 +444,9 @@ pub struct DebugInfo {
     /// DWARF compile-unit / object clusters with source file tables and
     /// per-object function & type membership.
     pub compile_units: Vec<CompileUnit>,
+    /// Virtual method names keyed by `(qualified_class_name, vtable_slot_index)`
+    /// recovered from DWARF `DW_AT_vtable_elem_location`.
+    pub vtable_methods: std::collections::BTreeMap<(String, u64), String>,
     /// Compilation units (DWARF) or modules (PDB) read, and how many could
     /// not be read.
     pub units: usize,
