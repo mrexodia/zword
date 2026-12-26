@@ -615,6 +615,173 @@ struct ArmName {
     annotated: bool,
 }
 
+fn render_one_line(text: &str, line_edits: &[LineEdit]) -> String {
+    if line_edits.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut last = 0usize;
+    for edit in line_edits {
+        if edit.start < last
+            || edit.start > edit.end
+            || edit.end > text.len()
+            || !text.is_char_boundary(edit.start)
+            || !text.is_char_boundary(edit.end)
+        {
+            continue;
+        }
+        out.push_str(&text[last..edit.start]);
+        out.push_str(&crate::ident::display_text(&edit.text));
+        last = edit.end;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// Applies non-overlapping [`LineEdit`]s onto `lines`, returning rewritten text.
+pub fn render_lines(lines: &[SourceLine], edits: &[Vec<LineEdit>]) -> Vec<String> {
+    lines
+        .iter()
+        .enumerate()
+        .map(|(i, line)| {
+            let Some(line_edits) = edits.get(i) else {
+                return line.text.clone();
+            };
+            if line_edits.is_empty() {
+                return line.text.clone();
+            }
+            let mut out = String::with_capacity(line.text.len() + 32);
+            let mut last = 0usize;
+            for edit in line_edits {
+                if edit.start < last
+                    || edit.start > edit.end
+                    || edit.end > line.text.len()
+                    || !line.text.is_char_boundary(edit.start)
+                    || !line.text.is_char_boundary(edit.end)
+                {
+                    continue;
+                }
+                out.push_str(&line.text[last..edit.start]);
+                out.push_str(&crate::ident::display_text(&edit.text));
+                last = edit.end;
+            }
+            out.push_str(&line.text[last..]);
+            out
+        })
+        .collect()
+}
+
+/// Pre-indexed, `Sync` context for lock-free parallel type application across
+/// tens of thousands of functions (e.g. full-binary source exports).
+pub struct BatchContext<'a> {
+    set: &'a AnnotationSet,
+    abi: Abi,
+    platform: Platform,
+    globals: Arc<GlobalIndex>,
+    tls_symbols: Arc<HashMap<i64, String>>,
+    data_symbols: Arc<HashMap<u64, String>>,
+    vtable_slots: Arc<HashMap<(String, u64), String>>,
+    ro_segments: Arc<Vec<(u64, Vec<u8>)>>,
+}
+
+impl<'a> BatchContext<'a> {
+    pub fn new(set: &'a AnnotationSet) -> Option<Self> {
+        if !has_types(set) {
+            return None;
+        }
+        let (abi, platform) = store::config_of(set).unwrap_or((Abi::SYSV_X86_64, Platform::Posix));
+        let resolvers = Resolvers::new(set, &abi, platform);
+        let globals = globals(set, &abi, &resolvers);
+        Some(Self {
+            set,
+            abi,
+            platform,
+            globals,
+            tls_symbols: Arc::new(HashMap::new()),
+            data_symbols: Arc::new(HashMap::new()),
+            vtable_slots: Arc::new(HashMap::new()),
+            ro_segments: Arc::new(Vec::new()),
+        })
+    }
+
+    /// Attaches a map from PowerPC64 / Cell PPU `r13` TLS displacement
+    /// (`-0x7000 + st_value`) to demangled `STT_TLS` symbol names.
+    pub fn with_tls_symbols(mut self, tls_symbols: HashMap<i64, String>) -> Self {
+        self.tls_symbols = Arc::new(tls_symbols);
+        self
+    }
+
+    /// Attaches a map from static virtual addresses (e.g. C++ vtable pointer
+    /// targets `_ZTV* + 8`) to readable C address expressions (`&Class::vftable`).
+    pub fn with_data_symbols(mut self, data_symbols: HashMap<u64, String>) -> Self {
+        self.data_symbols = Arc::new(data_symbols);
+        self
+    }
+
+    /// Attaches a map from `(class_name, vptr_byte_offset)` to the demangled
+    /// virtual method short name at that vtable slot.
+    pub fn with_vtable_slots(mut self, vtable_slots: HashMap<(String, u64), String>) -> Self {
+        self.vtable_slots = Arc::new(vtable_slots);
+        self
+    }
+
+    /// Attaches non-writable image segments `(vaddr, bytes)` so read-only
+    /// `*(float*)0xADDR` / `*(double*)0xADDR` literal-pool loads render as
+    /// inline C floating-point constants.
+    pub fn with_ro_segments(mut self, ro_segments: Vec<(u64, Vec<u8>)>) -> Self {
+        self.ro_segments = Arc::new(ro_segments);
+        self
+    }
+
+    /// Applies saved types (structs, signatures, params, stack slots, globals)
+    /// to one function without touching the shared `AnnotationSet` memo lock.
+    pub fn apply(
+        &self,
+        entry: u64,
+        lines: &[SourceLine],
+        definitions: &[SourceLine],
+        whole_function: bool,
+    ) -> Option<Applied> {
+        self.apply_with_frame(entry, lines, definitions, whole_function, None)
+    }
+
+    /// Same as [`Self::apply`], supplying the function's prologue stack-frame
+    /// size (in bytes) so post-prologue `r1`/`sp`-based DWARF frame slots
+    /// translate cleanly to entry-SP offsets.
+    pub fn apply_with_frame(
+        &self,
+        entry: u64,
+        lines: &[SourceLine],
+        definitions: &[SourceLine],
+        whole_function: bool,
+        frame_size: Option<u64>,
+    ) -> Option<Applied> {
+        let view = PinnedTypes {
+            set: self.set,
+            entry,
+            pins: "".into(),
+            native_arm_names: false,
+            code: None,
+        };
+        apply_inner(
+            &view,
+            self.abi.clone(),
+            self.platform,
+            Arc::clone(&self.globals),
+            Arc::clone(&self.tls_symbols),
+            Arc::clone(&self.data_symbols),
+            Arc::clone(&self.vtable_slots),
+            Arc::clone(&self.ro_segments),
+            frame_size,
+            lines,
+            definitions,
+            whole_function,
+            true,
+            false,
+        )
+    }
+}
+
 struct Context<'a> {
     set: &'a AnnotationSet,
     abi: Abi,
@@ -622,6 +789,7 @@ struct Context<'a> {
     entry: u64,
     pins: annotations::present::Pins<'a>,
     stack_pointer: &'static str,
+    frame_size: Option<u64>,
     native_arm_names: bool,
     arm_names: Vec<ArmName>,
     /// The argument registers as the text spells them.
@@ -630,8 +798,19 @@ struct Context<'a> {
     places: Vec<Option<&'static str>>,
     arm: ArmCode,
     vars: HashMap<String, Var>,
+    /// Local variables whose struct-pointer type was inferred from callee
+    /// return types, typed pointer fields/globals, or pointer copies.
+    inferred_local_vars: std::collections::HashSet<String>,
+    /// Single-variable inline declaration type upgrades (`uint64_t v1 = ...`).
+    inferred_decl_edits: HashMap<usize, (String, LineEdit)>,
+    /// Inferred locals that actually rewrote at least one field/deref access.
+    inferred_local_used: std::collections::HashSet<String>,
     slots: BTreeMap<i64, Var>,
     globals: Arc<GlobalIndex>,
+    tls_symbols: Arc<HashMap<i64, String>>,
+    data_symbols: Arc<HashMap<u64, String>>,
+    vtable_slots: Arc<HashMap<(String, u64), String>>,
+    ro_segments: Arc<Vec<(u64, Vec<u8>)>>,
     used_types: BTreeMap<String, String>,
     /// The set names a variable of this function.
     variable_names: bool,
@@ -718,6 +897,20 @@ struct Context<'a> {
     /// shows (every parameter of the prototype when the counts agree, the
     /// ones it covers when they do not).
     header_registers: std::collections::BTreeSet<String>,
+    /// Line index currently being rewritten inside `apply_inner`.
+    current_line: usize,
+    /// Enclosing `{ ... }` scope-block stack for each line of the function.
+    line_scopes: Vec<Vec<usize>>,
+    /// Active union arms inferred per `(slot_start_offset, scope_block_id)`.
+    slot_union_arms: HashMap<(i64, usize), HashMap<String, String>>,
+    /// Active union arms inferred per `(var_ident, scope_block_id)`.
+    var_union_arms: HashMap<(String, usize), HashMap<String, String>>,
+    /// Per-line active union arm overrides when one block sequentially writes
+    /// distinct tags to the same stack slot.
+    slot_line_arms: HashMap<(i64, usize), HashMap<String, String>>,
+    /// Per-line active union arm overrides (e.g. `switch` `case` arms or
+    /// sequential tag writes to a variable).
+    var_line_arms: HashMap<(String, usize), HashMap<String, String>>,
     /// Why the rewritten header shows the prototype only in part (its
     /// parameter count differs from the code's).
     header_partial: Option<String>,
@@ -814,9 +1007,14 @@ impl Context<'_> {
             entry: _,
             pins: _,
             stack_pointer: _,
+            frame_size: _,
             native_arm_names: _,
             registers: _,
             globals: _,
+            tls_symbols: _,
+            data_symbols: _,
+            vtable_slots: _,
+            ro_segments: _,
             variable_names: _,
             counters: _,
             claimed_counters: _,
@@ -850,6 +1048,15 @@ impl Context<'_> {
             beside,
             declared_vars,
             header_registers,
+            inferred_local_vars: _,
+            inferred_decl_edits: _,
+            inferred_local_used: _,
+            current_line: _,
+            line_scopes: _,
+            slot_union_arms: _,
+            var_union_arms: _,
+            slot_line_arms: _,
+            var_line_arms: _,
             fields_kept,
             wide,
             values_unknown,
@@ -1670,6 +1877,69 @@ fn skip_quoted(bytes: &[u8], at: usize) -> Option<usize> {
     None
 }
 
+fn split_call_args(inner: &str) -> Vec<&str> {
+    let bytes = inner.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                if let Some(next) = skip_quoted(bytes, i) {
+                    i = next;
+                    continue;
+                }
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                out.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if start < inner.len() || !out.is_empty() {
+        out.push(&inner[start..]);
+    }
+    out
+}
+
+fn parse_sp_minus_hex(arg: &str, sp: &str) -> Option<i64> {
+    let rest = arg.strip_prefix(sp)?.trim_start();
+    let hex = rest.strip_prefix("- 0x")?;
+    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    i64::from_str_radix(hex, 16).ok()?.checked_neg()
+}
+
+fn clean_slot_name(param_name: &str, type_name: &str) -> String {
+    let valid = |s: &str| {
+        !s.is_empty()
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !s.as_bytes()[0].is_ascii_digit()
+    };
+    if valid(param_name) && param_name != "this" {
+        return param_name.to_owned();
+    }
+    let tail = type_name.rsplit("::").next().unwrap_or(type_name);
+    let tail = tail.split('#').next().unwrap_or(tail);
+    let mut lowered = String::with_capacity(tail.len());
+    for ch in tail.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            lowered.push(ch.to_ascii_lowercase());
+        }
+    }
+    if valid(&lowered) {
+        lowered
+    } else {
+        "local".to_owned()
+    }
+}
+
 fn skip_balanced(bytes: &[u8], at: usize, open: u8, close: u8) -> Option<usize> {
     let mut depth = 0usize;
     let mut at = at;
@@ -2241,6 +2511,48 @@ fn apply_lines(
     whole_function: bool,
     void_returns: bool,
 ) -> Option<Applied> {
+    let set = view.set;
+    if !has_types(set) {
+        return None;
+    }
+    let (abi, platform) = store::config_of(set).unwrap_or((Abi::SYSV_X86_64, Platform::Posix));
+    let resolvers = Resolvers::new(set, &abi, platform);
+    let globals = globals(set, &abi, &resolvers);
+    apply_inner(
+        view,
+        abi,
+        platform,
+        globals,
+        Arc::new(HashMap::new()),
+        Arc::new(HashMap::new()),
+        Arc::new(HashMap::new()),
+        Arc::new(Vec::new()),
+        None,
+        lines,
+        lines,
+        whole_function,
+        void_returns,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_inner(
+    view: &PinnedTypes<'_>,
+    abi: Abi,
+    platform: Platform,
+    globals: Arc<GlobalIndex>,
+    tls_symbols: Arc<HashMap<i64, String>>,
+    data_symbols: Arc<HashMap<u64, String>>,
+    vtable_slots: Arc<HashMap<(String, u64), String>>,
+    ro_segments: Arc<Vec<(u64, Vec<u8>)>>,
+    frame_size: Option<u64>,
+    lines: &[SourceLine],
+    definitions: &[SourceLine],
+    whole_function: bool,
+    void_returns: bool,
+    use_memo: bool,
+) -> Option<Applied> {
     let &PinnedTypes {
         set,
         entry,
@@ -2248,14 +2560,9 @@ fn apply_lines(
         native_arm_names,
         code,
     } = view;
-    if !has_types(set) {
-        return None;
-    }
     // Before the context, which reads the lines of them.
     let (void_body, calls);
-    let (abi, platform) = store::config_of(set).unwrap_or((Abi::SYSV_X86_64, Platform::Posix));
     let resolvers = Resolvers::new(set, &abi, platform);
-    let globals = globals(set, &abi, &resolvers);
     let pointer_size = u64::from(abi.pointer_size);
     // A variable's or a signature parameter's subscripts and steps count
     // in the elements the stored declaration gives it.
@@ -2269,13 +2576,15 @@ fn apply_lines(
     } else {
         HashMap::new()
     };
+    let stack_pointer = store::stack_pointer(&abi);
     let mut context = Context {
         set,
         abi,
         resolvers,
         entry,
         pins,
-        stack_pointer: store::stack_pointer(&abi),
+        stack_pointer,
+        frame_size,
         native_arm_names,
         arm_names: Vec::new(),
         registers: if spells_native_arm(&abi, native_arm_names, lines) {
@@ -2289,8 +2598,15 @@ fn apply_lines(
             ..ArmCode::default()
         },
         vars: HashMap::new(),
+        inferred_local_vars: std::collections::HashSet::new(),
+        inferred_decl_edits: HashMap::new(),
+        inferred_local_used: std::collections::HashSet::new(),
         slots: BTreeMap::new(),
         globals,
+        tls_symbols,
+        data_symbols,
+        vtable_slots,
+        ro_segments,
         used_types: BTreeMap::new(),
         variable_names: set
             .prefixed(annotations::VARIABLE_NAME, &format!("0x{entry:x}/"))
@@ -2334,6 +2650,12 @@ fn apply_lines(
         code_conflict: None,
         declared_vars: std::collections::BTreeSet::new(),
         header_registers: std::collections::BTreeSet::new(),
+        current_line: 0,
+        line_scopes: Vec::new(),
+        slot_union_arms: HashMap::new(),
+        var_union_arms: HashMap::new(),
+        slot_line_arms: HashMap::new(),
+        var_line_arms: HashMap::new(),
         header_partial: None,
         text_typed: BTreeMap::new(),
         cast_reads: BTreeMap::new(),
@@ -2384,7 +2706,7 @@ fn apply_lines(
         context.loaded_nothing_else();
         loaded
     };
-    let loaded = if whole_function {
+    let loaded = if whole_function && use_memo {
         let key = format!("types.loaded/{entry:x}/{pins:?}/{native_arm_names}");
         set.memo(&key, load)
     } else {
@@ -2475,7 +2797,22 @@ fn apply_lines(
     }
     if header.is_none() && void_body.is_some() {
         // The header of the code stays, and with it what the code returns.
-        return apply_lines(view, all_lines, true, false);
+        return apply_inner(
+            view,
+            abi,
+            platform,
+            context.globals,
+            context.tls_symbols,
+            context.data_symbols,
+            context.vtable_slots,
+            context.ro_segments,
+            frame_size,
+            all_lines,
+            definitions,
+            true,
+            false,
+            use_memo,
+        );
     }
     if header.is_none() {
         // It declares the registers.
@@ -2511,6 +2848,13 @@ fn apply_lines(
         }
         _ => None,
     };
+    if whole_function {
+        let prev_shown = context.signature_shown;
+        context.signature_shown = header.is_some() || typed_header.is_some();
+        context.infer_call_slots_and_returns(lines);
+        context.infer_active_union_arms(lines);
+        context.signature_shown = prev_shown;
+    }
     // A variable whose declaration the text prints as a pointer of known
     // element size, and whose uses a rewritten declaration leaves
     // meaningful, is planned across every line before any is edited.
@@ -2539,11 +2883,13 @@ fn apply_lines(
         context.signature_shown = true;
         planned[index].extend(types);
     }
+    let bitfield_ptrs = context.bitfield_struct_pointers(header.is_some());
     let mut edits = Vec::with_capacity(lines.len());
     let mut header_done = false;
     // The result, while the lines are those of the body.
     let mut results = None;
     for (index, line) in lines.iter().enumerate() {
+        context.current_line = index;
         let planned_line = &planned[index];
         let mut line_edits = Vec::new();
         if !header_done
@@ -2569,6 +2915,19 @@ fn apply_lines(
             results = results.filter(|_| line.text != "}");
         }
         line_edits.sort_by_key(|edit| edit.start);
+        if !bitfield_ptrs.is_empty()
+            && !line_edits.iter().any(|e| e.kind == "signature")
+            && let Some(bf_edit) =
+                context.try_rewrite_bitfield_line(line, &line_edits, &bitfield_ptrs)
+        {
+            line_edits = vec![bf_edit];
+        }
+        if whole_function
+            && !line_edits.iter().any(|e| e.kind == "signature")
+            && let Some(post_edit) = context.post_process_line(line, &line_edits)
+        {
+            line_edits = vec![post_edit];
+        }
         edits.push(line_edits);
     }
     // A step that was left as printed has a cast to the stored type now.
@@ -2577,6 +2936,23 @@ fn apply_lines(
     context.steps_unresolved = steps;
     if whole_function {
         context.declare_frame_objects(lines, &mut edits);
+    }
+    // Upgrade inline integer declarations (`uint64_t v1 = ...`) for inferred
+    // struct-pointer locals that actually rewrote at least one dereference.
+    if whole_function && !context.inferred_decl_edits.is_empty() {
+        for (line_idx, (var_name, decl_edit)) in context.inferred_decl_edits.clone() {
+            if !context.inferred_local_used.contains(&var_name) {
+                continue;
+            }
+            if let Some(line_edits) = edits.get_mut(line_idx)
+                && !line_edits
+                    .iter()
+                    .any(|e| decl_edit.start < e.end && decl_edit.end > e.start)
+            {
+                line_edits.push(decl_edit);
+                line_edits.sort_by_key(|e| e.start);
+            }
+        }
     }
     let mut moved = Vec::new();
     let mut unordered = calls.unordered.clone();
@@ -2624,11 +3000,10 @@ fn apply_lines(
             "decl": c::render_signature_for(name.as_deref().unwrap_or("f"), sig, abi.pointer_size),
             "source": source,
         });
-        // The header is rewritten only when the pseudocode has the
-        // signature's parameter count; a caller that set the signature can
-        // tell whether the text shows it.
-        if !header_done {
-            summary["signature"]["header_rewritten"] = json!(false);
+        // Report whether the header was rewritten (always for DEBUG_INFO, and
+        // on failure for other sources; IMPORTED sets it explicitly below).
+        if !header_done || source == store::DEBUG_INFO {
+            summary["signature"]["header_rewritten"] = json!(header_done);
         }
         if context.signature_withheld {
             let reason = arm_reason.unwrap_or(
@@ -3405,6 +3780,93 @@ fn names_rust(linkage: &str) -> bool {
     linkage.starts_with("_ZN")
         && linkage.contains("17h")
         && crate::symbols::demangle(linkage).is_some_and(|(_, scheme)| scheme == "rust_legacy")
+}
+
+/// Struct, class, or union type (resolving through qualifiers and typedefs).
+fn is_aggregate(ty: &Ty, resolver: &dyn Resolver, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match ty {
+        Ty::Named {
+            kind: DefKind::Struct | DefKind::Union,
+            ..
+        } => true,
+        Ty::Qualified { ty, .. } => is_aggregate(ty, resolver, depth + 1),
+        Ty::Named {
+            kind: DefKind::Typedef,
+            name,
+        } => resolver
+            .lookup(DefKind::Typedef, name)
+            .and_then(|def| def.target)
+            .is_some_and(|target| is_aggregate(&target, resolver, depth + 1)),
+        _ => false,
+    }
+}
+
+/// 16-byte AltiVec / VMX vector type (as emitted for `DW_AT_GNU_vector`).
+fn is_ppc_vector(ty: &Ty, resolver: &dyn Resolver, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match ty {
+        Ty::Base { name, size: 16, .. } => name.starts_with("__vector"),
+        Ty::Qualified { ty, .. } => is_ppc_vector(ty, resolver, depth + 1),
+        Ty::Named {
+            kind: DefKind::Typedef,
+            name,
+        } => resolver
+            .lookup(DefKind::Typedef, name)
+            .and_then(|def| def.target)
+            .is_some_and(|target| is_ppc_vector(&target, resolver, depth + 1)),
+        _ => false,
+    }
+}
+
+/// PS3 Cell PPU rule: a struct whose sole member is a `float` or `double`
+/// passes in an FPR (while consuming one GPR save-area slot).
+fn is_single_float_struct(ty: &Ty, abi: &Abi, resolver: &dyn Resolver, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match ty {
+        Ty::Qualified { ty, .. } => is_single_float_struct(ty, abi, resolver, depth + 1),
+        Ty::Named {
+            kind: DefKind::Typedef,
+            name,
+        } => resolver
+            .lookup(DefKind::Typedef, name)
+            .and_then(|def| def.target)
+            .is_some_and(|target| is_single_float_struct(&target, abi, resolver, depth + 1)),
+        Ty::Named {
+            kind: DefKind::Struct,
+            name,
+        } => resolver.lookup(DefKind::Struct, name).is_some_and(|def| {
+            def.fields.len() == 1
+                && def.fields[0].bits.is_none()
+                && float_class(&def.fields[0].ty, abi, resolver, depth + 1)
+        }),
+        _ => false,
+    }
+}
+
+/// Floating-point scalar (including typedef'd/qualified float or double).
+fn float_class(ty: &Ty, abi: &Abi, resolver: &dyn Resolver, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match ty {
+        Ty::Base { encoding, size, .. } => *encoding == Encoding::Float && *size <= 8,
+        Ty::Qualified { ty, .. } => float_class(ty, abi, resolver, depth + 1),
+        Ty::Named {
+            kind: DefKind::Typedef,
+            name,
+        } => resolver
+            .lookup(DefKind::Typedef, name)
+            .and_then(|def| def.target)
+            .is_some_and(|target| float_class(&target, abi, resolver, depth + 1)),
+        _ => false,
+    }
 }
 
 /// Integer, pointer or enum: passed in an integer argument register.
@@ -4957,7 +5419,85 @@ impl Context<'_> {
             let observed = value["source"] == store::DEBUG_INFO;
             self.arm.c = (observed || cpp).then_some(c && !cpp);
         }
-        let received = if self.native_arm_names {
+        let ppc64_like =
+            self.abi.name.starts_with("cell-ppu") || self.abi.name.starts_with("ppc64");
+        let received = if ppc64_like {
+            let registers = store::argument_registers(&self.abi);
+            let float_registers = store::float_argument_registers(&self.abi);
+            let param_regs: Vec<Option<&str>> = value["param_regs"]
+                .as_array()
+                .map(|arr| arr.iter().map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            let cell_ppu = self.abi.name.starts_with("cell-ppu");
+            let returns_aggregate = cell_ppu
+                && declared
+                    .ret
+                    .as_ref()
+                    .is_some_and(|r| is_aggregate(r, &self.resolvers, 0));
+            let first_in_r4 =
+                cell_ppu && matches!(param_regs.first().copied().flatten(), Some("ppc_r4"));
+            let mut next_float = 0usize;
+            let mut ppc_slot: usize = usize::from(returns_aggregate || first_in_r4);
+            let mut places: Vec<Place> = Vec::with_capacity(declared.params.len());
+            for (index, (_, ty)) in declared.params.iter().enumerate() {
+                // When DWARF explicitly recorded an argument register on PS3
+                // Cell PPU (e.g. `this` in `ppc_r4` on hidden-return methods,
+                // or params after an omitted unnamed param), trust it directly.
+                if let Some(explicit_reg) = param_regs.get(index).copied().flatten() {
+                    if let Some(n) = explicit_reg
+                        .strip_prefix("ppc_r")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        && (3..=10).contains(&n)
+                    {
+                        places.push(Some(registers.get(n - 3).copied()));
+                        ppc_slot = (n - 3) + 1;
+                        continue;
+                    }
+                    if let Some(n) = explicit_reg
+                        .strip_prefix("ppc_f")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        && (1..=13).contains(&n)
+                    {
+                        places.push(Some(float_registers.get(n - 1).copied()));
+                        next_float = n;
+                        ppc_slot += 1;
+                        continue;
+                    }
+                }
+                let integer = integer_class(ty, &self.abi, &self.resolvers, 0);
+                let floating = !integer && float_class(ty, &self.abi, &self.resolvers, 0);
+                if floating {
+                    places.push(Some(float_registers.get(next_float).copied()));
+                    next_float += 1;
+                    ppc_slot += 1;
+                    continue;
+                }
+                if !integer {
+                    if is_ppc_vector(ty, &self.resolvers, 0) {
+                        ppc_slot = ((ppc_slot + 1) & !1) + 2;
+                        places.push(None);
+                    } else if cell_ppu && is_single_float_struct(ty, &self.abi, &self.resolvers, 0)
+                    {
+                        places.push(Some(float_registers.get(next_float).copied()));
+                        next_float += 1;
+                        ppc_slot += 1;
+                    } else if let Some((size, _)) =
+                        layout::size_align(ty, &self.abi, &self.resolvers)
+                    {
+                        ppc_slot += (size.max(1) as usize).div_ceil(8);
+                        places.push(None);
+                    } else {
+                        places.resize(declared.params.len(), None);
+                        break;
+                    }
+                    continue;
+                }
+                let slot = ppc_slot;
+                ppc_slot += 1;
+                places.push(Some(registers.get(slot).copied()));
+            }
+            Ok(plain(places))
+        } else if self.native_arm_names {
             Ok(plain(self.registers_of(&declared)))
         } else if self.go && self.abi.pointer_size == 8 {
             self.go_places(params, &declared, lines).map(plain)
@@ -5190,12 +5730,24 @@ impl Context<'_> {
             .collect();
         // Frame slots a debug file names.
         for slot in value["slots"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
-            let (Some(offset), Some(name), Ok(ty)) = (
+            let (Some(raw_offset), Some(name), Ok(ty)) = (
                 slot["offset"].as_i64(),
                 slot["name"].as_str(),
                 store::ty_from_json(&slot["type"]),
             ) else {
                 continue;
+            };
+            let base = slot["base"].as_str().unwrap_or("cfa");
+            let offset = if base == "sp" {
+                let Some(frame) = self.frame_size.and_then(|f| i64::try_from(f).ok()) else {
+                    continue;
+                };
+                let Some(adj) = raw_offset.checked_sub(frame) else {
+                    continue;
+                };
+                adj
+            } else {
+                raw_offset
             };
             self.slots.insert(
                 offset,
@@ -6311,12 +6863,18 @@ impl Context<'_> {
             let returns_function = sig.ret.as_ref().is_some_and(|ret| {
                 matches!(self.strip(ret), Ty::Pointer { ref to, .. } if matches!(self.strip(to), Ty::Function(_)))
             });
-            // A function the binary names keeps its header: its symbol
-            // (a mangled C++ name states every parameter) is evidence of
-            // the count that a prototype of another count contradicts.
+            // A function the binary names keeps its header unless the
+            // prototype itself comes from observed debug info (DWARF/PDB)
+            // of this binary: inferred extra registers are trimmed cleanly.
             let unnamed = token_text(&line.text, function)
                 .is_some_and(|text| text == format!("sub_{:x}", self.entry));
-            if !in_order || !integers || sig.variadic || returns_function || !unnamed {
+            let debug_info = self.declaration == Declaration::DebugInfo;
+            if !in_order
+                || !integers
+                || sig.variadic
+                || returns_function
+                || (!unnamed && !debug_info)
+            {
                 return None;
             }
         }
@@ -8285,9 +8843,22 @@ impl Context<'_> {
                 edits.push(edit);
                 continue;
             }
+            // The address of a PowerPC64 / Cell PPU `r13` TLS variable (`PT_TLS`).
+            if original == "ppc_r13"
+                && !self.tls_symbols.is_empty()
+                && let Some(edit) = self.tls_address(text, start)
+            {
+                covered = edit.end;
+                edits.push(edit);
+                continue;
+            }
             if token.kind == TokenKind::Operator && original.starts_with("*(") {
                 // Nothing typed: no access can be rewritten.
-                if self.vars.is_empty() && self.slots.is_empty() && self.globals.is_empty() {
+                if self.vars.is_empty()
+                    && self.slots.is_empty()
+                    && self.globals.is_empty()
+                    && self.tls_symbols.is_empty()
+                {
                     continue;
                 }
                 // A dereference around a planned edit (a step of a planned
@@ -8300,6 +8871,7 @@ impl Context<'_> {
                     && value.rewritten
                 {
                     let own = value.kind == "local" && self.is_declared_slot(&node);
+                    let value_ty = value.ty.clone();
                     let edit = LineEdit {
                         start,
                         end,
@@ -8309,8 +8881,16 @@ impl Context<'_> {
                         declared: value.ty.filter(|_| !own),
                     };
                     let edit = self.member_at_step(text, &edit).unwrap_or(edit);
-                    covered = edit.end;
+                    let edit_end = edit.end;
+                    covered = edit_end;
                     edits.push(edit);
+                    if let Some(ty) = value_ty
+                        && let Some(enum_edit) =
+                            self.enum_rhs_literal_edit(text, edit_end, &ty, planned)
+                    {
+                        covered = enum_edit.end;
+                        edits.push(enum_edit);
+                    }
                 }
                 continue;
             }
@@ -8480,7 +9060,8 @@ impl Context<'_> {
         let size = self.inferred_field_width(ident, name)?;
         let ty = self.vars.get(ident)?.ty.clone();
         let shown = self.display(ident);
-        let (mut member, mut ty) = self.field_at(&shown, &ty, name, size)?;
+        let active = self.active_arms_for_var(ident);
+        let (mut member, mut ty) = self.field_at_with_arms(&shown, &ty, name, size, &active)?;
         // `p->field_8->field_10`: on through the pointer the member is.
         let (mut end, mut next) = (end, index + 3);
         while let (Some(arrow), Some(field)) = (tokens.get(next), tokens.get(next + 1))
@@ -8511,15 +9092,27 @@ impl Context<'_> {
     /// The member at `field_N` of `size` bytes behind `shown`, a pointer of
     /// type `ty`.
     fn field_at(&mut self, shown: &str, ty: &Ty, name: &str, size: u64) -> Option<(String, Ty)> {
+        self.field_at_with_arms(shown, ty, name, size, &HashMap::new())
+    }
+
+    fn field_at_with_arms(
+        &mut self,
+        shown: &str,
+        ty: &Ty,
+        name: &str,
+        size: u64,
+        active: &HashMap<String, String>,
+    ) -> Option<(String, Ty)> {
         let offset = i64::from_str_radix(name.strip_prefix("field_")?, 16).ok()?;
         let Ty::Pointer { to, .. } = self.strip(ty) else {
             return None;
         };
-        let (member, ty) = if shown.contains(' ') {
-            self.member(&format!("({shown})"), &to, offset, size)?
+        let base_text = if shown.contains(' ') {
+            format!("({shown})")
         } else {
-            self.member(shown, &to, offset, size)?
+            shown.to_owned()
         };
+        let (member, ty) = self.member_with_arms(&base_text, &to, offset, size, active)?;
         // What follows the field binds closer than a `*` before it.
         let member = match member.strip_prefix('*') {
             Some(first) => format!("{first}[0]"),
@@ -8672,6 +9265,28 @@ impl<'a> Parser<'a> {
     }
 
     fn atom(&mut self, depth: usize) -> Option<Node> {
+        // Unwrap integer widening/narrowing casts like `(uint64_t)v3` inside
+        // pointer arithmetic (`*(uint8_t*)((uint64_t)v3 + 0x2e28)`).
+        if depth <= MAX_EXPR_DEPTH && self.text.get(self.at) == Some(&b'(') {
+            let saved = self.at;
+            self.at += 1;
+            self.spaces();
+            if let Some(ty_word) = self.word()
+                && matches!(
+                    ty_word,
+                    "uint64_t" | "int64_t" | "uintptr_t" | "intptr_t" | "uint32_t" | "int32_t"
+                )
+            {
+                self.spaces();
+                if self.eat(")") {
+                    self.spaces();
+                    if let Some(inner) = self.operand(depth + 1) {
+                        return Some(inner);
+                    }
+                }
+            }
+            self.at = saved;
+        }
         match self.text.get(self.at)? {
             b'*' => self.deref(depth).map(|(_, node)| node),
             // A constant address the constant-literal pass printed as the
@@ -8842,9 +9457,19 @@ pub(crate) fn safe_signature(sig: &Signature) -> Signature {
 fn path_text(base: &str, path: &[PathStep], arrow: bool) -> String {
     let mut out = base.to_owned();
     let mut first = true;
-    for step in path {
+    for (idx, step) in path.iter().enumerate() {
         match step {
             PathStep::Field(name) => {
+                // Flatten primary single-inheritance `__base_0` wrappers when a
+                // concrete member follows (`this->m_field` instead of
+                // `this->__base_0.__base_0.m_field`).
+                if name == "__base_0"
+                    && path[idx + 1..]
+                        .iter()
+                        .any(|next| matches!(next, PathStep::Field(_)))
+                {
+                    continue;
+                }
                 out.push_str(if first && arrow { "->" } else { "." });
                 // A member name of a type definition: one identifier.
                 out.push_str(&crate::ident::display(name));
@@ -8945,11 +9570,11 @@ impl Context<'_> {
     ) -> Option<(String, Ty)> {
         u64::try_from(offset).ok()?;
         if self.is_scalar(pointee) {
-            return self.member(base, pointee, offset, size);
+            return self.member_with_arms(base, pointee, offset, size, &HashMap::new());
         }
         let element = self.size_of(pointee).filter(|size| *size > 0)?;
         let def = self.aggregate(pointee)?;
-        self.member_in(base, pointee, &def, element, offset, size)
+        self.member_in(None, base, pointee, &def, element, offset, size)
     }
 
     /// Whether a value of the type is one number or address. The bits of a
@@ -8975,6 +9600,7 @@ impl Context<'_> {
     /// resolved (a plan resolves them once for every use).
     fn member_in(
         &mut self,
+        ident: Option<&str>,
         base: &str,
         pointee: &Ty,
         def: &TypeDef,
@@ -8985,17 +9611,46 @@ impl Context<'_> {
         let offset = u64::try_from(offset).ok()?;
         let index = offset / element;
         let within = offset % element;
-        let (path, ty) = self.member_lookup(def, within, size)?;
-        if path.is_empty() {
-            return None;
-        }
+        let active = ident
+            .map(|id| self.active_arms_for_var(id))
+            .unwrap_or_default();
         self.note_type(pointee);
         let base = if index > 0 {
             format!("{base}[{index}]")
         } else {
             base.to_owned()
         };
-        Some((path_text(&base, &path, index == 0), ty))
+        if let Some((path, ty)) = self.member_lookup_with_arms(def, within, size, &active) {
+            if path.is_empty() {
+                return None;
+            }
+            if self
+                .ambiguous_union_prefix(pointee, within, size, &path, &active)
+                .is_some()
+            {
+                return None;
+            }
+            return Some((path_text(&base, &path, index == 0), ty));
+        }
+        if !active.is_empty()
+            && let Some((path, field_ty, byte_rem)) = layout::member_containing_with_arms(
+                def,
+                within,
+                size,
+                &self.abi,
+                &self.resolvers,
+                &active,
+            )
+        {
+            let (expr, access_ty) = format_widened_member_access(
+                &path_text(&base, &path, index == 0),
+                matches!(self.strip(&field_ty), Ty::Array { .. }),
+                size,
+                byte_rem,
+            )?;
+            return Some((expr, access_ty));
+        }
+        None
     }
 
     /// The address of the member that starts at `offset`, as `&p->field`:
@@ -9011,7 +9666,7 @@ impl Context<'_> {
         offset: i64,
         size: u64,
     ) -> Option<String> {
-        if let Some((member, _)) = self.member_in(base, pointee, def, element, offset, size) {
+        if let Some((member, _)) = self.member_in(None, base, pointee, def, element, offset, size) {
             return Some(format!("&{member}"));
         }
         self.member_start(base, pointee, def, element, u64::try_from(offset).ok()?)
@@ -9039,6 +9694,63 @@ impl Context<'_> {
             base.to_owned()
         };
         Some(format!("&{}", path_text(&base, &path, index == 0)))
+    }
+
+    /// Active struct-pointer variables eligible for bitfield read/write synthesis.
+    fn bitfield_struct_pointers(&self, header_shown: bool) -> Vec<super::bitfield::StructPtr> {
+        let mut out = Vec::new();
+        for (ident, var) in &self.vars {
+            let active = var.applied || (header_shown && self.header_registers.contains(ident));
+            if !active {
+                continue;
+            }
+            let Some(pointee) = self.aggregate_pointer(&var.ty) else {
+                continue;
+            };
+            let Some(def) = self.aggregate(&pointee) else {
+                continue;
+            };
+            let Some(element) = self.size_of(&pointee).filter(|s| *s > 0) else {
+                continue;
+            };
+            out.push(super::bitfield::StructPtr {
+                shown: self.display(ident),
+                pointee,
+                def,
+                element,
+            });
+        }
+        out
+    }
+
+    /// Synthesizes bitfield reads/writes on a line after its struct-pointer
+    /// and variable edits have been planned.
+    fn try_rewrite_bitfield_line(
+        &mut self,
+        line: &SourceLine,
+        line_edits: &[LineEdit],
+        ptrs: &[super::bitfield::StructPtr],
+    ) -> Option<LineEdit> {
+        // Fast skip: bitfield accesses require a raw pointer dereference `*(...*)`.
+        if !line.text.contains("*(") {
+            return None;
+        }
+        let rendered = render_one_line(&line.text, line_edits);
+        let indent = rendered.len() - rendered.trim_start().len();
+        let (rewritten, used_types) =
+            super::bitfield::rewrite_line(&rendered[indent..], ptrs, &self.abi, &self.resolvers)?;
+        for ty in &used_types {
+            self.note_type(ty);
+        }
+        let orig_indent = line.text.len() - line.text.trim_start().len();
+        Some(LineEdit {
+            start: orig_indent,
+            end: line.text.len(),
+            text: rewritten,
+            kind: "bitfield",
+            was: line.text[orig_indent..].to_owned(),
+            declared: None,
+        })
     }
 
     /// The edits a pointer variable's applied or declared type allows once
@@ -9218,9 +9930,10 @@ impl Context<'_> {
             let mut kept: Vec<Held> = Vec::new();
             let field = |this: &mut Self, offset: Option<i64>, size: u64| {
                 let (pointee, def, element) = layout.as_ref()?;
-                this.member_in(&shown, pointee, def, *element, offset?, size)
+                this.member_in(Some(ident), &shown, pointee, def, *element, offset?, size)
             };
             for &(line_index, index) in occurrences {
+                self.current_line = line_index;
                 let line = &lines[line_index];
                 let text = line.text.as_str();
                 let tokens = &sorted[line_index];
@@ -10088,8 +10801,16 @@ impl Context<'_> {
         layout::size_align(ty, &self.abi, &self.resolvers).map(|(size, _)| size)
     }
 
-    /// `base` points to `pointee`: the member at `offset` of `size` bytes.
-    fn member(&mut self, base: &str, pointee: &Ty, offset: i64, size: u64) -> Option<(String, Ty)> {
+    /// `base` points to `pointee`: the member at `offset` of `size` bytes,
+    /// using any inferred active union arms (`union_def_name -> arm_name`).
+    fn member_with_arms(
+        &mut self,
+        base: &str,
+        pointee: &Ty,
+        offset: i64,
+        size: u64,
+        active: &HashMap<String, String>,
+    ) -> Option<(String, Ty)> {
         let offset = u64::try_from(offset).ok()?;
         let element = self.size_of(pointee).filter(|size| *size > 0)?;
         let index = offset / element;
@@ -10101,16 +10822,42 @@ impl Context<'_> {
             base.to_owned()
         };
         if let Some(def) = self.aggregate(pointee) {
-            let (path, ty) = self.member_lookup(&def, within, size)?;
-            if path.is_empty() {
-                return (within == 0 && element == size).then(|| {
-                    (
-                        if index > 0 { base } else { format!("*{base}") },
-                        pointee.clone(),
-                    )
-                });
+            if let Some((path, ty)) = self.member_lookup_with_arms(&def, within, size, active) {
+                if path.is_empty() {
+                    return (within == 0 && element == size).then(|| {
+                        (
+                            if index > 0 { base } else { format!("*{base}") },
+                            pointee.clone(),
+                        )
+                    });
+                }
+                if self
+                    .ambiguous_union_prefix(pointee, within, size, &path, active)
+                    .is_some()
+                {
+                    return None;
+                }
+                return Some((path_text(&base, &path, index == 0), ty));
             }
-            return Some((path_text(&base, &path, index == 0), ty));
+            if !active.is_empty()
+                && let Some((path, field_ty, byte_rem)) = layout::member_containing_with_arms(
+                    &def,
+                    within,
+                    size,
+                    &self.abi,
+                    &self.resolvers,
+                    active,
+                )
+            {
+                let (expr, access_ty) = format_widened_member_access(
+                    &path_text(&base, &path, index == 0),
+                    matches!(self.strip(&field_ty), Ty::Array { .. }),
+                    size,
+                    byte_rem,
+                )?;
+                return Some((expr, access_ty));
+            }
+            return None;
         }
         (within == 0 && element == size).then(|| {
             (
@@ -10176,6 +10923,22 @@ impl Context<'_> {
         }
     }
 
+    fn member_lookup_with_arms(
+        &mut self,
+        def: &TypeDef,
+        offset: u64,
+        size: u64,
+        active: &HashMap<String, String>,
+    ) -> Option<(Vec<layout::PathStep>, Ty)> {
+        match layout::member_at_with_arms(def, offset, size, &self.abi, &self.resolvers, active) {
+            Ok(found) => found,
+            Err(layout::MemberLookupCut) => {
+                self.member_lookups_cut += 1;
+                None
+            }
+        }
+    }
+
     /// The array slot holding `offset` whole elements of `size` bytes
     /// past its start, and the element's index.
     fn array_slot_element(&self, offset: i64, size: u64) -> Option<(Var, Option<u64>)> {
@@ -10230,11 +10993,21 @@ impl Context<'_> {
             }
             Some(var) => (var.clone(), format!("&{}", var.name.clone()?)),
             None => {
-                let (_, below) = self.slots.range(..offset).next_back()?;
-                let element = self.pointer_element_size(&below.ty)?;
-                let (var, index) = self.array_slot_element(offset, element)?;
-                let shown = format!("&{}[{}]", var.name.clone()?, index?);
-                (var, shown)
+                if let Some((_, below)) = self.slots.range(..offset).next_back()
+                    && let Some(element) = self.pointer_element_size(&below.ty)
+                    && let Some((var, Some(index))) = self.array_slot_element(offset, element)
+                {
+                    let shown = format!("&{}[{index}]", var.name.clone()?);
+                    (var, shown)
+                } else {
+                    let (var, path_str, field_ty) = self.struct_slot_member_start(offset)?;
+                    let shown = if matches!(self.strip(&field_ty), Ty::Array { .. }) {
+                        path_str
+                    } else {
+                        format!("&{path_str}")
+                    };
+                    (var, shown)
+                }
             }
         };
         self.note_type(&var.ty);
@@ -10246,6 +11019,1163 @@ impl Context<'_> {
             text: shown,
             kind: "local",
             was: text[start..end].to_owned(),
+            declared: None,
+        })
+    }
+
+    /// Resolves `ppc_r13 - 0xN` used as an address (not dereferenced) against
+    /// `STT_TLS` symbols (`PT_TLS` offsets `-0x7000 + st_value`).
+    fn tls_address(&self, text: &str, start: usize) -> Option<LineEdit> {
+        let before = text.get(..start)?.trim_end();
+        if before.ends_with("*)") {
+            return None;
+        }
+        let mut parser = Parser::new(text, start + "ppc_r13".len());
+        parser.spaces();
+        let neg = if parser.eat("- 0x") {
+            true
+        } else if parser.eat("+ 0x") {
+            false
+        } else {
+            return None;
+        };
+        let mag = i64::from_str_radix(parser.word()?, 16).ok()?;
+        let offset = if neg { mag.checked_neg()? } else { mag };
+        let end = parser.at;
+        let tls_name = self.tls_symbols.get(&offset)?;
+        Some(LineEdit {
+            start,
+            end,
+            text: format!("&{tls_name}"),
+            kind: "global",
+            was: text[start..end].to_owned(),
+            declared: None,
+        })
+    }
+
+    /// Active union arms for stack slot `start` on `self.current_line`.
+    fn active_arms_for_slot(&self, start: i64) -> HashMap<String, String> {
+        if self.slot_union_arms.is_empty() && self.slot_line_arms.is_empty() {
+            return HashMap::new();
+        }
+        let mut out = HashMap::new();
+        if let Some(scopes) = self.line_scopes.get(self.current_line) {
+            for &block_id in scopes {
+                if let Some(arms) = self.slot_union_arms.get(&(start, block_id)) {
+                    for (k, v) in arms {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        if let Some(arms) = self.slot_line_arms.get(&(start, self.current_line)) {
+            for (k, v) in arms {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        out
+    }
+
+    /// Active union arms for pointer variable `ident` on `self.current_line`.
+    fn active_arms_for_var(&self, ident: &str) -> HashMap<String, String> {
+        if self.var_union_arms.is_empty() && self.var_line_arms.is_empty() {
+            return HashMap::new();
+        }
+        let mut out = HashMap::new();
+        if let Some(scopes) = self.line_scopes.get(self.current_line) {
+            for &block_id in scopes {
+                if let Some(arms) = self.var_union_arms.get(&(ident.to_owned(), block_id)) {
+                    for (k, v) in arms {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        if let Some(arms) = self
+            .var_line_arms
+            .get(&(ident.to_owned(), self.current_line))
+        {
+            for (k, v) in arms {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        out
+    }
+
+    /// Resolves an access of `size` bytes at `offset` inside a struct, union,
+    /// or nested aggregate stack slot (`self.slots`).
+    fn struct_slot_member(&mut self, offset: i64, size: u64) -> Option<(Var, String, Ty)> {
+        let (&start, var) = self.slots.range(..=offset).next_back()?;
+        let var = var.clone();
+        let var_size = self.size_of(&var.ty)?;
+        let rel = u64::try_from(offset - start).ok()?;
+        if rel >= var_size {
+            return None;
+        }
+        let name = var.name.clone()?;
+        if rel == 0 && size == var_size {
+            return Some((var.clone(), name, var.ty));
+        }
+        let mut wrapper = TypeDef::new(DefKind::Struct, "");
+        wrapper.size = Some(var_size);
+        wrapper.fields.push(super::model::Field {
+            name: String::new(),
+            ty: var.ty.clone(),
+            offset: 0,
+            bits: None,
+        });
+        let active = self.active_arms_for_slot(start);
+        if let Some((path, ty)) = self.member_lookup_with_arms(&wrapper, rel, size, &active) {
+            if path.is_empty() {
+                return None;
+            }
+            if let Some((prefix, rem)) =
+                self.ambiguous_union_prefix(&var.ty, rel, size, &path, &active)
+            {
+                let base = if prefix.is_empty() {
+                    name
+                } else {
+                    path_text(&name, &prefix, false)
+                };
+                let cast = match size {
+                    1 => "uint8_t",
+                    2 => "uint16_t",
+                    4 => "uint32_t",
+                    8 => "uint64_t",
+                    _ => return None,
+                };
+                let expr = if rem == 0 {
+                    format!("*({cast}*)&{base}")
+                } else {
+                    format!("*({cast}*)((char*)&{base} + 0x{rem:x})")
+                };
+                return Some((var, expr, ty));
+            }
+            return Some((var, path_text(&name, &path, false), ty));
+        }
+        // Fallback when an active tagged-union arm is known and the compiler
+        // emitted a widened load/store (e.g. `uint64_t` into `char[32]`).
+        if !active.is_empty()
+            && let Some((path, field_ty, byte_rem)) = layout::member_containing_with_arms(
+                &wrapper,
+                rel,
+                size,
+                &self.abi,
+                &self.resolvers,
+                &active,
+            )
+        {
+            let (expr, access_ty) = format_widened_member_access(
+                &path_text(&name, &path, false),
+                matches!(self.strip(&field_ty), Ty::Array { .. }),
+                size,
+                byte_rem,
+            )?;
+            return Some((var, expr, access_ty));
+        }
+        None
+    }
+
+    /// Checks whether `path` inside `root_ty` descends into an ambiguous union
+    /// (a union not pinned in `active` where at least two distinct arms match
+    /// `(rem_offset, size)`). When ambiguous, returns
+    /// `Some((prefix_before_union_arm, rem_offset))` so callers do not
+    /// fabricate an arbitrary wrong union arm name.
+    fn ambiguous_union_prefix(
+        &mut self,
+        root_ty: &Ty,
+        mut rem: u64,
+        size: u64,
+        path: &[layout::PathStep],
+        active: &HashMap<String, String>,
+    ) -> Option<(Vec<layout::PathStep>, u64)> {
+        let mut cur = self.strip(root_ty);
+        for (idx, step) in path.iter().enumerate() {
+            match step {
+                layout::PathStep::Field(fname) => {
+                    let Ty::Named {
+                        kind: kind @ (DefKind::Struct | DefKind::Union),
+                        name,
+                    } = cur
+                    else {
+                        return None;
+                    };
+                    let def = self.resolvers.lookup(kind, &name)?;
+                    if kind == DefKind::Union && def.fields.len() > 1 && !active.contains_key(&name)
+                    {
+                        let mut matching_arms = 0usize;
+                        for arm in &def.fields {
+                            if arm.bits.is_some() || rem < arm.offset {
+                                continue;
+                            }
+                            let arm_rel = rem - arm.offset;
+                            let Some(arm_size) = self.size_of(&arm.ty) else {
+                                continue;
+                            };
+                            if arm_rel >= arm_size {
+                                continue;
+                            }
+                            let mut probe = TypeDef::new(DefKind::Struct, "");
+                            probe.size = Some(arm_size);
+                            probe.fields.push(super::model::Field {
+                                name: String::new(),
+                                ty: arm.ty.clone(),
+                                offset: 0,
+                                bits: None,
+                            });
+                            if self.member_lookup(&probe, arm_rel, size).is_some() {
+                                matching_arms += 1;
+                                if matching_arms >= 2 {
+                                    return Some((path[..idx].to_vec(), rem));
+                                }
+                            }
+                        }
+                    }
+                    let field = def.fields.iter().find(|f| f.name == *fname)?;
+                    rem = rem.checked_sub(field.offset)?;
+                    cur = self.strip(&field.ty);
+                }
+                layout::PathStep::Index(k) => {
+                    let Ty::Array { of, .. } = cur else {
+                        return None;
+                    };
+                    let elem_size = self.size_of(&of)?;
+                    rem = rem.checked_sub(k.checked_mul(elem_size)?)?;
+                    cur = self.strip(&of);
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolves the address of a member starting strictly inside a struct or
+    /// union stack slot (`ppc_r1 - 0xN` -> `&slot.field`).
+    fn struct_slot_member_start(&mut self, offset: i64) -> Option<(Var, String, Ty)> {
+        let (&start, var) = self.slots.range(..offset).next_back()?;
+        let var = var.clone();
+        let var_size = self.size_of(&var.ty)?;
+        let rel = u64::try_from(offset - start).ok()?;
+        if rel == 0 || rel >= var_size {
+            return None;
+        }
+        let name = var.name.clone()?;
+        let mut wrapper = TypeDef::new(DefKind::Struct, "");
+        wrapper.size = Some(var_size);
+        wrapper.fields.push(super::model::Field {
+            name: String::new(),
+            ty: var.ty.clone(),
+            offset: 0,
+            bits: None,
+        });
+        let active = self.active_arms_for_slot(start);
+        let (path, ty) = self.member_lookup_with_arms(&wrapper, rel, 0, &active)?;
+        if path.is_empty() {
+            return None;
+        }
+        if self
+            .ambiguous_union_prefix(&var.ty, rel, 0, &path, &active)
+            .is_some()
+        {
+            return None;
+        }
+        Some((var, path_text(&name, &path, false), ty))
+    }
+
+    /// When a rewritten expression has an `enum` type and is immediately
+    /// assigned or compared against an integer literal (`= 0x1d7;`,
+    /// `== 471`), substitutes the unique matching DWARF enumerator name.
+    fn enum_rhs_literal_edit(
+        &mut self,
+        text: &str,
+        expr_end: usize,
+        ty: &Ty,
+        planned: &[LineEdit],
+    ) -> Option<LineEdit> {
+        let Ty::Named {
+            kind: DefKind::Enum,
+            name: enum_name,
+        } = self.strip(ty)
+        else {
+            return None;
+        };
+        let rest = text.get(expr_end..)?;
+        let ws1 = rest.len() - rest.trim_start().len();
+        let after_ws1 = &rest[ws1..];
+        let op_len = if after_ws1.starts_with("==") || after_ws1.starts_with("!=") {
+            2
+        } else if after_ws1.starts_with('=') && !after_ws1.starts_with("==") {
+            1
+        } else {
+            return None;
+        };
+        let after_op = &after_ws1[op_len..];
+        let ws2 = after_op.len() - after_op.trim_start().len();
+        let lit_start = expr_end + ws1 + op_len + ws2;
+        let (value, lit_len) = parse_c_int_literal(text.get(lit_start..)?)?;
+        let lit_end = lit_start + lit_len;
+        // Require clean delimiter so we never rewrite `0x1d7 + x`.
+        let tail = text.get(lit_end..)?.trim_start();
+        let ok_tail = tail.is_empty()
+            || tail.starts_with([';', ')', ',', ':'])
+            || tail.starts_with("&&")
+            || tail.starts_with("||");
+        if !ok_tail {
+            return None;
+        }
+        if planned
+            .iter()
+            .any(|edit| lit_start < edit.end && lit_end > edit.start)
+        {
+            return None;
+        }
+        let enum_def = self.resolvers.lookup(DefKind::Enum, &enum_name)?;
+        let variant_name = unique_enum_variant_name(&enum_def, value)?;
+        self.note_type(&Ty::Named {
+            kind: DefKind::Enum,
+            name: enum_name,
+        });
+        Some(LineEdit {
+            start: lit_start,
+            end: lit_end,
+            text: variant_name,
+            kind: "enum",
+            was: text[lit_start..lit_end].to_owned(),
+            declared: None,
+        })
+    }
+
+    /// Collects all `(tag_offset, tag_size, enum_name, union_name)` tagged-union
+    /// descriptors embedded inside `ty` (recursing through base/nested structs).
+    fn collect_tagged_unions(&self, ty: &Ty) -> Vec<TaggedUnionSpec> {
+        let mut out = Vec::new();
+        self.collect_tagged_unions_inner(ty, 0, 0, &mut out);
+        out
+    }
+
+    fn collect_tagged_unions_inner(
+        &self,
+        ty: &Ty,
+        base_offset: u64,
+        depth: usize,
+        out: &mut Vec<TaggedUnionSpec>,
+    ) {
+        if depth > 8 {
+            return;
+        }
+        let Ty::Named {
+            kind: DefKind::Struct,
+            name,
+        } = self.strip(ty)
+        else {
+            return;
+        };
+        let Some(def) = self
+            .resolvers
+            .lookup(DefKind::Struct, &name)
+            .filter(|d| !d.declaration_only)
+        else {
+            return;
+        };
+        let mut enum_fields: Vec<(u64, u64, String)> = Vec::new();
+        let mut union_names: Vec<String> = Vec::new();
+        for f in &def.fields {
+            if f.bits.is_some() {
+                continue;
+            }
+            match self.strip(&f.ty) {
+                Ty::Named {
+                    kind: DefKind::Enum,
+                    name: ename,
+                } => {
+                    if let Some(sz) = self.size_of(&f.ty) {
+                        enum_fields.push((base_offset + f.offset, sz, ename));
+                    }
+                }
+                Ty::Named {
+                    kind: DefKind::Union,
+                    name: uname,
+                } => {
+                    if self
+                        .resolvers
+                        .lookup(DefKind::Union, &uname)
+                        .is_some_and(|u| !u.declaration_only && u.fields.len() > 1)
+                    {
+                        union_names.push(uname);
+                    }
+                }
+                Ty::Named {
+                    kind: DefKind::Struct,
+                    ..
+                } => {
+                    self.collect_tagged_unions_inner(&f.ty, base_offset + f.offset, depth + 1, out);
+                }
+                _ => {}
+            }
+        }
+        for (tag_offset, tag_size, enum_name) in enum_fields {
+            for union_name in &union_names {
+                out.push(TaggedUnionSpec {
+                    tag_offset,
+                    tag_size,
+                    enum_name: enum_name.clone(),
+                    union_name: union_name.clone(),
+                });
+            }
+        }
+    }
+
+    /// Discovers active tagged-union arms from enum discriminant writes
+    /// (`slot.tag = C`, `ptr->tag = C`) and guards (`if (ptr->tag == C)`,
+    /// `switch (ptr->tag) { case C: ... }`), scoped per braced block.
+    fn infer_active_union_arms(&mut self, lines: &[SourceLine]) {
+        // Fast path: skip functions with no tagged-union stack slots or pointer vars.
+        let mut slot_specs: BTreeMap<i64, Vec<TaggedUnionSpec>> = BTreeMap::new();
+        for (&start, var) in &self.slots {
+            let specs = self.collect_tagged_unions(&var.ty);
+            if !specs.is_empty() {
+                slot_specs.insert(start, specs);
+            }
+        }
+        let mut var_specs: HashMap<String, Vec<TaggedUnionSpec>> = HashMap::new();
+        for (ident, var) in &self.vars {
+            let pointee = match self.strip(&var.ty) {
+                Ty::Pointer { to, .. } => *to,
+                _ => continue,
+            };
+            let specs = self.collect_tagged_unions(&pointee);
+            if !specs.is_empty() {
+                var_specs.insert(ident.clone(), specs);
+            }
+        }
+        if slot_specs.is_empty() && var_specs.is_empty() {
+            return;
+        }
+
+        // Compute brace-block scopes for every line.
+        let (line_scopes, line_opens_block) = compute_line_scopes(lines);
+        self.line_scopes = line_scopes;
+
+        // Track block-level writes: (slot_start, block_id, union_name) -> Vec<(line_idx, arm_name)>
+        let mut slot_writes: HashMap<(i64, usize, String), Vec<(usize, String)>> = HashMap::new();
+        let mut var_writes: HashMap<(String, usize, String), Vec<(usize, String)>> = HashMap::new();
+        // Active `switch` tracking: switch_block_id -> (var_ident, Vec<TaggedUnionSpec>)
+        let mut switch_targets: HashMap<usize, (String, Vec<TaggedUnionSpec>)> = HashMap::new();
+        // Active `case` arm per switch_block_id: (var_ident, HashMap<union_name, arm_name>)
+        let mut active_case: HashMap<usize, (String, HashMap<String, String>)> = HashMap::new();
+
+        for (line_idx, line) in lines.iter().enumerate() {
+            let text = line.text.as_str();
+            let scopes = &self.line_scopes[line_idx];
+            let block_id = *scopes.last().unwrap_or(&0);
+            let trimmed = text.trim();
+
+            // Check `case <lit>:` / `default:` inside an active tagged-union `switch`.
+            if let Some((sw_var, sw_specs)) = switch_targets.get(&block_id).cloned() {
+                if let Some(after_case) = trimmed.strip_prefix("case ") {
+                    let after_ws = after_case.trim_start();
+                    if let Some((val, len)) = parse_c_int_literal(after_ws)
+                        && after_ws[len..].trim_start().starts_with(':')
+                    {
+                        let mut arms = HashMap::new();
+                        for spec in &sw_specs {
+                            if let Some(arm) = self.resolve_tagged_arm(spec, val) {
+                                arms.insert(spec.union_name.clone(), arm);
+                            }
+                        }
+                        if arms.is_empty() {
+                            active_case.remove(&block_id);
+                        } else {
+                            active_case.insert(block_id, (sw_var, arms));
+                        }
+                    }
+                } else if trimmed.starts_with("default:") {
+                    active_case.remove(&block_id);
+                } else if trimmed == "}" {
+                    active_case.remove(&block_id);
+                }
+            }
+            // Apply any enclosing active `case` arm to this line.
+            for &b in scopes {
+                if let Some((var_ident, arms)) = active_case.get(&b) {
+                    let entry = self
+                        .var_line_arms
+                        .entry((var_ident.clone(), line_idx))
+                        .or_default();
+                    for (u, a) in arms {
+                        entry.insert(u.clone(), a.clone());
+                    }
+                }
+            }
+
+            // Detect `switch (*(uintN_t*)(var + off))` opening a switch block.
+            if let Some(sw_block) = line_opens_block[line_idx]
+                && trimmed.starts_with("switch (")
+                && let Some((ident, offset, size)) = parse_var_deref_in_expr(trimmed)
+                && let Some(specs) = var_specs.get(&ident)
+            {
+                let matching: Vec<TaggedUnionSpec> = specs
+                    .iter()
+                    .filter(|s| s.tag_offset == offset && s.tag_size == size)
+                    .cloned()
+                    .collect();
+                if !matching.is_empty() {
+                    switch_targets.insert(sw_block, (ident, matching));
+                }
+            }
+
+            // Detect `if (... *(uintN_t*)(var + off) == C ...)` opening an if-body block.
+            if let Some(if_block) = line_opens_block[line_idx]
+                && trimmed.starts_with("if (")
+                && !trimmed.contains("||")
+                && let Some((ident, offset, size, val)) = parse_var_tag_eq_guard(trimmed)
+                && let Some(specs) = var_specs.get(&ident)
+            {
+                for spec in specs {
+                    if spec.tag_offset == offset
+                        && spec.tag_size == size
+                        && let Some(arm) = self.resolve_tagged_arm(spec, val)
+                    {
+                        self.var_union_arms
+                            .entry((ident.clone(), if_block))
+                            .or_default()
+                            .insert(spec.union_name.clone(), arm);
+                    }
+                }
+            }
+
+            // Detect direct assignment `*(uintN_t*)(...) = <int_lit>;`.
+            if !trimmed.starts_with("*(") {
+                continue;
+            }
+            let Some((end, node)) = Parser::new(trimmed, 0).deref(0) else {
+                continue;
+            };
+            let rest = trimmed[end..].trim_start();
+            let Some(after_eq) = rest.strip_prefix('=') else {
+                continue;
+            };
+            if after_eq.starts_with('=') {
+                continue;
+            }
+            let rhs = after_eq.trim_start();
+            let Some((val, len)) = parse_c_int_literal(rhs) else {
+                continue;
+            };
+            if !rhs[len..].trim_start().starts_with(';') {
+                continue;
+            }
+            let Node::Deref { size, operand } = node else {
+                continue;
+            };
+            let (base, offset) = match operand.as_ref() {
+                Node::Offset(b, off) => (b.as_ref(), *off),
+                other => (other, 0),
+            };
+            let Node::Ident(ident) = base else {
+                continue;
+            };
+
+            if ident == self.stack_pointer {
+                if let Some((&slot_start, specs)) = slot_specs.range(..=offset).next_back()
+                    && let Ok(rel) = u64::try_from(offset - slot_start)
+                {
+                    for spec in specs {
+                        if spec.tag_offset == rel
+                            && spec.tag_size == size
+                            && let Some(arm) = self.resolve_tagged_arm(spec, val)
+                        {
+                            slot_writes
+                                .entry((slot_start, block_id, spec.union_name.clone()))
+                                .or_default()
+                                .push((line_idx, arm));
+                        }
+                    }
+                }
+            } else if let Some(specs) = var_specs.get(ident.as_str())
+                && let Ok(rel) = u64::try_from(offset)
+            {
+                for spec in specs {
+                    if spec.tag_offset == rel
+                        && spec.tag_size == size
+                        && let Some(arm) = self.resolve_tagged_arm(spec, val)
+                    {
+                        var_writes
+                            .entry((ident.clone(), block_id, spec.union_name.clone()))
+                            .or_default()
+                            .push((line_idx, arm));
+                    }
+                }
+            }
+        }
+
+        // Materialize block-level (or sequential per-line) active arms.
+        for ((slot_start, block_id, union_name), writes) in slot_writes {
+            let unique_arm = writes.first().map(|(_, a)| a.as_str());
+            let all_same = writes.iter().all(|(_, a)| Some(a.as_str()) == unique_arm);
+            if all_same && let Some(arm) = unique_arm {
+                self.slot_union_arms
+                    .entry((slot_start, block_id))
+                    .or_default()
+                    .insert(union_name, arm.to_owned());
+            } else {
+                // Multiple distinct tags written sequentially to the same slot
+                // inside one block: assign each line its dominating write.
+                for (line_idx, scopes) in self.line_scopes.iter().enumerate() {
+                    if !scopes.contains(&block_id) {
+                        continue;
+                    }
+                    let arm = writes
+                        .iter()
+                        .rev()
+                        .find(|(w_line, _)| *w_line <= line_idx)
+                        .or_else(|| writes.first())
+                        .map(|(_, a)| a.clone());
+                    if let Some(arm) = arm {
+                        self.slot_line_arms
+                            .entry((slot_start, line_idx))
+                            .or_default()
+                            .insert(union_name.clone(), arm);
+                    }
+                }
+            }
+        }
+        for ((var_ident, block_id, union_name), writes) in var_writes {
+            let unique_arm = writes.first().map(|(_, a)| a.as_str());
+            let all_same = writes.iter().all(|(_, a)| Some(a.as_str()) == unique_arm);
+            if all_same && let Some(arm) = unique_arm {
+                self.var_union_arms
+                    .entry((var_ident, block_id))
+                    .or_default()
+                    .insert(union_name, arm.to_owned());
+            } else {
+                for (line_idx, scopes) in self.line_scopes.iter().enumerate() {
+                    if !scopes.contains(&block_id) {
+                        continue;
+                    }
+                    let arm = writes
+                        .iter()
+                        .rev()
+                        .find(|(w_line, _)| *w_line <= line_idx)
+                        .or_else(|| writes.first())
+                        .map(|(_, a)| a.clone());
+                    if let Some(arm) = arm {
+                        self.var_line_arms
+                            .entry((var_ident.clone(), line_idx))
+                            .or_default()
+                            .insert(union_name.clone(), arm);
+                    }
+                }
+            }
+        }
+    }
+
+    fn resolve_tagged_arm(&self, spec: &TaggedUnionSpec, value: i64) -> Option<String> {
+        let enum_def = self.resolvers.lookup(DefKind::Enum, &spec.enum_name)?;
+        let union_def = self.resolvers.lookup(DefKind::Union, &spec.union_name)?;
+        match_enum_to_union_arm(&enum_def, &union_def, value)
+    }
+
+    /// Propagates callee parameter pointer/reference struct types onto
+    /// stack-address call arguments (`ppc_r1 - 0xN`) and callee pointer return
+    /// types onto untyped local declarations (`uint64_t vN = Callee(...)`).
+    fn infer_call_slots_and_returns(&mut self, lines: &[SourceLine]) {
+        let ppc_hidden_ret =
+            self.abi.name.starts_with("cell-ppu") || self.abi.name.starts_with("ppc64");
+        let mut used_names: std::collections::HashSet<String> = self
+            .slots
+            .values()
+            .filter_map(|v| v.name.clone())
+            .chain(self.vars.keys().cloned())
+            .chain(self.vars.values().filter_map(|v| v.name.clone()))
+            .collect();
+
+        // Collect candidate stack slots first so repeated param names (e.g.
+        // 8 branches all passing a packet to `SendGamePacket(..., &up, ...)`)
+        // are cleanly numbered or kept bare when unique.
+        let mut inferred_slots: BTreeMap<i64, (Ty, String, u64)> = BTreeMap::new();
+        let mut inferred_returns: Vec<(String, Ty)> = Vec::new();
+
+        for (line_idx, line) in lines.iter().enumerate() {
+            // Skip the function header line.
+            if line_idx == 0 && line.text.trim_end().ends_with('{') {
+                continue;
+            }
+            let text = line.text.as_str();
+            let bytes = text.as_bytes();
+            for token in &line.tokens {
+                if token.kind != TokenKind::Function {
+                    continue;
+                }
+                let Some(EntityRef::Address { address }) = token.entity else {
+                    continue;
+                };
+                if address == self.entry && line.text.trim_end().ends_with('{') {
+                    continue;
+                }
+                let tok_start = token.start as usize;
+                let tok_end = tok_start + usize::from(token.len);
+                if bytes.get(tok_end) != Some(&b'(') {
+                    continue;
+                }
+                let Some(close) = skip_balanced(bytes, tok_end, b'(', b')') else {
+                    continue;
+                };
+                let Some(sig_entry) = self
+                    .set
+                    .get(store::SIGNATURE, &annotations::address_key(address))
+                else {
+                    continue;
+                };
+                let sig_val = store::unpack(&sig_entry.value);
+                let Ok(sig) = store::signature_from_json(&sig_val) else {
+                    continue;
+                };
+
+                // 1. Callee return-type -> local struct-pointer propagation:
+                //    `uint64_t v4 = Callee(...);`
+                if let Some(ret_ty) = &sig.ret
+                    && let Ty::Pointer { to, .. } = self.strip(ret_ty)
+                    && matches!(
+                        self.strip(&to),
+                        Ty::Named {
+                            kind: DefKind::Struct | DefKind::Union,
+                            ..
+                        }
+                    )
+                    && self.size_of(&to).is_some_and(|s| s > 0)
+                {
+                    let before = text[..tok_start].trim_end();
+                    if let Some(lhs) = before.strip_suffix('=') {
+                        let lhs = lhs.trim();
+                        if let Some((decl_ty, var_name)) = lhs.rsplit_once(' ')
+                            && matches!(
+                                decl_ty.trim(),
+                                "uint64_t" | "int64_t" | "uint32_t" | "int32_t"
+                            )
+                            && !self.vars.contains_key(var_name)
+                            && line.tokens.iter().any(|t| {
+                                t.kind == TokenKind::Local && token_text(text, t) == Some(var_name)
+                            })
+                        {
+                            inferred_returns.push((var_name.to_owned(), ret_ty.clone()));
+                        }
+                    }
+                }
+
+                // 2. Callee parameter -> stack-slot struct propagation:
+                //    `Callee(..., ppc_r1 - 0x6130, ...)`
+                let args = split_call_args(&text[tok_end + 1..close - 1]);
+                let has_hidden_ret = ppc_hidden_ret
+                    && sig.ret.as_ref().is_some_and(|r| {
+                        matches!(
+                            self.strip(r),
+                            Ty::Named {
+                                kind: DefKind::Struct | DefKind::Union,
+                                ..
+                            }
+                        )
+                    });
+                for (arg_idx, raw_arg) in args.iter().enumerate() {
+                    let Some(offset) = parse_sp_minus_hex(raw_arg.trim(), self.stack_pointer)
+                    else {
+                        continue;
+                    };
+                    if self.slots.contains_key(&offset) || inferred_slots.contains_key(&offset) {
+                        continue;
+                    }
+                    let (pointee, raw_name) = if has_hidden_ret && arg_idx == 0 {
+                        let Some(ret_ty) = &sig.ret else {
+                            continue;
+                        };
+                        (ret_ty.clone(), "ret".to_owned())
+                    } else {
+                        let param_idx = if has_hidden_ret { arg_idx - 1 } else { arg_idx };
+                        let Some((param_name, param_ty)) = sig.params.get(param_idx) else {
+                            continue;
+                        };
+                        let Ty::Pointer { to, .. } = self.strip(param_ty) else {
+                            continue;
+                        };
+                        ((*to).clone(), param_name.clone())
+                    };
+                    let stripped = self.strip(&pointee);
+                    let Ty::Named {
+                        kind: DefKind::Struct | DefKind::Union,
+                        name: type_name,
+                    } = stripped
+                    else {
+                        continue;
+                    };
+                    let Some(size) = self.size_of(&pointee).filter(|&s| s > 0) else {
+                        continue;
+                    };
+                    // Ensure no existing DWARF slot overlaps `[offset, offset + size)`.
+                    let slot_end = offset.saturating_add(i64::try_from(size).unwrap_or(i64::MAX));
+                    let overlaps_existing = self.slots.iter().any(|(&k, v)| {
+                        let vs = self
+                            .size_of(&v.ty)
+                            .and_then(|s| i64::try_from(s).ok())
+                            .unwrap_or(1)
+                            .max(1);
+                        k < slot_end && k.saturating_add(vs) > offset
+                    });
+                    if overlaps_existing {
+                        continue;
+                    }
+                    let base_name = clean_slot_name(&raw_name, &type_name);
+                    inferred_slots.insert(offset, (pointee, base_name, size));
+                }
+            }
+        }
+
+        // Reject overlapping inferred slots (keep the earlier/smaller-offset
+        // non-overlapping set), then assign clean unique names.
+        let mut accepted: Vec<(i64, Ty, String, u64)> = Vec::new();
+        let mut name_counts: HashMap<String, usize> = HashMap::new();
+        for (offset, (ty, base_name, size)) in inferred_slots {
+            let slot_end = offset.saturating_add(i64::try_from(size).unwrap_or(i64::MAX));
+            if accepted.iter().any(|(k, _, _, s)| {
+                let ke = k.saturating_add(i64::try_from(*s).unwrap_or(i64::MAX));
+                *k < slot_end && ke > offset
+            }) {
+                continue;
+            }
+            *name_counts.entry(base_name.clone()).or_default() += 1;
+            accepted.push((offset, ty, base_name, size));
+        }
+        for (offset, ty, base_name, _) in accepted {
+            let needs_suffix = name_counts.get(&base_name).copied().unwrap_or(0) > 1
+                || used_names.contains(&base_name);
+            let mut chosen = if needs_suffix {
+                format!("{base_name}_{:x}", offset.unsigned_abs())
+            } else {
+                base_name
+            };
+            while used_names.contains(&chosen) {
+                chosen.push('_');
+            }
+            used_names.insert(chosen.clone());
+            self.slots.insert(
+                offset,
+                Var {
+                    name: Some(chosen),
+                    ty,
+                    source: store::DEBUG_INFO.to_owned(),
+                    key: offset.to_string(),
+                    applied: false,
+                },
+            );
+        }
+
+        // Apply unambiguous inferred return-pointer types for local variables.
+        let mut ret_counts: HashMap<String, usize> = HashMap::new();
+        for (v, _) in &inferred_returns {
+            *ret_counts.entry(v.clone()).or_default() += 1;
+        }
+        for (var_name, ret_ty) in inferred_returns {
+            if ret_counts.get(&var_name).copied().unwrap_or(0) == 1
+                && !self.vars.contains_key(&var_name)
+            {
+                self.inferred_local_vars.insert(var_name.clone());
+                self.vars.insert(
+                    var_name.clone(),
+                    Var {
+                        name: None,
+                        ty: ret_ty,
+                        source: store::DEBUG_INFO.to_owned(),
+                        key: var_name,
+                        applied: true,
+                    },
+                );
+            }
+        }
+
+        // Fixed-point local struct-pointer propagation from typed pointer
+        // fields/globals (`uint32_t v3 = *(uint32_t*)...`) and pointer copies
+        // (`v2 = v1;`, `uint64_t v2 = (uint64_t)v1;`).
+        for _pass in 0..3 {
+            let mut candidates: HashMap<String, Option<Ty>> = HashMap::new();
+            for line in lines {
+                let text = line.text.as_str();
+                let trimmed = text.trim();
+                if trimmed.is_empty() || trimmed.starts_with("//") {
+                    continue;
+                }
+                let Some((lhs_var, rhs)) = parse_simple_local_assign(trimmed) else {
+                    continue;
+                };
+                if !is_generated_local(lhs_var) || self.vars.contains_key(lhs_var) {
+                    continue;
+                }
+                let rhs = rhs.trim().trim_end_matches(';').trim();
+                let rhs_ty = if rhs.starts_with("*(") {
+                    Parser::new(rhs, 0)
+                        .deref(0)
+                        .filter(|(end, _)| *end == rhs.len())
+                        .and_then(|(_, node)| self.eval(&node, 0))
+                        .and_then(|shown| shown.ty)
+                } else {
+                    let src = strip_int_cast(rhs);
+                    self.vars.get(src).map(|v| v.ty.clone())
+                };
+                let struct_ptr = rhs_ty.filter(|ty| {
+                    matches!(self.strip(ty), Ty::Pointer { to, .. }
+                        if matches!(self.strip(&to), Ty::Named { kind: DefKind::Struct | DefKind::Union, .. })
+                            && self.size_of(&to).is_some_and(|s| s > 0))
+                });
+                match candidates.entry(lhs_var.to_owned()) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(struct_ptr);
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                        if slot.get().as_ref() != struct_ptr.as_ref() {
+                            slot.insert(None);
+                        }
+                    }
+                }
+            }
+            let mut added = false;
+            for (var_name, ty_opt) in candidates {
+                if let Some(ty) = ty_opt
+                    && !self.vars.contains_key(&var_name)
+                {
+                    self.inferred_local_vars.insert(var_name.clone());
+                    self.vars.insert(
+                        var_name.clone(),
+                        Var {
+                            name: None,
+                            ty,
+                            source: store::DEBUG_INFO.to_owned(),
+                            key: var_name,
+                            applied: true,
+                        },
+                    );
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+
+        // Record single-variable inline declaration type upgrades for inferred
+        // struct-pointer locals (`uint64_t v1 = ...` -> `T *v1 = ...`).
+        if !self.inferred_local_vars.is_empty() {
+            for (line_idx, line) in lines.iter().enumerate() {
+                let text = line.text.as_str();
+                if let Some((ty_start, ty_end, var_name)) = parse_inline_scalar_decl(text)
+                    && self.inferred_local_vars.contains(var_name)
+                    && let Some(var) = self.vars.get(var_name)
+                {
+                    let rendered = c::render(&safe_ty(&var.ty), "");
+                    if !rendered.is_empty() && !rendered.chars().any(crate::ident::hides_text) {
+                        let repl = if rendered.ends_with('*') {
+                            rendered
+                        } else {
+                            format!("{rendered} ")
+                        };
+                        let name_start = text[ty_end..]
+                            .find(var_name)
+                            .map(|rel| ty_end + rel)
+                            .unwrap_or(ty_end);
+                        self.inferred_decl_edits.insert(
+                            line_idx,
+                            (
+                                var_name.to_owned(),
+                                LineEdit {
+                                    start: ty_start,
+                                    end: name_start,
+                                    text: repl,
+                                    kind: "local",
+                                    was: text[ty_start..name_start].to_owned(),
+                                    declared: None,
+                                },
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Synthesize clean `stack_<hex>` scalar slots for untyped negative
+        // `ppc_r1 - 0xNN` stack accesses that are not covered by any DWARF or
+        // call-inferred slot and use one consistent scalar width.
+        if self.stack_pointer == "ppc_r1" {
+            self.synthesize_untyped_stack_slots(lines, &mut used_names);
+        }
+    }
+
+    fn synthesize_untyped_stack_slots(
+        &mut self,
+        lines: &[SourceLine],
+        used_names: &mut std::collections::HashSet<String>,
+    ) {
+        let mut widths: BTreeMap<i64, Option<u64>> = BTreeMap::new();
+        for line in lines {
+            let text = line.text.as_str();
+            let mut pos = 0;
+            while let Some(rel) = text[pos..].find("*(") {
+                let start = pos + rel;
+                pos = start + 2;
+                if let Some((_, Node::Deref { size, operand })) = Parser::new(text, start).deref(0)
+                    && let Node::Offset(base, offset) = operand.as_ref()
+                    && matches!(base.as_ref(), Node::Ident(id) if id == self.stack_pointer)
+                    && *offset < 0
+                    && matches!(size, 1 | 2 | 4 | 8)
+                {
+                    match widths.entry(*offset) {
+                        std::collections::btree_map::Entry::Vacant(slot) => {
+                            slot.insert(Some(size));
+                        }
+                        std::collections::btree_map::Entry::Occupied(mut slot) => {
+                            if *slot.get() != Some(size) {
+                                slot.insert(None);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let existing_ranges: Vec<(i64, i64)> = self
+            .slots
+            .iter()
+            .filter_map(|(&start, var)| {
+                let sz = i64::try_from(self.size_of(&var.ty)?).ok()?.max(1);
+                Some((start, start.saturating_add(sz)))
+            })
+            .collect();
+        let mut added_ranges: Vec<(i64, i64)> = Vec::new();
+        for (offset, size_opt) in widths {
+            let Some(size) = size_opt else {
+                continue;
+            };
+            let end = offset.saturating_add(size as i64);
+            let overlaps = existing_ranges
+                .iter()
+                .chain(&added_ranges)
+                .any(|&(s, e)| offset < e && s < end);
+            if overlaps {
+                continue;
+            }
+            let mag = offset.unsigned_abs();
+            let mut name = format!("stack_{mag:x}");
+            if used_names.contains(&name) {
+                let mut n = 2usize;
+                while used_names.contains(&format!("stack_{mag:x}_{n}")) {
+                    n += 1;
+                }
+                name = format!("stack_{mag:x}_{n}");
+            }
+            used_names.insert(name.clone());
+            let (ty_name, enc) = match size {
+                1 => ("uint8_t", Encoding::Unsigned),
+                2 => ("uint16_t", Encoding::Unsigned),
+                4 => ("uint32_t", Encoding::Unsigned),
+                _ => ("uint64_t", Encoding::Unsigned),
+            };
+            added_ranges.push((offset, end));
+            self.slots.insert(
+                offset,
+                Var {
+                    name: Some(name),
+                    ty: Ty::Base {
+                        name: ty_name.to_owned(),
+                        size: size as u32,
+                        encoding: enc,
+                    },
+                    source: store::DEBUG_INFO.to_owned(),
+                    key: offset.to_string(),
+                    applied: false,
+                },
+            );
+        }
+    }
+
+    /// Post-edit cleanup on a rendered line:
+    /// 1. Resolve bare static data/vtable RHS addresses (`= 0x19bc028;` -> `= &Class::vftable;`)
+    /// 2. Collapse Cell PPU `.opd` double-deref virtual calls (`this->_vptr$[174 /* Method */](this)`)
+    /// 3. Substitute DWARF enum constants on enum-typed call arguments
+    /// 4. Trim bogus trailing inferred arguments past variadic format-string `%` specifiers
+    fn post_process_line(
+        &mut self,
+        line: &SourceLine,
+        line_edits: &[LineEdit],
+    ) -> Option<LineEdit> {
+        let orig = line.text.as_str();
+        let trimmed = orig.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            return None;
+        }
+        let mut text = apply_line_edits_str(orig, line_edits);
+        let before = text.clone();
+
+        // 0. Read-only literal-pool float/double loads (`*(float*)0xADDR`).
+        if !self.ro_segments.is_empty()
+            && (text.contains("*(float*)0x") || text.contains("*(double*)0x"))
+        {
+            text = replace_ro_float_literals(&text, &self.ro_segments, self.abi.big_endian);
+        }
+
+        // 1. Bare vtable / data symbol RHS addresses (`= 0x19bc028;`).
+        if !self.data_symbols.is_empty() && text.contains("0x") {
+            text = replace_bare_data_symbols(&text, &self.data_symbols);
+        }
+
+        // 2. Cell PPU `.opd` indirect / virtual call collapsing.
+        if self.abi.name.starts_with("cell-ppu") && text.contains("((uint64_t (*)())") {
+            text = fold_cell_ppu_opd_calls(&text, &self.vars, &self.vtable_slots, &self.resolvers);
+        }
+
+        // 3 & 4. Direct-callee DWARF signature enum args & variadic format capping.
+        let mut fn_addrs: Vec<u64> = Vec::new();
+        for tok in &line.tokens {
+            if tok.kind == TokenKind::Function
+                && let Some(EntityRef::Address { address }) = tok.entity
+                && !fn_addrs.contains(&address)
+            {
+                fn_addrs.push(address);
+            }
+        }
+        if !fn_addrs.is_empty() {
+            let ppc_hidden_ret =
+                self.abi.name.starts_with("cell-ppu") || self.abi.name.starts_with("ppc64");
+            for addr in fn_addrs {
+                let key = annotations::address_key(addr);
+                let Some(entry) = self.set.get(store::SIGNATURE, &key) else {
+                    continue;
+                };
+                let sig_val = store::unpack(&entry.value);
+                let Some(callee_name) = sig_val
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| self.set.function_name(addr))
+                else {
+                    continue;
+                };
+                let Ok(sig) = store::signature_from_json(&sig_val) else {
+                    continue;
+                };
+                let display_callee = crate::ident::display(callee_name);
+                text = rewrite_call_args_with_sig(
+                    &text,
+                    display_callee.as_ref(),
+                    &sig,
+                    ppc_hidden_ret,
+                    &self.resolvers,
+                );
+            }
+        }
+
+        if text == before {
+            return None;
+        }
+        Some(LineEdit {
+            start: 0,
+            end: orig.len(),
+            text,
+            kind: "post",
+            was: orig.to_owned(),
             declared: None,
         })
     }
@@ -10299,29 +12229,64 @@ impl Context<'_> {
                     Node::Offset(base, offset) => (base.as_ref(), *offset),
                     other => (other, 0),
                 };
-                // A stack slot.
+                // A PowerPC64 / Cell PPU `r13` TLS variable (`PT_TLS`).
+                if let Node::Ident(ident) = base
+                    && ident == "ppc_r13"
+                    && let Some(tls_name) = self.tls_symbols.get(&offset).cloned()
+                {
+                    return Some(Shown {
+                        text: tls_name,
+                        ty: None,
+                        rewritten: true,
+                        kind: "global",
+                        address: None,
+                    });
+                }
+                // A stack slot (scalar, array element, or struct/union member).
                 if let Node::Ident(ident) = base
                     && ident == self.stack_pointer
                 {
-                    let (var, index) = match self.slots.get(&offset) {
-                        Some(var) => (var.clone(), None),
-                        None => self.array_slot_element(offset, *size)?,
-                    };
-                    if index.is_none() && self.size_of(&var.ty) != Some(*size) {
-                        return None;
+                    if let Some(var) = self.slots.get(&offset).cloned()
+                        && self.size_of(&var.ty) == Some(*size)
+                    {
+                        self.note_type(&var.ty);
+                        let text = var.name.clone()?;
+                        self.note_used_var(&var);
+                        self.note_frame_object(&var);
+                        return Some(Shown {
+                            text,
+                            ty: Some(var.ty),
+                            rewritten: true,
+                            kind: "local",
+                            address: None,
+                        });
                     }
+                    if let Some((var, Some(index))) = self.array_slot_element(offset, *size) {
+                        self.note_type(&var.ty);
+                        let (text, ty) = match self.strip(&var.ty) {
+                            Ty::Array { of, .. } => {
+                                (format!("{}[{index}]", var.name.clone()?), *of)
+                            }
+                            _ => (format!("{}[{index}]", var.name.clone()?), var.ty.clone()),
+                        };
+                        self.note_used_var(&var);
+                        self.note_frame_object(&var);
+                        return Some(Shown {
+                            text,
+                            ty: Some(ty),
+                            rewritten: true,
+                            kind: "local",
+                            address: None,
+                        });
+                    }
+                    let (var, text, field_ty) = self.struct_slot_member(offset, *size)?;
                     self.note_type(&var.ty);
-                    let (text, ty) = match (index, self.strip(&var.ty)) {
-                        (Some(index), Ty::Array { of, .. }) => {
-                            (format!("{}[{index}]", var.name.clone()?), *of)
-                        }
-                        _ => (var.name.clone()?, var.ty.clone()),
-                    };
+                    self.note_type(&field_ty);
                     self.note_used_var(&var);
                     self.note_frame_object(&var);
                     return Some(Shown {
                         text,
-                        ty: Some(ty),
+                        ty: Some(field_ty),
                         rewritten: true,
                         kind: "local",
                         address: None,
@@ -10338,9 +12303,11 @@ impl Context<'_> {
                 // The text declares this variable as an integer: a field
                 // access through the applied pointer type would use a type
                 // its declaration does not give it. A parameter whose type
-                // the rewritten header shows has that type's declaration.
+                // the rewritten header shows has that type's declaration, and
+                // inferred local struct pointers upgrade their declaration.
                 if let Node::Ident(ident) = base
                     && matches!(self.stored_decl(ident), Some(StoredDecl::Base))
+                    && !self.inferred_local_vars.contains(ident)
                     && !(self.signature_shown
                         && self.header_registers.contains(ident)
                         && self.vars.get(ident).is_some_and(|var| !var.applied))
@@ -10369,9 +12336,18 @@ impl Context<'_> {
                 } else {
                     inner.text
                 };
-                let (text, ty) = self.member(&base_text, &pointee, offset, *size)?;
+                let active = if let Node::Ident(ident) = base {
+                    self.active_arms_for_var(ident)
+                } else {
+                    HashMap::new()
+                };
+                let (text, ty) =
+                    self.member_with_arms(&base_text, &pointee, offset, *size, &active)?;
                 if let Node::Ident(ident) = base {
                     self.note_used(ident);
+                    if self.inferred_local_vars.contains(ident) {
+                        self.inferred_local_used.insert(ident.clone());
+                    }
                 }
                 Some(Shown {
                     text,
@@ -10383,6 +12359,1153 @@ impl Context<'_> {
             }
         }
     }
+}
+
+/// A tagged-union relationship discovered inside a struct: an enum discriminant
+/// field at `(tag_offset, tag_size)` paired with a sibling multi-arm union.
+#[derive(Clone, Debug)]
+struct TaggedUnionSpec {
+    tag_offset: u64,
+    tag_size: u64,
+    enum_name: String,
+    union_name: String,
+}
+
+/// Formats a compiler-widened access (e.g. `uint64_t` store into `char[32]`)
+/// targeting a resolved leaf member inside an active union arm.
+fn format_widened_member_access(
+    member_expr: &str,
+    is_array: bool,
+    size: u64,
+    byte_rem: u64,
+) -> Option<(String, Ty)> {
+    let cast = match size {
+        1 => "uint8_t",
+        2 => "uint16_t",
+        4 => "uint32_t",
+        8 => "uint64_t",
+        _ => return None,
+    };
+    let addr = if is_array {
+        member_expr.to_owned()
+    } else {
+        format!("&{member_expr}")
+    };
+    let expr = if byte_rem == 0 {
+        format!("*({cast}*){addr}")
+    } else {
+        format!("*({cast}*)((char*){addr} + 0x{byte_rem:x})")
+    };
+    let ty = Ty::Base {
+        name: cast.to_owned(),
+        encoding: Encoding::Unsigned,
+        size: size as u32,
+    };
+    Some((expr, ty))
+}
+
+/// Parses a C decimal or hexadecimal integer literal (with optional leading `-`)
+/// at the start of `s`, returning `(value, byte_len)`.
+fn parse_c_int_literal(s: &str) -> Option<(i64, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let (neg, start) = if bytes[0] == b'-' {
+        (true, 1)
+    } else {
+        (false, 0)
+    };
+    let rest = s.get(start..)?;
+    if let Some(hex) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+        let digits = hex.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
+        if digits == 0 {
+            return None;
+        }
+        let raw = u64::from_str_radix(&hex[..digits], 16).ok()?;
+        let val = if neg { -(raw as i64) } else { raw as i64 };
+        return Some((val, start + 2 + digits));
+    }
+    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    let raw = rest[..digits].parse::<u64>().ok()?;
+    let val = if neg { -(raw as i64) } else { raw as i64 };
+    Some((val, start + digits))
+}
+
+/// Returns the unique enumerator name in `enum_def` matching `value` (trying
+/// exact `i64` equality and width-masked equality for 1/2/4-byte enums).
+fn is_generated_local(name: &str) -> bool {
+    name.strip_prefix('v')
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn strip_int_cast(s: &str) -> &str {
+    let mut cur = s.trim();
+    loop {
+        if let Some(rest) = cur.strip_prefix('(')
+            && let Some(close) = rest.find(')')
+        {
+            let ty = rest[..close].trim();
+            if matches!(
+                ty,
+                "uint64_t" | "int64_t" | "uintptr_t" | "intptr_t" | "uint32_t" | "int32_t"
+            ) {
+                cur = rest[close + 1..].trim();
+                continue;
+            }
+        }
+        return cur;
+    }
+}
+
+/// Parses `vN = rhs;` or `uint64_t vN = rhs;` into `(var_name, rhs)`.
+fn parse_simple_local_assign(trimmed: &str) -> Option<(&str, &str)> {
+    let eq = trimmed.find(" = ")?;
+    let lhs = trimmed[..eq].trim();
+    let rhs = trimmed[eq + 3..].trim();
+    if let Some((ty, var)) = lhs.rsplit_once(' ') {
+        if matches!(
+            ty.trim(),
+            "uint64_t" | "int64_t" | "uint32_t" | "int32_t" | "uintptr_t"
+        ) && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Some((var, rhs));
+        }
+        return None;
+    }
+    if lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Some((lhs, rhs));
+    }
+    None
+}
+
+/// Parses an inline single-variable scalar declaration `    uint64_t v1 = ...;`
+/// returning `(type_start, type_end, var_name)`.
+fn parse_inline_scalar_decl(line: &str) -> Option<(usize, usize, &str)> {
+    let indent = line.len() - line.trim_start().len();
+    let rest = &line[indent..];
+    for ty in ["uint64_t ", "int64_t ", "uint32_t ", "int32_t "] {
+        if let Some(after) = rest.strip_prefix(ty) {
+            let name_len = after
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .count();
+            if name_len == 0 {
+                continue;
+            }
+            let var = &after[..name_len];
+            if after[name_len..].starts_with(" = ") {
+                return Some((indent, indent + ty.len() - 1, var));
+            }
+        }
+    }
+    None
+}
+
+fn apply_line_edits_str(orig: &str, edits: &[LineEdit]) -> String {
+    if edits.is_empty() {
+        return orig.to_owned();
+    }
+    let mut out = String::with_capacity(orig.len() + 32);
+    let mut cursor = 0;
+    for edit in edits {
+        if edit.start < cursor || edit.end > orig.len() || edit.start > edit.end {
+            continue;
+        }
+        out.push_str(&orig[cursor..edit.start]);
+        out.push_str(&edit.text);
+        cursor = edit.end;
+    }
+    out.push_str(&orig[cursor..]);
+    out
+}
+
+/// Replaces bare static symbol/vtable addresses on RHS of `=` (`= 0x19bc028;`)
+/// with their named expression (`= &Class::vftable;`).
+fn read_ro_bytes<'a>(ro_segments: &'a [(u64, Vec<u8>)], addr: u64, len: usize) -> Option<&'a [u8]> {
+    for (base, bytes) in ro_segments {
+        if addr >= *base
+            && addr.saturating_add(len as u64) <= base.saturating_add(bytes.len() as u64)
+        {
+            let off = usize::try_from(addr - *base).ok()?;
+            return bytes.get(off..off + len);
+        }
+    }
+    None
+}
+
+/// Replaces read-only literal-pool `*(float*)0xADDR` and `*(double*)0xADDR`
+/// with exact C floating-point literals (e.g. `0.5f`, `1.0`).
+fn replace_ro_float_literals(
+    text: &str,
+    ro_segments: &[(u64, Vec<u8>)],
+    big_endian: bool,
+) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let matched = if text[i..].starts_with("*(float*)0x") {
+            Some(("*(float*)0x".len(), 4usize))
+        } else if text[i..].starts_with("*(double*)0x") {
+            Some(("*(double*)0x".len(), 8usize))
+        } else {
+            None
+        };
+        if let Some((prefix_len, width)) = matched {
+            let hex_start = i + prefix_len;
+            let mut end = hex_start;
+            while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
+                end += 1;
+            }
+            if end > hex_start
+                && let Ok(addr) = u64::from_str_radix(&text[hex_start..end], 16)
+                && let Some(raw) = read_ro_bytes(ro_segments, addr, width)
+            {
+                let lit = if width == 4 {
+                    let bits = if big_endian {
+                        u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])
+                    } else {
+                        u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
+                    };
+                    let f = f32::from_bits(bits);
+                    if !f.is_finite() {
+                        None
+                    } else if bits == 0 {
+                        Some("0.0f".to_owned())
+                    } else if bits == 0x8000_0000 {
+                        Some("-0.0f".to_owned())
+                    } else {
+                        let s = format!("{f}");
+                        if s.contains('.') || s.contains('e') || s.contains('E') {
+                            Some(format!("{s}f"))
+                        } else {
+                            Some(format!("{s}.0f"))
+                        }
+                    }
+                } else {
+                    let bits = if big_endian {
+                        u64::from_be_bytes([
+                            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+                        ])
+                    } else {
+                        u64::from_le_bytes([
+                            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+                        ])
+                    };
+                    let d = f64::from_bits(bits);
+                    if !d.is_finite() {
+                        None
+                    } else if bits == 0 {
+                        Some("0.0".to_owned())
+                    } else if bits == 0x8000_0000_0000_0000 {
+                        Some("-0.0".to_owned())
+                    } else {
+                        let s = format!("{d}");
+                        if s.contains('.') || s.contains('e') || s.contains('E') {
+                            Some(s)
+                        } else {
+                            Some(format!("{s}.0"))
+                        }
+                    }
+                };
+                if let Some(lit) = lit {
+                    out.push_str(&text[cursor..i]);
+                    out.push_str(&lit);
+                    cursor = end;
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    if cursor == 0 {
+        return text.to_owned();
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+fn replace_bare_data_symbols(text: &str, symbols: &HashMap<u64, String>) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut cursor = 0;
+    let mut i = 0;
+    while i + 4 < bytes.len() {
+        if bytes[i] == b'='
+            && (i == 0 || !matches!(bytes[i - 1], b'=' | b'!' | b'<' | b'>'))
+            && bytes.get(i + 1) == Some(&b' ')
+            && bytes.get(i + 2) == Some(&b'0')
+            && bytes.get(i + 3) == Some(&b'x')
+        {
+            let num_start = i + 2;
+            let mut end = i + 4;
+            while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
+                end += 1;
+            }
+            if end > i + 4
+                && matches!(bytes.get(end), None | Some(b';' | b')' | b','))
+                && let Ok(addr) = u64::from_str_radix(&text[i + 4..end], 16)
+                && let Some(sym) = symbols.get(&addr)
+            {
+                out.push_str(&text[cursor..num_start]);
+                out.push_str(sym);
+                cursor = end;
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if cursor == 0 {
+        return text.to_owned();
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// Finds the matching `)` for an opening `(` at `open_idx`.
+fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(open_idx) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escape = false;
+    for (i, &b) in bytes.iter().enumerate().skip(open_idx) {
+        if in_str {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Collapses PS3 Cell PPU `.opd` double-dereference indirect/virtual calls:
+/// `((uint64_t (*)())(uint64_t)*(uint32_t*)((uint64_t)*(uint32_t*)(<inner>)))`
+/// into readable `this->_vptr$[idx /* Method */]` or `(*(void (***)())obj)[idx]`.
+fn fold_cell_ppu_opd_calls(
+    text: &str,
+    vars: &HashMap<String, Var>,
+    vtable_slots: &HashMap<(String, u64), String>,
+    resolvers: &Resolvers<'_>,
+) -> String {
+    const PREFIX: &str = "((uint64_t (*)())";
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while let Some(rel) = text[cursor..].find(PREFIX) {
+        let start = cursor + rel;
+        let Some(outer_close) = find_matching_paren(text, start) else {
+            break;
+        };
+        let body = text[start + PREFIX.len()..outer_close].trim();
+        let after_cast = body.strip_prefix("(uint64_t)").unwrap_or(body).trim();
+        if let Some(opd_ptr_expr) = after_cast.strip_prefix("*(uint32_t*)")
+            && opd_ptr_expr.starts_with('(')
+            && find_matching_paren(opd_ptr_expr, 0) == Some(opd_ptr_expr.len() - 1)
+        {
+            let opd_inner = opd_ptr_expr[1..opd_ptr_expr.len() - 1].trim();
+            let opd_inner = opd_inner
+                .strip_prefix("(uint64_t)")
+                .unwrap_or(opd_inner)
+                .trim();
+            // Case A: `Context::eval` already rewrote the inner vtable load to
+            // `<obj>->_vptr$[<slot>]` (e.g. `this->_vptr$[174]`).
+            if let Some(vp_pos) = opd_inner.find("->_vptr$[")
+                && let Some(close_br) = opd_inner[vp_pos + 9..].find(']')
+                && vp_pos + 9 + close_br + 1 == opd_inner.len()
+                && let Ok(slot) = opd_inner[vp_pos + 9..vp_pos + 9 + close_br].parse::<u64>()
+            {
+                let obj = &opd_inner[..vp_pos];
+                let byte_off = slot * 4;
+                let clean_obj = strip_int_cast(obj);
+                let method_note =
+                    lookup_vtable_method(clean_obj, byte_off, vars, vtable_slots, resolvers);
+                let folded = format_vtable_call(clean_obj, slot, method_note.as_deref());
+                out.push_str(&text[cursor..start]);
+                out.push_str(&folded);
+                cursor = outer_close + 1;
+                continue;
+            }
+            // Case B: raw double-deref `*(uint32_t*)(<base> + <off>)`.
+            if let Some(vslot_expr) = opd_inner.strip_prefix("*(uint32_t*)") {
+                let vslot_trimmed = if vslot_expr.starts_with('(')
+                    && find_matching_paren(vslot_expr, 0) == Some(vslot_expr.len() - 1)
+                {
+                    vslot_expr[1..vslot_expr.len() - 1].trim()
+                } else {
+                    vslot_expr.trim()
+                };
+                let (base_part, byte_off) = split_trailing_add_const(vslot_trimmed);
+                let base_clean = strip_outer_u64_cast(base_part);
+                let folded = if let Some(obj) = base_clean.strip_suffix("->_vptr$")
+                    && byte_off % 4 == 0
+                {
+                    let slot = byte_off / 4;
+                    let method_note =
+                        lookup_vtable_method(obj, byte_off, vars, vtable_slots, resolvers);
+                    format_vtable_call(obj, slot, method_note.as_deref())
+                } else if let Some(deref_vptr) = base_clean.strip_prefix("*(uint32_t*)")
+                    && byte_off % 4 == 0
+                {
+                    let obj = strip_outer_u64_cast(deref_vptr.trim());
+                    let slot = byte_off / 4;
+                    if let Some(m) =
+                        lookup_vtable_method(obj, byte_off, vars, vtable_slots, resolvers)
+                    {
+                        format_vtable_call(obj, slot, Some(&m))
+                    } else {
+                        format!("(*(void (***)()){obj})[{slot}]")
+                    }
+                } else {
+                    format!("((void (*)()){opd_inner})")
+                };
+                out.push_str(&text[cursor..start]);
+                out.push_str(&folded);
+                cursor = outer_close + 1;
+                continue;
+            }
+            // Case C: general `.opd` function pointer dereference `((void (*)())opd_inner)`.
+            if !opd_inner.is_empty() && !opd_inner.contains("/*") {
+                let folded = format!("((void (*)()){opd_inner})");
+                out.push_str(&text[cursor..start]);
+                out.push_str(&folded);
+                cursor = outer_close + 1;
+                continue;
+            }
+        }
+        out.push_str(&text[cursor..start + PREFIX.len()]);
+        cursor = start + PREFIX.len();
+    }
+    if cursor == 0 {
+        return text.to_owned();
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn strip_outer_u64_cast(s: &str) -> &str {
+    let mut cur = s.trim();
+    loop {
+        if cur.starts_with('(') && find_matching_paren(cur, 0) == Some(cur.len() - 1) {
+            cur = cur[1..cur.len() - 1].trim();
+            continue;
+        }
+        if let Some(rest) = cur.strip_prefix("(uint64_t)") {
+            cur = rest.trim();
+            continue;
+        }
+        return cur;
+    }
+}
+
+fn split_trailing_add_const(s: &str) -> (&str, u64) {
+    if let Some(pos) = s.rfind(" + ") {
+        let rhs = s[pos + 3..].trim();
+        let parsed = if let Some(hex) = rhs.strip_prefix("0x") {
+            u64::from_str_radix(hex, 16).ok()
+        } else {
+            rhs.parse::<u64>().ok()
+        };
+        if let Some(val) = parsed {
+            return (s[..pos].trim(), val);
+        }
+    }
+    (s, 0)
+}
+
+fn format_vtable_call(obj: &str, slot: u64, method: Option<&str>) -> String {
+    match method {
+        Some("__cxa_pure_virtual") => format!("{obj}->_vptr$[{slot} /* pure_virtual */]"),
+        Some(m) if !m.is_empty() => format!("{obj}->_vptr$->{m}"),
+        _ => format!("{obj}->_vptr$[{slot}]"),
+    }
+}
+
+fn unwrap_class_name(mut ty: Ty, resolvers: &Resolvers<'_>) -> Option<String> {
+    for _ in 0..8 {
+        ty = match ty {
+            Ty::Qualified { ty, .. } => *ty,
+            Ty::Pointer { to, .. } => *to,
+            Ty::Named {
+                kind: DefKind::Typedef,
+                ref name,
+            } => resolvers
+                .lookup(DefKind::Typedef, name)
+                .and_then(|d| d.target)?,
+            Ty::Named {
+                kind: DefKind::Struct,
+                name,
+            } => return Some(name),
+            _ => return None,
+        };
+    }
+    None
+}
+
+fn resolve_expr_ty(
+    expr: &str,
+    vars: &HashMap<String, Var>,
+    resolvers: &Resolvers<'_>,
+) -> Option<Ty> {
+    let trimmed = strip_int_cast(expr).trim();
+    if let Some(var) = vars
+        .get(trimmed)
+        .or_else(|| vars.values().find(|v| v.name.as_deref() == Some(trimmed)))
+    {
+        return Some(var.ty.clone());
+    }
+    // Walk member access chains (`this->m_pMgr`, `v1->m_sub.m_handler`).
+    let mut parts: Vec<&str> = Vec::new();
+    let mut rest = trimmed;
+    loop {
+        if let Some(idx) = rest.find("->").or_else(|| rest.find('.')) {
+            let sep_len = if rest[idx..].starts_with("->") { 2 } else { 1 };
+            parts.push(rest[..idx].trim());
+            rest = rest[idx + sep_len..].trim();
+        } else {
+            parts.push(rest);
+            break;
+        }
+    }
+    if parts.len() < 2 {
+        return None;
+    }
+    let root = vars
+        .get(parts[0])
+        .or_else(|| vars.values().find(|v| v.name.as_deref() == Some(parts[0])))?;
+    let mut cur_ty = root.ty.clone();
+    for &field_raw in &parts[1..] {
+        let field_name = field_raw.split('[').next().unwrap_or(field_raw).trim();
+        let class_name = unwrap_class_name(cur_ty, resolvers)?;
+        let mut found = None;
+        let mut search_class = class_name;
+        for _ in 0..8 {
+            let Some(def) = resolvers.lookup(DefKind::Struct, &search_class) else {
+                break;
+            };
+            if let Some(f) = def.fields.iter().find(|f| f.name == field_name) {
+                found = Some(f.ty.clone());
+                break;
+            }
+            if let Some(base) = def.fields.iter().find(|f| f.name == "__base_0")
+                && let Some(bn) = unwrap_class_name(base.ty.clone(), resolvers)
+            {
+                search_class = bn;
+            } else {
+                break;
+            }
+        }
+        cur_ty = found?;
+        if field_raw.contains('[')
+            && let Ty::Array { of, .. } = cur_ty
+        {
+            cur_ty = *of;
+        }
+    }
+    Some(cur_ty)
+}
+
+fn lookup_vtable_method(
+    obj_expr: &str,
+    byte_off: u64,
+    vars: &HashMap<String, Var>,
+    vtable_slots: &HashMap<(String, u64), String>,
+    resolvers: &Resolvers<'_>,
+) -> Option<String> {
+    if vtable_slots.is_empty() {
+        return None;
+    }
+    let ty = resolve_expr_ty(obj_expr, vars, resolvers)?;
+    let class_name = unwrap_class_name(ty, resolvers)?;
+    if let Some(m) = vtable_slots.get(&(class_name.clone(), byte_off))
+        && m != "__cxa_pure_virtual"
+    {
+        return Some(m.clone());
+    }
+    // Walk primary `__base_0` inheritance chain if the derived class omits its own vtable symbol
+    // or leaves a pure-virtual entry.
+    let mut cur = class_name.clone();
+    for _ in 0..8 {
+        let Some(def) = resolvers.lookup(DefKind::Struct, &cur) else {
+            break;
+        };
+        let Some(base_field) = def.fields.iter().find(|f| f.name == "__base_0") else {
+            break;
+        };
+        let Some(base_name) = unwrap_class_name(base_field.ty.clone(), resolvers) else {
+            break;
+        };
+        if let Some(m) = vtable_slots.get(&(base_name.clone(), byte_off))
+            && m != "__cxa_pure_virtual"
+        {
+            return Some(m.clone());
+        }
+        cur = base_name;
+    }
+    vtable_slots.get(&(class_name, byte_off)).cloned()
+}
+
+/// Counts `%` conversion specifiers in a C string literal (`"..."`), ignoring
+/// `%%` and counting dynamic width/precision `*` specifiers.
+fn count_printf_specifiers(arg: &str) -> Option<usize> {
+    let start = arg.find('"')?;
+    let bytes = arg.as_bytes();
+    let mut i = start + 1;
+    let mut count = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            return Some(count);
+        }
+        if b == b'%' {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            if bytes[i] == b'%' {
+                i += 1;
+                continue;
+            }
+            // Flags: -, +, space, #, 0
+            while i < bytes.len() && matches!(bytes[i], b'-' | b'+' | b' ' | b'#' | b'0') {
+                i += 1;
+            }
+            // Width: digits or '*'
+            if i < bytes.len() && bytes[i] == b'*' {
+                count += 1;
+                i += 1;
+            } else {
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            // Precision: '.' followed by digits or '*'
+            if i < bytes.len() && bytes[i] == b'.' {
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'*' {
+                    count += 1;
+                    i += 1;
+                } else {
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+            }
+            // Length modifiers: hh, h, ll, l, j, z, t, L
+            while i < bytes.len() && matches!(bytes[i], b'h' | b'l' | b'j' | b'z' | b't' | b'L') {
+                i += 1;
+            }
+            // Conversion specifier
+            if i < bytes.len()
+                && matches!(
+                    bytes[i],
+                    b'd' | b'i'
+                        | b'u'
+                        | b'o'
+                        | b'x'
+                        | b'X'
+                        | b'f'
+                        | b'F'
+                        | b'e'
+                        | b'E'
+                        | b'g'
+                        | b'G'
+                        | b'a'
+                        | b'A'
+                        | b'c'
+                        | b's'
+                        | b'p'
+                        | b'n'
+                )
+            {
+                count += 1;
+                i += 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Rewrites integer literals on enum-typed arguments and trims spurious
+/// trailing inferred arguments past variadic format-string `%` specifiers.
+fn rewrite_call_args_with_sig(
+    text: &str,
+    callee_name: &str,
+    sig: &Signature,
+    ppc_hidden_ret: bool,
+    resolvers: &Resolvers<'_>,
+) -> String {
+    let needle = format!("{callee_name}(");
+    if !text.contains(&needle) {
+        return text.to_owned();
+    }
+    let has_hidden_ret = ppc_hidden_ret
+        && sig.ret.as_ref().is_some_and(|r| {
+            let mut cur = r;
+            while let Ty::Qualified { ty, .. } = cur {
+                cur = ty;
+            }
+            matches!(
+                cur,
+                Ty::Named {
+                    kind: DefKind::Struct | DefKind::Union,
+                    ..
+                }
+            )
+        });
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut cursor = 0;
+    while let Some(rel) = text[cursor..].find(&needle) {
+        let name_start = cursor + rel;
+        // Ensure we matched a whole identifier (not a suffix of another name).
+        if name_start > 0 {
+            let prev = text.as_bytes()[name_start - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b':' {
+                out.push_str(&text[cursor..name_start + needle.len()]);
+                cursor = name_start + needle.len();
+                continue;
+            }
+        }
+        let open = name_start + callee_name.len();
+        let Some(close) = find_matching_paren(text, open) else {
+            break;
+        };
+        let raw_args = split_call_args(&text[open + 1..close]);
+        if raw_args.is_empty() {
+            out.push_str(&text[cursor..close + 1]);
+            cursor = close + 1;
+            continue;
+        }
+        let mut new_args: Vec<String> = raw_args.iter().map(|s| s.trim().to_owned()).collect();
+        let mut changed = false;
+
+        // 1. Enum constant substitution on matching fixed parameters.
+        for (idx, arg) in new_args.iter_mut().enumerate() {
+            let param_idx = if has_hidden_ret {
+                if idx == 0 {
+                    continue;
+                }
+                idx - 1
+            } else {
+                idx
+            };
+            let Some((_, param_ty)) = sig.params.get(param_idx) else {
+                break;
+            };
+            let mut cur = param_ty.clone();
+            for _ in 0..8 {
+                cur = match cur {
+                    Ty::Qualified { ty, .. } => *ty,
+                    Ty::Named {
+                        kind: DefKind::Typedef,
+                        ref name,
+                    } => match resolvers
+                        .lookup(DefKind::Typedef, name)
+                        .and_then(|d| d.target)
+                    {
+                        Some(t) => t,
+                        None => break,
+                    },
+                    other => other,
+                };
+            }
+            if let Ty::Named {
+                kind: DefKind::Enum,
+                name: enum_name,
+            } = cur
+                && let Some((val, len)) = parse_c_int_literal(arg)
+                && len == arg.len()
+                && let Some(enum_def) = resolvers.lookup(DefKind::Enum, &enum_name)
+                && let Some(variant) = unique_enum_variant_name(&enum_def, val)
+            {
+                *arg = variant;
+                changed = true;
+            }
+        }
+
+        // 2. Variadic format-string argument capping when arguments were inferred.
+        let inferred_after = text[close + 1..]
+            .trim_start()
+            .starts_with("/* arguments inferred */");
+        if sig.variadic && inferred_after && !sig.params.is_empty() {
+            let fixed_count = sig.params.len() + usize::from(has_hidden_ret);
+            if new_args.len() > fixed_count {
+                // Find the last fixed string literal parameter (typically the format string).
+                let fmt_pos = (0..fixed_count.min(new_args.len()))
+                    .rev()
+                    .find(|&idx| new_args[idx].starts_with('"'));
+                if let Some(fmt_idx) = fmt_pos
+                    && let Some(spec_count) = count_printf_specifiers(&new_args[fmt_idx])
+                {
+                    let expected = (fmt_idx + 1 + spec_count).max(fixed_count);
+                    if expected < new_args.len() {
+                        new_args.truncate(expected);
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        if changed {
+            out.push_str(&text[cursor..open + 1]);
+            out.push_str(&new_args.join(", "));
+            out.push(')');
+        } else {
+            out.push_str(&text[cursor..close + 1]);
+        }
+        cursor = close + 1;
+    }
+    if cursor == 0 {
+        return text.to_owned();
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+fn unique_enum_variant_name(enum_def: &TypeDef, value: i64) -> Option<String> {
+    if enum_def.kind != DefKind::Enum || enum_def.enumerators.is_empty() {
+        return None;
+    }
+    let mask = match enum_def.size {
+        Some(1) => 0xffu64,
+        Some(2) => 0xffffu64,
+        Some(4) => 0xffff_ffffu64,
+        _ => u64::MAX,
+    };
+    let target = (value as u64) & mask;
+    let mut matched: Option<&str> = None;
+    for (name, v) in &enum_def.enumerators {
+        if name.is_empty() {
+            continue;
+        }
+        if (*v == value) || (((*v as u64) & mask) == target) {
+            if let Some(prev) = matched {
+                if prev != name {
+                    return None;
+                }
+            } else {
+                matched = Some(name.as_str());
+            }
+        }
+    }
+    matched.map(str::to_owned)
+}
+
+/// Finds the longest shared identifier prefix (ending at `_` or a
+/// `lower -> Upper` boundary) present in at least `min_ratio` (`num / den`) of
+/// `names`.
+fn majority_prefix<'a>(names: &[&'a str], num: usize, den: usize) -> &'a str {
+    if names.len() < 2 {
+        return "";
+    }
+    let mut candidates: Vec<&'a str> = Vec::new();
+    for &name in names {
+        let bytes = name.as_bytes();
+        for i in 1..bytes.len() {
+            if bytes[i - 1] == b'_'
+                || (bytes[i - 1].is_ascii_lowercase() && bytes[i].is_ascii_uppercase())
+            {
+                candidates.push(&name[..i]);
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    candidates.dedup();
+    for cand in candidates {
+        let count = names.iter().filter(|n| n.starts_with(cand)).count();
+        if count >= 2 && count * den >= names.len() * num {
+            return cand;
+        }
+    }
+    ""
+}
+
+/// Finds the longest shared identifier suffix (starting at `_` or a
+/// `lower -> Upper` boundary) present in at least `num / den` of `names`.
+fn majority_suffix<'a>(names: &[&'a str], num: usize, den: usize) -> &'a str {
+    if names.len() < 2 {
+        return "";
+    }
+    let mut candidates: Vec<&'a str> = Vec::new();
+    for &name in names {
+        let bytes = name.as_bytes();
+        for i in 1..bytes.len() {
+            if bytes[i] == b'_'
+                || (bytes[i - 1].is_ascii_lowercase() && bytes[i].is_ascii_uppercase())
+            {
+                candidates.push(&name[i..]);
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    candidates.dedup();
+    for cand in candidates {
+        let count = names.iter().filter(|n| n.ends_with(cand)).count();
+        if count >= 2 && count * den >= names.len() * num {
+            return cand;
+        }
+    }
+    ""
+}
+
+fn normalize_ident_key(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch != '_' {
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+fn strip_hungarian_pointer_prefix(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'p' && bytes[1].is_ascii_uppercase() {
+        &s[1..]
+    } else {
+        s
+    }
+}
+
+/// Matches an enum discriminant value `value` in `enum_def` to a unique union
+/// arm field name in `union_def` via common prefix/suffix stripping and
+/// case/underscore-insensitive identifier normalization.
+fn match_enum_to_union_arm(enum_def: &TypeDef, union_def: &TypeDef, value: i64) -> Option<String> {
+    if enum_def.kind != DefKind::Enum
+        || union_def.kind != DefKind::Union
+        || enum_def.enumerators.is_empty()
+        || union_def.fields.len() < 2
+    {
+        return None;
+    }
+    let mask = match enum_def.size {
+        Some(1) => 0xffu64,
+        Some(2) => 0xffffu64,
+        Some(4) => 0xffff_ffffu64,
+        _ => u64::MAX,
+    };
+    let target = (value as u64) & mask;
+    let matching_enum_names: Vec<&str> = enum_def
+        .enumerators
+        .iter()
+        .filter(|(n, v)| !n.is_empty() && (*v == value || ((*v as u64) & mask) == target))
+        .map(|(n, _)| n.as_str())
+        .collect();
+    if matching_enum_names.is_empty() {
+        return None;
+    }
+
+    let all_enum_names: Vec<&str> = enum_def
+        .enumerators
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .filter(|n| !n.is_empty())
+        .collect();
+    let all_union_names: Vec<&str> = union_def
+        .fields
+        .iter()
+        .map(|f| f.name.as_str())
+        .filter(|n| !n.is_empty())
+        .collect();
+    if all_union_names.len() < 2 {
+        return None;
+    }
+
+    // Prefer a high-agreement prefix (>= 80%), falling back to >= 50%.
+    let enum_prefix = {
+        let p = majority_prefix(&all_enum_names, 4, 5);
+        if p.is_empty() {
+            majority_prefix(&all_enum_names, 1, 2)
+        } else {
+            p
+        }
+    };
+    let union_prefix = {
+        let p = majority_prefix(&all_union_names, 4, 5);
+        if p.is_empty() {
+            majority_prefix(&all_union_names, 1, 2)
+        } else {
+            p
+        }
+    };
+    let union_suffix = {
+        let s = majority_suffix(&all_union_names, 4, 5);
+        if s.is_empty() {
+            majority_suffix(&all_union_names, 1, 2)
+        } else {
+            s
+        }
+    };
+
+    let mut arm_by_key: HashMap<String, Vec<&str>> = HashMap::new();
+    for &arm in &all_union_names {
+        let mut core = if !union_prefix.is_empty() {
+            arm.strip_prefix(union_prefix).unwrap_or(arm)
+        } else {
+            arm
+        };
+        if !union_suffix.is_empty() {
+            core = core.strip_suffix(union_suffix).unwrap_or(core);
+        }
+        core = strip_hungarian_pointer_prefix(core);
+        let key = normalize_ident_key(core);
+        if !key.is_empty() {
+            arm_by_key.entry(key).or_default().push(arm);
+        }
+    }
+
+    let mut found: Option<&str> = None;
+    for ename in matching_enum_names {
+        let core = if !enum_prefix.is_empty() {
+            ename.strip_prefix(enum_prefix).unwrap_or(ename)
+        } else {
+            ename
+        };
+        let key = normalize_ident_key(core);
+        if let Some(arms) = arm_by_key.get(&key)
+            && arms.len() == 1
+        {
+            if let Some(prev) = found {
+                if prev != arms[0] {
+                    return None;
+                }
+            } else {
+                found = Some(arms[0]);
+            }
+        }
+    }
+    found.map(str::to_owned)
+}
+
+/// Computes brace-block scope stacks for every line of `lines`, plus the child
+/// block ID opened by a line ending with `{` (if any).
+fn compute_line_scopes(lines: &[SourceLine]) -> (Vec<Vec<usize>>, Vec<Option<usize>>) {
+    let mut scopes_out = Vec::with_capacity(lines.len());
+    let mut opens_out = Vec::with_capacity(lines.len());
+    let mut stack: Vec<usize> = vec![0];
+    let mut next_block_id: usize = 1;
+    for line in lines {
+        let text = line.text.as_str();
+        // Leading `}` closes the previous block before recording this line's scope.
+        let trimmed = text.trim_start();
+        if trimmed.starts_with('}') && stack.len() > 1 {
+            stack.pop();
+        }
+        scopes_out.push(stack.clone());
+        let mut opened = None;
+        let mut in_str = false;
+        let mut in_char = false;
+        let mut escape = false;
+        let bytes = text.as_bytes();
+        let mut i = if trimmed.starts_with('}') {
+            (text.len() - trimmed.len()) + 1
+        } else {
+            0
+        };
+        while i < bytes.len() {
+            let b = bytes[i];
+            if escape {
+                escape = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' && (in_str || in_char) {
+                escape = true;
+                i += 1;
+                continue;
+            }
+            if !in_char && b == b'"' {
+                in_str = !in_str;
+            } else if !in_str && b == b'\'' {
+                in_char = !in_char;
+            } else if !in_str && !in_char {
+                if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    break;
+                }
+                if b == b'{' {
+                    let id = next_block_id;
+                    next_block_id += 1;
+                    stack.push(id);
+                    opened = Some(id);
+                } else if b == b'}' && stack.len() > 1 {
+                    stack.pop();
+                }
+            }
+            i += 1;
+        }
+        opens_out.push(opened);
+    }
+    (scopes_out, opens_out)
+}
+
+/// Parses the first `*(uintN_t*)(ident [+ off])` inside a `switch (...)` line.
+fn parse_var_deref_in_expr(line: &str) -> Option<(String, u64, u64)> {
+    let pos = line.find("*(")?;
+    let (_, node) = Parser::new(line, pos).deref(0)?;
+    let Node::Deref { size, operand } = node else {
+        return None;
+    };
+    let (base, offset) = match operand.as_ref() {
+        Node::Offset(b, off) => (b.as_ref(), *off),
+        other => (other, 0),
+    };
+    let Node::Ident(ident) = base else {
+        return None;
+    };
+    Some((ident.clone(), u64::try_from(offset).ok()?, size))
+}
+
+/// Parses an equality guard `*(uintN_t*)(ident [+ off]) == CONST` inside an
+/// `if (...)` header line.
+fn parse_var_tag_eq_guard(line: &str) -> Option<(String, u64, u64, i64)> {
+    let pos = line.find("*(")?;
+    let (end, node) = Parser::new(line, pos).deref(0)?;
+    let rest = line.get(end..)?.trim_start();
+    let after_eq = rest.strip_prefix("==")?.trim_start();
+    let (val, len) = parse_c_int_literal(after_eq)?;
+    let tail = after_eq[len..].trim_start();
+    if !(tail.starts_with(')') || tail.starts_with("&&")) {
+        return None;
+    }
+    let Node::Deref { size, operand } = node else {
+        return None;
+    };
+    let (base, offset) = match operand.as_ref() {
+        Node::Offset(b, off) => (b.as_ref(), *off),
+        other => (other, 0),
+    };
+    let Node::Ident(ident) = base else {
+        return None;
+    };
+    Some((ident.clone(), u64::try_from(offset).ok()?, size, val))
 }
 
 #[cfg(test)]
@@ -20322,5 +23445,199 @@ mod tests {
         let (shown, summary) = shown_lines(&set, &lines, true);
         assert_eq!(shown[0], "void __stdcall add(int a, int b, int c) {");
         assert!(summary["partial"].is_null(), "{summary}");
+    }
+
+    #[test]
+    fn tagged_union_stack_slot_and_pointer_guards_resolve_arms_and_enums() {
+        const PKT_C: &str = r#"
+            enum ProtoNo {
+                PROTO_Login = 10,
+                PROTO_Chat = 20
+            };
+            struct LoginData {
+                uint32_t account_id;
+                uint16_t world_id;
+                uint8_t flags;
+                uint8_t count;
+                uint32_t tokens[4];
+            };
+            struct ChatData {
+                uint32_t channel;
+                char message[32];
+            };
+            union ProtoPayload {
+                struct LoginData protoLogin;
+                struct ChatData protoChat;
+            };
+            struct Packet {
+                enum ProtoNo protoNo;
+                uint32_t size;
+                union ProtoPayload payload;
+            };
+        "#;
+        let set = signature_set(PKT_C, "void handle_pkt(struct Packet *pkt)");
+        let lines = lexed_lines(&[
+            "void sub_1000(uint64_t rdi) {",
+            "    if (*(uint32_t*)rdi == 0xa) {",
+            "        *(uint32_t*)(rdi + 8) = 42;",
+            "        *(uint16_t*)(rdi + 0xc) = 7;",
+            "    }",
+            "    switch (*(uint32_t*)rdi) {",
+            "    case 0x14:",
+            "        *(uint32_t*)(rdi + 8) = 3;",
+            "        *(uint64_t*)(rdi + 0xc) = 0x4142;",
+            "        break;",
+            "    }",
+            "}",
+        ]);
+        let (shown, _) = shown_lines(&set, &lines, true);
+        assert_eq!(names(&shown[1]), "    if (pkt->protoNo == PROTO_Login) {");
+        assert_eq!(shown[2], "        pkt->payload.protoLogin.account_id = 42;");
+        assert_eq!(shown[3], "        pkt->payload.protoLogin.world_id = 7;");
+        assert_eq!(shown[7], "        pkt->payload.protoChat.channel = 3;");
+        assert_eq!(
+            shown[8],
+            "        *(uint64_t*)pkt->payload.protoChat.message = 0x4142;"
+        );
+
+        // Stack-slot tag write scheduled after payload field writes in the same block,
+        // plus address-of array member inside active union arm (`memcpy`).
+        let mut set2 = signature_set(PKT_C, "void build_pkt(uint64_t src)");
+        let mut sig_json = set2.get(store::SIGNATURE, "0x1000").unwrap().value.clone();
+        sig_json["slots"] = serde_json::json!([{
+            "offset": -64,
+            "name": "pkt",
+            "type": store::ty_to_json(&Ty::Named {
+                kind: DefKind::Struct,
+                name: "Packet".to_owned(),
+            }),
+            "base": "cfa"
+        }]);
+        set2.insert_for_tests(store::SIGNATURE, "0x1000", entry(sig_json));
+        let lines2 = lexed_lines(&[
+            "void sub_1000(uint64_t rdi) {",
+            "    if (rdi != 0) {",
+            "        *(uint32_t*)(rsp - 0x38) = 99;",
+            "        *(uint32_t*)(rsp - 0x40) = 0xa;",
+            "        memcpy(rsp - 0x30, rdi, 0x10);",
+            "    }",
+            "}",
+        ]);
+        let (shown2, _) = shown_lines(&set2, &lines2, true);
+        assert_eq!(shown2[2], "        pkt.payload.protoLogin.account_id = 99;");
+        assert_eq!(shown2[3], "        pkt.protoNo = PROTO_Login;");
+        assert_eq!(
+            shown2[4],
+            "        memcpy(pkt.payload.protoLogin.tokens, src, 0x10);"
+        );
+    }
+
+    #[test]
+    fn opd_vtable_folding_ro_floats_and_variadic_capping() {
+        // 1. Read-only float literal folding (big-endian IEEE-754 0.5f = 0x3f000000).
+        let ro = vec![(0x10000u64, 0.5f32.to_be_bytes().to_vec())];
+        assert_eq!(
+            replace_ro_float_literals("    v1 = *(float*)0x10000 * x;", &ro, true),
+            "    v1 = 0.5f * x;"
+        );
+
+        // 2. Bare vtable address naming.
+        let mut syms = HashMap::new();
+        syms.insert(0x19bc028u64, "&Demo::Camera::vftable".to_owned());
+        assert_eq!(
+            replace_bare_data_symbols("    *(uint32_t*)this = 0x19bc028;", &syms),
+            "    *(uint32_t*)this = &Demo::Camera::vftable;"
+        );
+
+        // 3. Printf specifier counting & variadic capping.
+        assert_eq!(
+            count_printf_specifiers("\"hello world\\n\" /* 0x100 */"),
+            Some(0)
+        );
+        assert_eq!(count_printf_specifiers("\"a=%u b=%% c=%*.*f\""), Some(4));
+
+        let set = AnnotationSet::default();
+        let resolvers = Resolvers::new(&set, &Abi::CELL_PPU_ILP32, Platform::Posix);
+        let sig = Signature {
+            ret: None,
+            params: vec![
+                (
+                    "file".to_owned(),
+                    Ty::Pointer {
+                        to: Box::new(Ty::Base {
+                            name: "char".to_owned(),
+                            size: 1,
+                            encoding: Encoding::Signed,
+                        }),
+                        size: 4,
+                        reference: false,
+                    },
+                ),
+                (
+                    "fmt".to_owned(),
+                    Ty::Pointer {
+                        to: Box::new(Ty::Base {
+                            name: "char".to_owned(),
+                            size: 1,
+                            encoding: Encoding::Signed,
+                        }),
+                        size: 4,
+                        reference: false,
+                    },
+                ),
+            ],
+            variadic: true,
+            calling_convention: None,
+        };
+        assert_eq!(
+            rewrite_call_args_with_sig(
+                "    Trace::Print(\"a.cpp\" /* 0x10 */, \"no specs\\n\" /* 0x20 */, v2) /* arguments inferred */;",
+                "Trace::Print",
+                &sig,
+                true,
+                &resolvers,
+            ),
+            "    Trace::Print(\"a.cpp\" /* 0x10 */, \"no specs\\n\" /* 0x20 */) /* arguments inferred */;"
+        );
+
+        // 4. Cell PPU `.opd` single-deref `->_vptr$[slot]` folding with vtable method lookup.
+        let mut vars = HashMap::new();
+        vars.insert(
+            "ppc_r3".to_owned(),
+            Var {
+                name: Some("this".to_owned()),
+                ty: Ty::Pointer {
+                    to: Box::new(Ty::Named {
+                        kind: DefKind::Struct,
+                        name: "Demo::Handler".to_owned(),
+                    }),
+                    size: 4,
+                    reference: false,
+                },
+                source: store::DEBUG_INFO.to_owned(),
+                key: "ppc_r3".to_owned(),
+                applied: true,
+            },
+        );
+        let mut vslots = HashMap::new();
+        vslots.insert(("Demo::Handler".to_owned(), 174 * 4), "OnReload".to_owned());
+        assert_eq!(
+            fold_cell_ppu_opd_calls(
+                "    ((uint64_t (*)())(uint64_t)*(uint32_t*)((uint64_t)this->_vptr$[174]))(this);",
+                &vars,
+                &vslots,
+                &resolvers,
+            ),
+            "    this->_vptr$->OnReload(this);"
+        );
+        assert_eq!(
+            fold_cell_ppu_opd_calls(
+                "    ((uint64_t (*)())(uint64_t)*(uint32_t*)((uint64_t)*(uint32_t*)((uint64_t)*(uint32_t*)this + 0x2b8)))(this);",
+                &vars,
+                &vslots,
+                &resolvers,
+            ),
+            "    this->_vptr$->OnReload(this);"
+        );
     }
 }

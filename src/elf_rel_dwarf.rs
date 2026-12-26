@@ -847,6 +847,7 @@ mod tests {
             ranges: get(".debug_ranges"),
             rnglists: get(".debug_rnglists"),
             types: get(".debug_types"),
+            line: get(".debug_line"),
             loc: get(".debug_loc"),
             loclists: get(".debug_loclists"),
             relocated: Some(&relocated),

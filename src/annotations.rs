@@ -115,6 +115,7 @@ fn verify_annotation_directory(path: &Path, held: &File) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "cli")]
 pub mod cli;
 pub mod present;
 pub mod tools;
@@ -298,6 +299,41 @@ fn entry_bytes(kind: &str, key: &str, value: &Value) -> usize {
 }
 
 impl AnnotationSet {
+    /// Builds an immutable in-memory [`AnnotationSet`] directly from
+    /// `(kind, key, value)` tuples (without touching disk or revision caps).
+    pub fn from_raw_entries(raw: impl IntoIterator<Item = (&'static str, String, Value)>) -> Self {
+        let mut entries: Entries = BTreeMap::new();
+        let mut count = 0usize;
+        for (kind, key, value) in raw {
+            let bucket = entries.entry(kind.to_owned()).or_default();
+            if bucket
+                .insert(
+                    key,
+                    Entry {
+                        value,
+                        by: Source::Agent,
+                        author: None,
+                        time_ms: 0,
+                        revision: 1,
+                    },
+                )
+                .is_none()
+            {
+                count += 1;
+            }
+        }
+        Self {
+            revision: 1,
+            entries,
+            count,
+            bytes: 0,
+            left_out: 0,
+            derived: OnceLock::new(),
+            memo: Memo::default(),
+            recent: Recent::default(),
+        }
+    }
+
     /// The change counter: 0 for a binary without annotations. Every
     /// applied batch adds one.
     pub fn revision(&self) -> u64 {
