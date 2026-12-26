@@ -689,6 +689,21 @@ pub trait CalleeSource {
             .is_some_and(|reads| reads.passes())
     }
 
+    /// Exact bitmask of GPR argument slots (`argument_registers(convention)`)
+    /// read by `callee`, when known from debug info or interprocedural summary.
+    /// Allows positional-slot ABIs (such as PowerPC64 / Cell PPU) to skip GPR
+    /// slots consumed by floating-point or vector parameters.
+    fn parameter_gpr_mask(&self, _callee: &Callee<'_>) -> Option<u16> {
+        None
+    }
+
+    /// Whether `callee`'s return-void fact is explicitly known (either `Some(true)`
+    /// for void or `Some(false)` for non-void), distinguishing known non-void
+    /// functions from unknown functions in stripped/DWARF summaries.
+    fn known_returns_void(&self, _callee: &Callee<'_>) -> Option<bool> {
+        None
+    }
+
     /// The XMM registers the x64 PE unwind codes of the function at
     /// `entry` save (`UWOP_SAVE_XMM128`, `UWOP_SAVE_XMM128_FAR`), bit `i`
     /// for XMM `i`, when an exception directory entry starts there; `None`
@@ -1010,6 +1025,26 @@ pub trait CalleeSource {
         None
     }
 
+    /// Out-of-line PowerPC / Cell PPU callee-save prologue millicode at `address`.
+    fn power_save_millicode(&self, _address: u64) -> Option<crate::power_ir::PowerSaveMillicode> {
+        None
+    }
+
+    /// Fixed PowerPC64 / Cell PPU TOC pointer (`r2`), when known from the image.
+    fn power_toc(&self) -> Option<u64> {
+        None
+    }
+
+    /// Big-endian 32-bit constant from a static PowerPC `.got`/`.toc` slot.
+    fn power_toc_slot_u32(&self, _address: u64) -> Option<u32> {
+        None
+    }
+
+    /// Big-endian 64-bit constant from a static PowerPC `.got`/`.toc` slot.
+    fn power_toc_slot_u64(&self, _address: u64) -> Option<u64> {
+        None
+    }
+
     /// Semantic row 98 only (`itanium_names`). `shown` is the name this
     /// source printed for `which` and it is still a mangled Itanium name:
     /// the answer is the decoded spelling of the table's own name
@@ -1163,23 +1198,25 @@ pub fn convention_for_image(format: &str, architecture: &str) -> Option<CallConv
             Some(CallConvention::Aapcs64)
         }
         ("elf", crate::riscv::RV64_ARCHITECTURE) => Some(CallConvention::RiscvLp64),
-        ("elf", architecture) => crate::power::Variant::for_architecture(architecture)
-            .map(crate::power_ir::convention)
-            .or_else(|| {
-                crate::sparc::Variant::for_architecture(architecture)
-                    .map(crate::sparc_ir::convention)
-            })
-            .or_else(|| {
-                (architecture == crate::avr::ARCHITECTURE).then_some(CallConvention::AvrGcc)
-            })
-            .or_else(|| {
-                crate::xtensa::is_xtensa(architecture)
-                    .then(|| crate::xtensa_ir::convention(architecture))
-            })
-            .or_else(|| {
-                crate::mips64::Variant::for_architecture(architecture)
-                    .map(crate::mips64_ir::convention)
-            }),
+        ("elf" | "raw_region", architecture) => {
+            crate::power::Variant::for_architecture(architecture)
+                .map(crate::power_ir::convention)
+                .or_else(|| {
+                    crate::sparc::Variant::for_architecture(architecture)
+                        .map(crate::sparc_ir::convention)
+                })
+                .or_else(|| {
+                    (architecture == crate::avr::ARCHITECTURE).then_some(CallConvention::AvrGcc)
+                })
+                .or_else(|| {
+                    crate::xtensa::is_xtensa(architecture)
+                        .then(|| crate::xtensa_ir::convention(architecture))
+                })
+                .or_else(|| {
+                    crate::mips64::Variant::for_architecture(architecture)
+                        .map(crate::mips64_ir::convention)
+                })
+        }
         ("raw_firmware", architecture)
             if crate::m68k::Abi::for_architecture(architecture) == Some(crate::m68k::Abi::Gcc) =>
         {
@@ -1969,6 +2006,7 @@ pub fn argument_registers(convention: CallConvention) -> &'static [&'static str]
         CallConvention::RiscvLp64 => super::abi::RISCV_LP64D.int_args,
         CallConvention::Ppc64ElfV2 => super::abi::PPC64_ELFV2.int_args,
         CallConvention::Ppc64ElfV1 => super::abi::PPC64_ELFV1.int_args,
+        CallConvention::CellPpuIlp32 => super::abi::CELL_PPU_ILP32.int_args,
         CallConvention::Ppc32Sysv => super::abi::PPC32_SYSV.int_args,
         CallConvention::Sparc32 => super::abi::SPARC32.int_args,
         CallConvention::Sparc64 => super::abi::SPARC64.int_args,
@@ -2023,7 +2061,9 @@ pub fn stack_pointer(convention: CallConvention) -> Option<&'static str> {
         CallConvention::Aapcs64 | CallConvention::GoInternalArm64 => Some("sp"),
         CallConvention::MipsO32 => Some(MIPS_O32.stack_pointer),
         CallConvention::RiscvLp64 => Some("sp"),
-        CallConvention::Ppc64ElfV2 | CallConvention::Ppc64ElfV1 => Some("ppc_r1"),
+        CallConvention::Ppc64ElfV2 | CallConvention::Ppc64ElfV1 | CallConvention::CellPpuIlp32 => {
+            Some("ppc_r1")
+        }
         CallConvention::Ppc32Sysv => Some("ppc32_r1"),
         CallConvention::Sparc32 => Some(super::abi::SPARC32.stack_pointer),
         CallConvention::Sparc64 => Some(super::abi::SPARC64.stack_pointer),
@@ -2054,6 +2094,7 @@ pub fn outgoing_stack_base(convention: CallConvention) -> Option<i64> {
         CallConvention::MipsO32 => Some(i64::from(MIPS_O32.shadow)),
         CallConvention::Ppc64ElfV2
         | CallConvention::Ppc64ElfV1
+        | CallConvention::CellPpuIlp32
         | CallConvention::Ppc32Sysv
         | CallConvention::Sparc32
         | CallConvention::Sparc64 => Some(power_stack_base(convention)),
@@ -2096,6 +2137,7 @@ pub fn incoming_stack_base(convention: CallConvention) -> Option<i64> {
         CallConvention::MipsO32 => Some(i64::from(MIPS_O32.shadow)),
         CallConvention::Ppc64ElfV2
         | CallConvention::Ppc64ElfV1
+        | CallConvention::CellPpuIlp32
         | CallConvention::Ppc32Sysv
         | CallConvention::Sparc32
         | CallConvention::Sparc64 => Some(power_stack_base(convention)),
@@ -2132,6 +2174,7 @@ fn power_stack_base(convention: CallConvention) -> i64 {
     let model = match convention {
         CallConvention::Ppc64ElfV2 => &super::abi::PPC64_ELFV2,
         CallConvention::Ppc64ElfV1 => &super::abi::PPC64_ELFV1,
+        CallConvention::CellPpuIlp32 => &super::abi::CELL_PPU_ILP32,
         // SPARC: the register save area and the argument home slots.
         CallConvention::Sparc32 => &super::abi::SPARC32,
         CallConvention::Sparc64 => &super::abi::SPARC64,
@@ -4959,6 +5002,7 @@ fn reads_are_asked(convention: CallConvention) -> bool {
             | CallConvention::RiscvLp64
             | CallConvention::Ppc64ElfV2
             | CallConvention::Ppc64ElfV1
+            | CallConvention::CellPpuIlp32
             | CallConvention::Ppc32Sysv
             | CallConvention::Sparc32
             | CallConvention::Sparc64
@@ -5479,7 +5523,7 @@ fn arguments(
         _ => None,
     };
     let BehindGuard {
-        state,
+        mut state,
         read_to,
         open_to,
         doubtful,
@@ -5490,7 +5534,77 @@ fn arguments(
             ..BehindGuard::default()
         },
     };
+    // On an indirect call with no prototype, scratch registers holding the
+    // call target address (or the vtable / descriptor pointer loaded solely to
+    // compute that target) are not call arguments. Truncate contiguous
+    // heuristic register arguments before the first target-chain slot.
+    if prototype.is_none()
+        && let Target::Indirect { value: target_val } = site.target
+    {
+        let mut chain: smallvec::SmallVec<[ValueId; 16]> = smallvec::SmallVec::new();
+        let mut work: smallvec::SmallVec<[(ValueId, u8); 16]> =
+            smallvec::smallvec![(target_val, 0u8)];
+        while let Some((vid, depth)) = work.pop() {
+            if chain.contains(&vid) || depth > 5 || chain.len() >= 16 {
+                continue;
+            }
+            chain.push(vid);
+            match &function.value(vid).op {
+                Op::Load { addr, .. } => work.push((*addr, depth + 1)),
+                Op::Bin(
+                    BinaryOp::Add | BinaryOp::Subtract | BinaryOp::And | BinaryOp::Or,
+                    a,
+                    b,
+                ) => {
+                    if !matches!(function.value(*a).op, Op::Const(_)) {
+                        work.push((*a, depth + 1));
+                    }
+                    if !matches!(function.value(*b).op, Op::Const(_)) {
+                        work.push((*b, depth + 1));
+                    }
+                }
+                Op::Ext { v, .. } | Op::Extract { v, .. } => {
+                    work.push((*v, depth + 1));
+                }
+                Op::Intrinsic { name, args }
+                    if matches!(
+                        function.intrinsics.get(*name as usize),
+                        Some(super::hir::IntrinsicDef::Value {
+                            op: super::hir::ValueOp::ByteSwap { .. },
+                        })
+                    ) =>
+                {
+                    if let Some(&inner) = args.first() {
+                        work.push((inner, depth + 1));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut indirect_target_cap = state.len();
+        // Only treat intermediate values as target-only if they are NOT `this`
+        // (slot 0) or a `LiveIn` parameter; slot 0 is commonly both `this` and
+        // the base from which the vtable pointer is loaded.
+        for (idx, entry) in state.iter().enumerate().skip(1) {
+            if let Some((arg, Held::Set)) = entry
+                && chain.contains(&arg.value)
+                && !matches!(function.value(arg.value).op, Op::LiveIn(_))
+            {
+                indirect_target_cap = idx;
+                break;
+            }
+        }
+        for slot in &mut state[indirect_target_cap..] {
+            *slot = None;
+        }
+    }
     let floats = float_arguments(function, site, convention, &state);
+    let gpr_mask = match site.target {
+        Target::Direct { address } if prototype.is_some_and(|p| !p.variadic) => {
+            callees.parameter_gpr_mask(&Callee::Address(address))
+        }
+        _ => None,
+    };
     let pointer = pointer_position(function, site, convention);
     // Up to where the registers the function set may be arguments.
     let mut set_to = 0;
@@ -5836,6 +5950,12 @@ fn arguments(
         stack.incomplete |= at.is_some() || no_code;
     };
     for (index, arg) in state.iter().take(count).enumerate() {
+        if let Some(mask) = gpr_mask
+            && index < 16
+            && (mask & (1u16 << index)) == 0
+        {
+            continue;
+        }
         // The position's XMM register holds the argument.
         if let Some((float, value, lane, uncertain)) = floats.get(index).copied().flatten() {
             let ArgLoc::Register(var) = float.loc;
@@ -6887,6 +7007,81 @@ fn sysv_float_arguments(
 }
 
 /// The System V AMD64 vector argument registers.
+fn ppc64_float_arguments(
+    function: &Function,
+    site: &CallSite,
+    callees: &dyn CalleeSource,
+    prototype: Option<Prototype>,
+    args: &mut Vec<RecoveredArg>,
+) {
+    let Some(convention) = site.convention else {
+        return;
+    };
+    if !matches!(
+        convention,
+        CallConvention::Ppc64ElfV1 | CallConvention::Ppc64ElfV2 | CallConvention::CellPpuIlp32
+    ) {
+        return;
+    }
+    let known_mask = match site.target {
+        Target::Direct { address } => callees.float_argument_reads(address, convention),
+        _ => None,
+    };
+    let listed: Vec<Option<&Arg>> = super::ssa_build::PPC64_FLOAT_ARGUMENTS
+        .iter()
+        .map(|root| {
+            let var = register(function, root)?;
+            site.args
+                .iter()
+                .find(|arg| arg.loc == ArgLoc::Register(var))
+        })
+        .collect();
+    if let Some(mask) = known_mask {
+        if mask == 0 && prototype.is_some_and(|p| !p.variadic) {
+            return;
+        }
+        for (index, entry) in listed.iter().enumerate() {
+            if mask & (1u8 << index) == 0 {
+                continue;
+            }
+            let Some(arg) = entry else { continue };
+            let ArgLoc::Register(var) = arg.loc;
+            args.push(RecoveredArg {
+                place: ArgPlace::Register(var),
+                value: arg.value,
+                confidence: if prototype.is_some() {
+                    Confidence::High
+                } else {
+                    Confidence::Medium
+                },
+                float: Some(FloatLane::Double),
+                unknown: false,
+            });
+        }
+        return;
+    }
+    // Heuristic fallback when no callee float summary exists: emit any
+    // contiguous `ppc_f1..ppc_f8` explicitly set by the caller before the call.
+    let last_set = listed
+        .iter()
+        .rposition(|entry| entry.is_some_and(|arg| held(function, arg) == Held::Set));
+    let Some(last) = last_set else { return };
+    for entry in listed.iter().take(last + 1) {
+        let Some(arg) = entry else { break };
+        if held(function, arg) == Held::Unknown {
+            break;
+        }
+        let ArgLoc::Register(var) = arg.loc;
+        args.push(RecoveredArg {
+            place: ArgPlace::Register(var),
+            value: arg.value,
+            confidence: Confidence::Medium,
+            float: Some(FloatLane::Double),
+            unknown: false,
+        });
+    }
+}
+
 pub(crate) const SYSV_VECTOR_ARGUMENTS: [&str; 8] = [
     "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
 ];
@@ -7408,6 +7603,7 @@ fn describe(
                 &mut arity,
                 &mut unplaced_sysv_slots,
             );
+            ppc64_float_arguments(function, site, callees, prototype, &mut args);
         }
         (args, arity)
     };
@@ -7630,9 +7826,29 @@ fn describe(
             || (!tail && unplaced_sysv_slots != 0)
             || i386::incomplete(site.convention, args.len())
             || match arity {
-                Source::Prototype => {
-                    counted.is_some_and(|prototype| args.len() < usize::from(prototype.parameters))
-                }
+                Source::Prototype => counted.is_some_and(|prototype| {
+                    if prototype.row == STRIPPED_SUMMARY_ROW {
+                        return false;
+                    }
+                    let expected = match site.target {
+                        Target::Direct { address } if !prototype.variadic => {
+                            if let Some(mask) =
+                                callees.parameter_gpr_mask(&Callee::Address(address))
+                                && usize::from(prototype.parameters) <= 8
+                            {
+                                let fcount = site
+                                    .convention
+                                    .and_then(|c| callees.float_argument_reads(address, c))
+                                    .map_or(0, |m| m.count_ones() as usize);
+                                (mask.count_ones() as usize) + fcount
+                            } else {
+                                usize::from(prototype.parameters)
+                            }
+                        }
+                        _ => usize::from(prototype.parameters),
+                    };
+                    args.len() < expected
+                }),
                 Source::Summary if contract_arg.is_some() || objc_arc.is_some() => args.is_empty(),
                 _ => false,
             });
@@ -8196,6 +8412,11 @@ pub(crate) fn printf_string_arguments(name: &str, text: &str) -> Option<Vec<bool
 /// The reserved prototype row of a declaration from
 /// `library_types::declared`, below the entry rows.
 pub(crate) const DECLARED_ROW: u32 = u32::MAX - 6;
+
+/// Reserved prototype row for debug-info (DWARF/PDB) callee arities.
+pub(crate) const DWARF_PROTO_ROW: u32 = u32::MAX - 7;
+/// Reserved prototype row for heuristic stripped interprocedural summaries.
+pub(crate) const STRIPPED_SUMMARY_ROW: u32 = u32::MAX - 8;
 
 /// The documented declaration of the system library function a call goes
 /// to, when the prototype database has none: the callee must be an import

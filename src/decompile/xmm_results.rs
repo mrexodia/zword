@@ -122,6 +122,10 @@ pub(crate) enum FloatConvention {
     /// register. Only the parameter list and the returns read it; this
     /// pass itself runs under rows 74 and 83 only.
     Aapcs32Vfp,
+    /// PowerPC64 ELFv1/ELFv2 and Cell PPU ILP32: `ppc_f1` returns; `ppc_f1` to
+    /// `ppc_f8` (first 8 of `f1..f13`) hold floating-point arguments while
+    /// advancing the positional GPR parameter slot counter.
+    Ppc64,
 }
 
 impl FloatConvention {
@@ -135,6 +139,9 @@ impl FloatConvention {
             CallConvention::GoInternalAmd64 => Some(Self::GoInternalAmd64),
             CallConvention::GoInternalArm64 => Some(Self::GoInternalArm64),
             CallConvention::Aapcs32Vfp => Some(Self::Aapcs32Vfp),
+            CallConvention::Ppc64ElfV1
+            | CallConvention::Ppc64ElfV2
+            | CallConvention::CellPpuIlp32 => Some(Self::Ppc64),
             _ => None,
         }
     }
@@ -152,6 +159,9 @@ impl FloatConvention {
             Self::Aapcs32Vfp => &[
                 "arm_d0", "arm_d1", "arm_d2", "arm_d3", "arm_d4", "arm_d5", "arm_d6", "arm_d7",
             ],
+            Self::Ppc64 => &[
+                "ppc_f1", "ppc_f2", "ppc_f3", "ppc_f4", "ppc_f5", "ppc_f6", "ppc_f7", "ppc_f8",
+            ],
         }
     }
 
@@ -161,6 +171,7 @@ impl FloatConvention {
             Self::MicrosoftX64 | Self::SysVAmd64 | Self::GoInternalAmd64 => "xmm0",
             Self::Aapcs64 | Self::GoInternalArm64 => "v0",
             Self::Aapcs32Vfp => "arm_d0",
+            Self::Ppc64 => "ppc_f1",
         }
     }
 
@@ -171,6 +182,7 @@ impl FloatConvention {
             Self::MicrosoftX64 | Self::SysVAmd64 | Self::GoInternalAmd64 => "rax",
             Self::Aapcs64 | Self::GoInternalArm64 => "x0",
             Self::Aapcs32Vfp => "arm_r0",
+            Self::Ppc64 => "ppc_r3",
         }
     }
 
@@ -1909,18 +1921,28 @@ pub(crate) fn hidden_beside(
     beside: &mut Vec<u64>,
 ) -> Vec<Hidden> {
     let arguments = convention.arguments();
-    let index: BTreeMap<u64, usize> = ir
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(position, block)| (block.start, position))
-        .collect();
+    let sorted = ir.blocks.is_sorted_by_key(|b| b.start);
+    let fallback_index: Option<BTreeMap<u64, usize>> = (!sorted).then(|| {
+        ir.blocks
+            .iter()
+            .enumerate()
+            .map(|(position, block)| (block.start, position))
+            .collect()
+    });
+    let block_index = |addr: u64| -> Option<usize> {
+        if let Some(map) = &fallback_index {
+            map.get(&addr).copied()
+        } else {
+            let pos = ir.blocks.partition_point(|b| b.start < addr);
+            (pos < ir.blocks.len() && ir.blocks[pos].start == addr).then_some(pos)
+        }
+    };
     let exit_code = |block: &crate::ir::IrBlock| {
         let Some(last) = block.instructions.last() else {
             return Exit::Other;
         };
         let leaves = |target: &ControlTarget| match target {
-            ControlTarget::Direct { address } => !index.contains_key(address),
+            ControlTarget::Direct { address } => block_index(*address).is_none(),
             _ => block.successors.is_empty(),
         };
         if last.effects.iter().any(|effect| {
@@ -2057,7 +2079,7 @@ pub(crate) fn hidden_beside(
             block
                 .successors
                 .iter()
-                .filter_map(|start| index.get(start).copied())
+                .filter_map(|start| block_index(*start))
                 .collect()
         })
         .collect();

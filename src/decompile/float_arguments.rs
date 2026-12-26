@@ -83,6 +83,9 @@ impl FloatArguments {
             CallConvention::Ppc32Sysv => (super::abi::PPC32_SYSV.fp_args, 64, Order::Class),
             CallConvention::Ppc64ElfV1 => (super::abi::PPC64_ELFV1.fp_args, 64, Order::Shadowed),
             CallConvention::Ppc64ElfV2 => (super::abi::PPC64_ELFV2.fp_args, 64, Order::Shadowed),
+            CallConvention::CellPpuIlp32 => {
+                (super::abi::CELL_PPU_ILP32.fp_args, 64, Order::Shadowed)
+            }
             CallConvention::MipsN32
             | CallConvention::MipsN32Be
             | CallConvention::MipsN64

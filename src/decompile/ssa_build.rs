@@ -329,19 +329,23 @@ static NO_FLOAT_SITES: FloatSites = FloatSites::NONE;
 /// XMM0 to XMM3, the floating-point argument registers of the Microsoft
 /// x64 convention, by argument position.
 pub(crate) const MICROSOFT_X64_FLOAT_ARGUMENTS: [&str; 4] = ["xmm0", "xmm1", "xmm2", "xmm3"];
+pub(crate) const PPC64_FLOAT_ARGUMENTS: [&str; 8] = [
+    "ppc_f1", "ppc_f2", "ppc_f3", "ppc_f4", "ppc_f5", "ppc_f6", "ppc_f7", "ppc_f8",
+];
 
-/// The XMM argument registers a call under `convention` may list
-/// (`FloatSites`): Microsoft x64's by position (semantic row 74), and
-/// System V AMD64's by class, which only the floats-and-saves layer's sites
-/// name at a call (`calls::sysv_float_arguments`); and those of AAPCS64,
-/// Go on arm64 and the hard-float AAPCS32, which only `FloatSites::needed`
-/// names.
+/// The floating-point argument registers a call under `convention` may list
+/// (`FloatSites`): Microsoft x64's by position (semantic row 74), System V
+/// AMD64's by class (`calls::sysv_float_arguments`), AAPCS64 / Go on arm64 /
+/// hard-float AAPCS32, and PowerPC64/Cell PPU's `ppc_f1..ppc_f8`.
 pub(crate) fn float_argument_registers(
     convention: CallConvention,
 ) -> Option<&'static [&'static str]> {
     match convention {
         CallConvention::MicrosoftX64 => Some(&MICROSOFT_X64_FLOAT_ARGUMENTS),
         CallConvention::SysvAmd64 => Some(&super::calls::SYSV_VECTOR_ARGUMENTS),
+        CallConvention::Ppc64ElfV1 | CallConvention::Ppc64ElfV2 | CallConvention::CellPpuIlp32 => {
+            Some(&PPC64_FLOAT_ARGUMENTS)
+        }
         // `FloatSites` has a bit for each of the first eight.
         _ => super::arm_vectors::registers(convention).map(|names| &names[..8]),
     }
@@ -3013,8 +3017,137 @@ impl<S: Sink> Lower<'_, S> {
                 operands,
                 destination.as_ref(),
             ),
+            Effect::PowerFloat {
+                op,
+                single,
+                operands,
+                destination,
+                cr_field,
+            } if !(destination.is_some() && cr_field.is_some()) => {
+                self.power_float(*op, *single, operands, destination.as_ref(), *cr_field)
+            }
+            Effect::PowerVector {
+                operands,
+                destination,
+                writes_memory,
+                cr6,
+                ..
+            } if !*cr6 => self.power_vector(effect, operands, destination.as_ref(), *writes_memory),
             _ => self.intrinsic_effect(effect),
         }
+    }
+
+    /// Lower a PowerPC scalar floating-point operation with every operand
+    /// evaluated as a real SSA value in instruction order (preserving memory
+    /// addresses, offsets, and repeated operands). Comparisons emit
+    /// `Op::FloatCmp` into the target CR field bits.
+    fn power_float(
+        &mut self,
+        op: crate::ir::PowerFloatOp,
+        single: bool,
+        operands: &[Value],
+        destination: Option<&RegisterSlice>,
+        cr_field: Option<u8>,
+    ) -> Result<(), Stop> {
+        let mut args = Vec::with_capacity(operands.len());
+        for operand in operands {
+            args.push(self.value(operand, 0)?);
+        }
+        if let Some(slice) = destination {
+            let result = self.value_op(
+                ValueOp::PowerFloat { op, single },
+                &args,
+                u16::from(slice.bits),
+            )?;
+            return self.write_slice(slice, result, false);
+        }
+        if let Some(field) = cr_field {
+            let compare = self.value_op(ValueOp::PowerFloat { op, single }, &args, 32)?;
+            let base = usize::from((field & 7) * 4);
+            let preds = [
+                super::hir::FloatPred::Olt,
+                super::hir::FloatPred::Ogt,
+                super::hir::FloatPred::Oeq,
+                super::hir::FloatPred::Uno,
+            ];
+            for (bit, pred) in preds.into_iter().enumerate() {
+                let cmp = self.sink.emit(
+                    Op::FloatCmp {
+                        pred,
+                        compare: compare.id,
+                    },
+                    1,
+                    Class::Int,
+                    Basis::Derived,
+                )?;
+                let var = self.sink.register(crate::power_ir::CR_BITS[base + bit])?;
+                self.sink.write(var, cmp)?;
+            }
+            return Ok(());
+        }
+        // Status-only FPSCR writes (e.g. `mtfsf`/`mtfsb0`): nothing tracked.
+        Ok(())
+    }
+
+    /// Lower a PowerPC vector / Cell PPU intrinsic with every operand
+    /// evaluated as a real SSA value in exact instruction order, keeping
+    /// effective addresses and repeated operands intact.
+    fn power_vector(
+        &mut self,
+        effect: &Effect,
+        operands: &[Value],
+        destination: Option<&RegisterSlice>,
+        writes_memory: bool,
+    ) -> Result<(), Stop> {
+        let mut args = Vec::with_capacity(operands.len() + usize::from(writes_memory));
+        for operand in operands {
+            args.push(self.value(operand, 0)?.id);
+        }
+        let mut writes = Vec::new();
+        if let Some(slice) = destination {
+            writes.push(Variable::Register {
+                root: slice.root.as_str().to_owned(),
+            });
+        }
+        if writes_memory {
+            let (_, mem) = self.memory()?;
+            args.push(mem.id);
+            writes.push(Variable::Memory);
+        }
+        let mut write_vars = Vec::with_capacity(writes.len());
+        for variable in &writes {
+            write_vars.push(self.sink.var(variable)?);
+        }
+        let name = self.sink.intrinsic(|| IntrinsicDef::Effect {
+            effect: Box::new(effect.clone()),
+            reads: Vec::new(),
+            writes: write_vars.clone(),
+            side_effect: writes_memory,
+        });
+        self.sink.note_intrinsic_effect();
+        let tuple = self.sink.emit(
+            Op::Intrinsic {
+                name,
+                args: args.into_boxed_slice(),
+            },
+            0,
+            Class::Tuple,
+            Basis::Derived,
+        )?;
+        for (index, (var, variable)) in write_vars.into_iter().zip(&writes).enumerate() {
+            let (bits, class) = var_type(variable);
+            let result = self.sink.emit(
+                Op::Result {
+                    of: tuple.id,
+                    index: index as u8,
+                },
+                bits,
+                class,
+                Basis::Derived,
+            )?;
+            self.sink.write(var, result)?;
+        }
+        Ok(())
     }
 
     /// A VFP operation (`Effect::Arm32Float`) as two pure values of its
@@ -3620,6 +3753,43 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
         // writes the root of its destination (keeping the other word of an
         // S register, so reading it too) or FPSCR.NZCV, then adds to the
         // cumulative flags. `TransferFlags` copies FPSCR.NZCV to APSR.
+        Effect::PowerFloat {
+            operands,
+            destination,
+            cr_field,
+            ..
+        } => {
+            value_reads(operands, &mut reads)?;
+            if let Some(slice) = destination {
+                writes.push(register(&slice.root));
+            }
+            if let Some(field) = cr_field {
+                let base = usize::from((*field & 7) * 4);
+                for bit in 0..4 {
+                    writes.push(register(crate::power_ir::CR_BITS[base + bit]));
+                }
+            }
+        }
+        Effect::PowerVector {
+            operands,
+            destination,
+            writes_memory,
+            cr6,
+            ..
+        } => {
+            value_reads(operands, &mut reads)?;
+            if let Some(slice) = destination {
+                writes.push(register(&slice.root));
+            }
+            if *writes_memory {
+                writes.push(Variable::Memory);
+            }
+            if *cr6 {
+                for bit in 0..4 {
+                    writes.push(register(crate::power_ir::CR_BITS[24 + bit]));
+                }
+            }
+        }
         Effect::Arm32Float {
             op,
             bits,
@@ -5384,6 +5554,13 @@ impl<'a> Builder<'a> {
                 {
                     result.push((RetLoc::Vector(var), var));
                 }
+                // PowerPC64 / Cell PPU returns scalar floats and doubles in `ppc_f1`.
+                if kind == ReturnKind::Register
+                    && let Some(var) = lookup("ppc_f1")
+                    && !result.iter().any(|(_, seen)| *seen == var)
+                {
+                    result.push((RetLoc::Vector(var), var));
+                }
                 if let Some(var) = memory {
                     result.push((RetLoc::Memory(var), var));
                 }
@@ -6277,14 +6454,40 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// Whether `(var, cause)` is a pending secondary call-result register
+    /// (such as `ppc_f1`, `xmm0`, `v0`, `ppc_r4`) that
+    /// `call_results::name_extra_results` will promote into `Op::CallResult`.
+    fn is_pending_call_result(
+        &self,
+        var: VarId,
+        cause: InsnIx,
+        call_convs: &IdMap<InsnIx, CallConvention>,
+    ) -> bool {
+        let Some(&convention) = call_convs.get(&cause) else {
+            return false;
+        };
+        let Variable::Register { root } = &self.var_list()[usize::from(var)].variable else {
+            return false;
+        };
+        super::call_results::extra_result_registers(convention).contains(&root.as_str())
+    }
+
     /// Whether a phi input is an unknown: uncreated, created, or a phi
     /// already found to merge only unknowns.
-    fn input_is_unknown(&self, reach: Reach, merged: &[bool]) -> bool {
+    fn input_is_unknown(
+        &self,
+        reach: Reach,
+        merged: &[bool],
+        call_convs: &IdMap<InsnIx, CallConvention>,
+    ) -> bool {
         match reach {
-            Reach::Lazy { .. } | Reach::Dropped(_) => true,
+            Reach::Lazy { cause, var } => !self.is_pending_call_result(var, cause, call_convs),
+            Reach::Dropped(_) => true,
             Reach::Value(id) => match &self.function.values[id as usize].op {
-                Op::Unknown { .. } => true,
-                Op::Phi { .. } => merged[id as usize],
+                Op::Unknown { var, cause } => {
+                    !self.is_pending_call_result(*var, *cause, call_convs)
+                }
+                Op::Phi { .. } => merged.get(id as usize).copied().unwrap_or(false),
                 _ => false,
             },
         }
@@ -6300,6 +6503,23 @@ impl<'a> Builder<'a> {
             .iter()
             .flat_map(|block| block.phis.iter().copied())
             .collect();
+        // Index call instructions by `InsnIx` so phis carrying pending extra
+        // call-result registers (directly or copied via e.g. `fmr f31, f1`)
+        // stay intact until `call_results::name_extra_results` promotes them.
+        let mut call_convs: IdMap<InsnIx, CallConvention> = IdMap::default();
+        if self.options.call_results {
+            for block in &self.function.blocks {
+                for &id in &block.body {
+                    let value = &self.function.values[id as usize];
+                    if let Op::Call(site) = &value.op
+                        && let Some(convention) = site.convention
+                        && let [insn] = self.function.origins.members(value.origin)
+                    {
+                        call_convs.insert(*insn, convention);
+                    }
+                }
+            }
+        }
         // Greatest fixed point: assume every phi merges only unknowns and
         // withdraw the assumption wherever another value flows in.
         let mut merged = vec![false; self.function.values.len()];
@@ -6325,7 +6545,7 @@ impl<'a> Builder<'a> {
                 self.budget.spend(work)?;
                 if inputs
                     .iter()
-                    .any(|&(_, reach)| !self.input_is_unknown(reach, &merged))
+                    .any(|&(_, reach)| !self.input_is_unknown(reach, &merged, &call_convs))
                 {
                     merged[phi as usize] = false;
                     changed = true;
@@ -6934,7 +7154,9 @@ pub fn integer_return_register(convention: CallConvention) -> Option<&'static st
         CallConvention::Aapcs64 | CallConvention::GoInternalArm64 => Some("x0"),
         CallConvention::MipsO32 => Some("mips_r2"),
         CallConvention::RiscvLp64 => Some("a0"),
-        CallConvention::Ppc64ElfV2 | CallConvention::Ppc64ElfV1 => Some("ppc_r3"),
+        CallConvention::Ppc64ElfV2 | CallConvention::Ppc64ElfV1 | CallConvention::CellPpuIlp32 => {
+            Some("ppc_r3")
+        }
         CallConvention::Ppc32Sysv => Some("ppc32_r3"),
         CallConvention::Sparc32 => Some("sparc32_o0"),
         CallConvention::Sparc64 => Some("sparc_o0"),
@@ -7134,10 +7356,25 @@ impl Sink for Builder<'_> {
             ),
             _ => (0, 0),
         };
+        let is_ppc64_float = matches!(
+            convention,
+            CallConvention::CellPpuIlp32 | CallConvention::Ppc64ElfV1 | CallConvention::Ppc64ElfV2
+        );
+        let ppc_float_mask: u8 = if is_ppc64_float {
+            let mut m = float_arguments;
+            for (index, root) in float_registers.iter().enumerate() {
+                if self.vars.registers.contains_key(*root) {
+                    m |= 1u8 << index;
+                }
+            }
+            m
+        } else {
+            float_arguments
+        };
         let float = float_registers
             .iter()
             .enumerate()
-            .filter(|(index, _)| float_arguments & (1 << index) != 0)
+            .filter(|(index, _)| ppc_float_mask & (1 << index) != 0)
             .map(|(_, root)| root);
         let through = self
             .float_sites

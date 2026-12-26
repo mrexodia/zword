@@ -45,7 +45,7 @@ use super::hir::{
     BlockId, Class, Function, IntrinsicDef, IntrinsicId, Op, RetLoc, Target, Terminator, ValueId,
     ValueOp, VarId,
 };
-use super::id_hash::{IdMap, InputMap};
+use super::id_hash::IdMap;
 use super::limits::{Budget, LimitHit, Stage};
 use super::liveness::{self, BitMatrix, SparseRows};
 use super::origin::InsnIx;
@@ -590,7 +590,8 @@ fn returned_under(
         RetLoc::Vector(var)
             if (function.var_is(var, "xmm0")
                 || function.var_is(var, "v0")
-                || function.var_is(var, "arm_d0"))
+                || function.var_is(var, "arm_d0")
+                || function.var_is(var, "ppc_f1"))
                 && (function.result_in_d0.is_some() || returned_value(function, var, value)) =>
         {
             // The lane itself where the register holds it zero-extended;
@@ -995,6 +996,9 @@ fn vector_lane(
 ) -> Option<(ValueId, super::calls::FloatLane)> {
     if function.var_is(var, "arm_d0") {
         arm32_d0_lane(function, var, value, 0)
+    } else if function.var_is(var, "ppc_f1") {
+        // PowerPC scalar FPRs are 64-bit IEEE-754 double values in hardware.
+        Some((value, super::calls::FloatLane::Double))
     } else {
         super::calls::float_lane(function, value)
     }
@@ -1498,6 +1502,7 @@ pub(crate) fn big_endian_memory(convention: Option<CallConvention>) -> bool {
         convention,
         Some(
             CallConvention::Ppc64ElfV1
+                | CallConvention::CellPpuIlp32
                 | CallConvention::Ppc32Sysv
                 | CallConvention::Sparc32
                 | CallConvention::Sparc64
@@ -1621,6 +1626,31 @@ fn hide_saves(
     let mut halves: Vec<ValueId> = Vec::new();
     for block in &function.blocks {
         for &id in &block.body {
+            // Hide prologue saves of preserved PowerPC VMX registers
+            // (`stvx v20..v31, r0, r1`) when nothing printed reads the slot.
+            if let Op::Intrinsic { name, args } = &function.value(id).op
+                && let Some(IntrinsicDef::Effect { effect, .. }) =
+                    function.intrinsics.get(*name as usize)
+                && let crate::ir::Effect::PowerVector { op, .. } = effect.as_ref()
+                && matches!(op.as_str(), "stvx" | "stvxl")
+                && args.len() >= 2
+                && let Op::LiveIn(var) = function.value(args[1]).op
+                && let Some(Variable::Register { root }) =
+                    function.vars.get(usize::from(var)).map(|v| &v.variable)
+                && root.starts_with("ppc_v")
+                && convention.preserves_register(root)
+                && let Some(offset) = entry_stack_offset(function, args[0], sp)
+                && !frame.escapes(offset)
+                && !read.iter().any(|&(start, bytes)| {
+                    start < offset.saturating_add(16) && offset < start.saturating_add(bytes)
+                })
+            {
+                kind[id as usize] = Kind::HiddenSave;
+                if !hidden.contains(root) {
+                    hidden.push(root.clone());
+                }
+                continue;
+            }
             let Op::Store { addr, v, .. } = function.value(id).op else {
                 continue;
             };
@@ -1679,7 +1709,10 @@ fn hide_saves(
             };
             let power = matches!(
                 convention,
-                CallConvention::Ppc64ElfV2 | CallConvention::Ppc64ElfV1 | CallConvention::Ppc32Sysv
+                CallConvention::Ppc64ElfV2
+                    | CallConvention::Ppc64ElfV1
+                    | CallConvention::CellPpuIlp32
+                    | CallConvention::Ppc32Sysv
             );
             let mips = crate::mips64_ir::convention_variant(convention);
             let width: u16 = if convention == CallConvention::Ppc32Sysv
@@ -2230,8 +2263,31 @@ fn coalesce(
     let mut uses = SparseRows::new(total);
     let mut defs = SparseRows::new(total);
     let mut exit_uses = BitMatrix::new(blocks, total);
-    // Last position in each block at which a candidate is read.
-    let mut last_use: InputMap<(u32, u32), i64> = InputMap::default();
+    // Last position in each block at which a candidate is read. Dense flat
+    // matrix for small/medium functions (99% of cases, O(1) zero-hash), falling
+    // back to a fast `IdMap<u64, i64>` for huge functions.
+    const DENSE_LAST_USE_LIMIT: usize = 32_768;
+    let use_dense = total.saturating_mul(blocks) <= DENSE_LAST_USE_LIMIT;
+    let mut last_use_dense: Vec<i64> = if use_dense {
+        vec![-1; total * blocks]
+    } else {
+        Vec::new()
+    };
+    let mut last_use_map: IdMap<u64, i64> = IdMap::default();
+    let mut set_last_use = |candidate: u32, block: u32, at: i64| {
+        if use_dense {
+            let idx = (block as usize) * total + (candidate as usize);
+            if at > last_use_dense[idx] {
+                last_use_dense[idx] = at;
+            }
+        } else {
+            let key = (u64::from(candidate) << 32) | u64::from(block);
+            let slot = last_use_map.entry(key).or_insert(at);
+            if at > *slot {
+                *slot = at;
+            }
+        }
+    };
     for (index, block) in function.blocks.iter().enumerate() {
         let mut touch = |operand: ValueId, at: i64, uses: &mut SparseRows| {
             let candidate = number[operand as usize];
@@ -2241,8 +2297,7 @@ fn coalesce(
             if positions.block[operand as usize] != index as u32 {
                 uses.set(candidate as usize);
             }
-            let slot = last_use.entry((candidate, index as u32)).or_insert(at);
-            *slot = (*slot).max(at);
+            set_last_use(candidate, index as u32, at);
         };
         for &phi in &block.phis {
             budget.spend(1)?;
@@ -2281,7 +2336,7 @@ fn coalesce(
                     let candidate = number[input as usize];
                     if pred == index as u32 && candidate != NONE {
                         exit_uses.set(index, candidate as usize);
-                        last_use.insert((candidate, index as u32), LAST);
+                        set_last_use(candidate, index as u32, LAST);
                     }
                 }
             }
@@ -2310,10 +2365,15 @@ fn coalesce(
         if candidate == NONE || block == NONE {
             return true;
         }
-        live_out.get(block as usize, candidate as usize)
-            || last_use
-                .get(&(candidate, block))
-                .is_some_and(|&at| at > positions.index[b as usize])
+        let at = if use_dense {
+            last_use_dense[(block as usize) * total + (candidate as usize)]
+        } else {
+            last_use_map
+                .get(&((u64::from(candidate) << 32) | u64::from(block)))
+                .copied()
+                .unwrap_or(-1)
+        };
+        live_out.get(block as usize, candidate as usize) || at > positions.index[b as usize]
     };
     let defined_before = |a: ValueId, b: ValueId| {
         let (block_a, block_b) = (positions.block[a as usize], positions.block[b as usize]);
@@ -6031,7 +6091,11 @@ fn build_inner(
     }
     let rpo = readable.then(|| graph.dom.rpo.clone());
     let order = rpo.as_deref();
-    graph.ipdom = post_dominators(function, None, &leaving, &sealed, order, &mut budget)?;
+    graph.ipdom = if !leaving.contains(&true) && !sealed.contains(&true) {
+        joins.clone()
+    } else {
+        post_dominators(function, None, &leaving, &sealed, order, &mut budget)?
+    };
     let mut iteration = if by_size.is_empty() {
         graph.ipdom.clone()
     } else {

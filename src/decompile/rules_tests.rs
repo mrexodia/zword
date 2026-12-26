@@ -636,6 +636,68 @@ fn arithmetic_cases() -> Vec<Case> {
             s.bin(BinaryOp::Add, inner, c1, bits)
         })
     }));
+    cases.push(case(AND_AND_CONSTANT, "(x & k0) & k1", 2, |s, bits, k| {
+        let mask = eval::mask(bits);
+        let (a, b) = (k[0] & mask, k[1] & mask);
+        (a != 0 && a != mask && b != 0 && b != mask).then(|| {
+            let (x, c0, c1) = (s.int(bits), s.k(a, bits), s.k(b, bits));
+            let inner = s.bin(BinaryOp::And, x, c0, bits);
+            s.bin(BinaryOp::And, inner, c1, bits)
+        })
+    }));
+    cases.push(case(OR_OR_CONSTANT, "(x | k0) | k1", 2, |s, bits, k| {
+        let mask = eval::mask(bits);
+        let (a, b) = (k[0] & mask, k[1] & mask);
+        (a != 0 && a != mask && b != 0 && b != mask).then(|| {
+            let (x, c0, c1) = (s.int(bits), s.k(a, bits), s.k(b, bits));
+            let inner = s.bin(BinaryOp::Or, x, c0, bits);
+            s.bin(BinaryOp::Or, inner, c1, bits)
+        })
+    }));
+    cases.push(case(
+        AND_OR_CONSTANT,
+        "((x & k0) | !k0) & k1",
+        2,
+        |s, bits, k| {
+            let mask = eval::mask(bits);
+            let m = k[0] & mask;
+            let c = !m & mask;
+            let outer = k[1] & mask;
+            (m != 0 && m != mask && c != 0 && outer != 0 && outer != mask).then(|| {
+                let (x, cm, cc, co) = (s.int(bits), s.k(m, bits), s.k(c, bits), s.k(outer, bits));
+                let masked = s.bin(BinaryOp::And, x, cm, bits);
+                let ored = s.bin(BinaryOp::Or, masked, cc, bits);
+                s.bin(BinaryOp::And, ored, co, bits)
+            })
+        },
+    ));
+    cases.push(Case {
+        rule: AND_OR_CONSTANT,
+        name: "((x & k0) | k1) & k2".into(),
+        widths: &[16, 32, 64],
+        constants: 3,
+        build: Box::new(|s, bits, k| {
+            let mask = eval::mask(bits);
+            let m = k[0] & mask;
+            let c = (k[1] & mask) & !m;
+            let outer = k[2] & mask;
+            (m != 0 && m != mask && c != 0 && outer != 0 && outer != mask).then(|| {
+                let (x, cm, cc, co) = (s.int(bits), s.k(m, bits), s.k(c, bits), s.k(outer, bits));
+                let masked = s.bin(BinaryOp::And, x, cm, bits);
+                let ored = s.bin(BinaryOp::Or, masked, cc, bits);
+                s.bin(BinaryOp::And, ored, co, bits)
+            })
+        }),
+    });
+    cases.push(case(OR_AND_ABSORB, "(x & k0) | k1", 2, |s, bits, k| {
+        let mask = eval::mask(bits);
+        let (m, c) = (k[0] & mask, k[1] & mask);
+        (m != 0 && m != mask && c != 0 && c != mask && (m & c) != 0).then(|| {
+            let (x, cm, cc) = (s.int(bits), s.k(m, bits), s.k(c, bits));
+            let masked = s.bin(BinaryOp::And, x, cm, bits);
+            s.bin(BinaryOp::Or, masked, cc, bits)
+        })
+    }));
     cases.push(case(ADD_ADD_CONSTANT, "(x - k0) - k1", 2, |s, bits, k| {
         (k[0] & eval::mask(bits) != 0 && k[1] & eval::mask(bits) != 0).then(|| {
             let (x, c0, c1) = (s.int(bits), s.k(k[0], bits), s.k(k[1], bits));
@@ -886,6 +948,28 @@ fn width_cases() -> Vec<Case> {
                     },
                     bits,
                 ))
+            },
+        )
+    });
+    cases.push(Case {
+        widths: QUARTER_WIDTHS,
+        ..case(
+            EXTRACT_LOW_BITWISE,
+            "low extract drops high-masked term",
+            1,
+            |s, bits, k| {
+                let wide = 2 * bits;
+                let hi_mask = eval::mask(bits) << bits;
+                let m = ((k[0] & eval::mask(bits)) | 1) << bits;
+                let c = k[0] & eval::mask(bits);
+                (m & hi_mask != 0 && c != 0).then(|| {
+                    let a = s.int(bits);
+                    let x = s.op(Op::Ext { signed: true, v: a }, wide);
+                    let (cm, cc) = (s.k(m, wide), s.k(c, wide));
+                    let masked = s.bin(BinaryOp::And, x, cm, wide);
+                    let ored = s.bin(BinaryOp::Or, masked, cc, wide);
+                    s.op(Op::Extract { lo: 0, v: ored }, bits)
+                })
             },
         )
     });
@@ -3124,4 +3208,62 @@ fn compare_exchange_and_bit_test_flags_become_comparisons() {
         assert!(check_traces("bit test", &ir, &output) > 0);
         check_citations("bit test", &output);
     }
+}
+
+#[test]
+fn bitwise_mask_absorption_and_low_extract_drop_dead_high_bits() {
+    use crate::decompile::emit::tests::{check_citations, check_traces, run, side, text};
+    use crate::decompile::ssa_build::tests::{block, function, location};
+    use crate::ir::{Effect, Value};
+
+    // Models a 64-bit PowerPC `rlwimi` + `rlwimi` + `ori` chain writing all 32
+    // low bits of `rax`:
+    //   v = ((((rax & 0xffffffff0000ffff) | 0x10000) & 0xffffffffffff0001) | 1)
+    // and then extracting the low 32 bits (`(uint32_t)v`), which collapses
+    // completely to `0x10001` with no remaining dependency on `rax`.
+    let rax = Value::Read {
+        location: Box::new(location("rax", 0, 64)),
+    };
+    let c64 = |value: u64| Value::Constant { value, bits: 64 };
+    let bin64 = |op: BinaryOp, a: Value, b: Value| Value::Binary {
+        op,
+        left: Box::new(a),
+        right: Box::new(b),
+        bits: 64,
+    };
+    let step1 = bin64(BinaryOp::And, rax, c64(0xffff_ffff_0000_ffff));
+    let step2 = bin64(BinaryOp::Or, step1, c64(0x1_0000));
+    let step3 = bin64(BinaryOp::And, step2, c64(0xffff_ffff_ffff_0001));
+    let step4 = bin64(BinaryOp::Or, step3, c64(1));
+    let ir = function(vec![block(
+        0,
+        &[],
+        vec![
+            Effect::Write {
+                destination: location("rax", 0, 64),
+                value: step4,
+                zero_extend_upper: false,
+            },
+            Effect::Write {
+                destination: location("rax", 0, 32),
+                value: Value::Read {
+                    location: Box::new(location("rax", 0, 32)),
+                },
+                zero_extend_upper: true,
+            },
+            Effect::Return { stack_pop_bytes: 0 },
+        ],
+    )]);
+    let output = run(&ir, Some(side("elf", "x86_64")));
+    let printed = text(&output);
+    assert!(
+        printed.contains("0x10001"),
+        "expected collapsed constant 0x10001:\n{printed}"
+    );
+    assert!(
+        !printed.contains("0xffffffff0000ffff") && !printed.contains("0xffffffffffff0001"),
+        "expected intermediate masks to be absorbed:\n{printed}"
+    );
+    assert!(check_traces("bitwise mask absorb", &ir, &output) > 0);
+    check_citations("bitwise mask absorb", &output);
 }

@@ -187,6 +187,9 @@ struct Line {
     call_sites: Vec<CallSiteEvidence>,
     /// What the line runs, kept only when the printer records.
     pieces: Vec<Piece>,
+    /// Inline variable type declarations emitted on this line (`(var, byte_start, byte_len, tok_idx)`),
+    /// enabling bit-exact in-place hoisting if the variable later escapes its block.
+    inline_decls: smallvec::SmallVec<[(VarIx, usize, usize, usize); 2]>,
 }
 
 /// One thing a printed line runs, recorded for the mechanised check of the
@@ -296,6 +299,7 @@ impl Line {
             tokens: Vec::new(),
             call_sites: Vec::new(),
             pieces: Vec::new(),
+            inline_decls: smallvec::SmallVec::new(),
         }
     }
 
@@ -656,6 +660,12 @@ struct Printer<'a> {
     declared_in: Vec<u32>,
     /// Variables named outside the block that declares them.
     escaped: Vec<bool>,
+    /// Location of each variable's inline declaration (`(line_idx, byte_start, byte_len, tok_idx)`).
+    inline_decls: Vec<Option<(usize, usize, usize, usize)>>,
+    /// Variables whose unhoisted status caused `declares_nothing` to return `false`
+    /// (meaning Pass 2 hoisting unlocks ternary / `AssignFold` rewrites, so we fall
+    /// back to Pass 2 for those few functions to preserve bit-exact C output).
+    hoist_blocked: Vec<bool>,
     cited: Vec<bool>,
     unknown_seen: Vec<bool>,
     /// A variable printed as the value a dropped statement put into it.
@@ -1184,6 +1194,12 @@ impl Printer<'_> {
             pieces.append(&mut line.pieces);
             self.runs.push(pieces);
         }
+        let line_idx = self.lines.len();
+        for &(var, byte_start, byte_len, tok_idx) in &line.inline_decls {
+            if let Some(slot) = self.inline_decls.get_mut(var as usize) {
+                *slot = Some((line_idx, byte_start, byte_len, tok_idx));
+            }
+        }
         let source = lowest.and_then(|(_, instruction)| self.span(instruction));
         self.lines.push(SourceLine {
             text: line.text.as_str().to_owned(),
@@ -1213,6 +1229,7 @@ impl Printer<'_> {
             line.tokens.clear();
             line.call_sites.clear();
             line.pieces.clear();
+            line.inline_decls.clear();
             self.spare_lines.push(line);
         }
     }
@@ -1433,25 +1450,37 @@ impl Printer<'_> {
         self.named(var);
         if !std::mem::replace(&mut self.declared[var as usize], true) {
             self.declared_in[var as usize] = self.open_blocks.last().copied().unwrap_or(0);
+            let byte_start = line.text.len();
+            let tok_idx = line.tokens.len();
             let typed = self
                 .scalar
                 .and_then(|plan| plan.local(var))
                 .or_else(|| self.types.and_then(|types| types.var_type(var)))
                 .or_else(|| narrow_result_type(self.types, self.decls, var));
-            let inferred = self.decls.var(var).map(|decl| self.decls.spelling(decl));
-            let name = typed
-                .map(str::to_owned)
-                .or(inferred.clone())
-                .unwrap_or_else(|| self.type_of(info.bits, info.class));
+            let inferred = if typed.is_none() {
+                self.decls.var(var).map(|decl| self.decls.spelling(decl))
+            } else {
+                None
+            };
+            let fallback = if typed.is_none() && inferred.is_none() {
+                Some(self.type_of(info.bits, info.class))
+            } else {
+                None
+            };
+            let name: &str = typed
+                .or(inferred.as_deref())
+                .unwrap_or_else(|| fallback.as_ref().expect("fallback set").as_str());
             let basis = if typed.is_some() || inferred.is_some() {
                 Basis::Assumed
             } else {
                 Basis::Derived
             };
-            self.token(line, &name, TokenKind::Type, origin, basis);
+            self.token(line, name, TokenKind::Type, origin, basis);
             if !name.ends_with('*') {
                 line.text.push(' ');
             }
+            let byte_len = line.text.len() - byte_start;
+            line.inline_decls.push((var, byte_start, byte_len, tok_idx));
         }
         let name = self.var_name(var);
         let number = self.names[var as usize];
@@ -1466,10 +1495,10 @@ impl Printer<'_> {
         );
     }
 
-    fn type_of(&self, bits: u16, class: Class) -> String {
+    fn type_of(&self, bits: u16, class: Class) -> ShortText {
         match class {
-            Class::Flags => "flags_t".to_owned(),
-            _ => type_name(bits).as_str().to_owned(),
+            Class::Flags => ShortText::formatted(format_args!("flags_t")),
+            _ => type_name(bits),
         }
     }
 
@@ -3096,6 +3125,9 @@ impl Printer<'_> {
                 self.call_like(line, id, &name, &[*flags]);
             }
             Op::FloatCmp { pred, compare } => {
+                if self.power_float_compare(line, id, *pred, *compare, min) {
+                    return;
+                }
                 let name = format!("__float_{}", snake(&format!("{pred:?}")));
                 if !(self.float_compare_operands
                     && self.float_compare_by_role(line, id, &name, *compare))
@@ -3164,7 +3196,7 @@ impl Printer<'_> {
                     self.call_like(line, id, &name, &[*addr]);
                 }
             }
-            Op::Intrinsic { name, .. } => {
+            Op::Intrinsic { name, args } => {
                 // Big-endian code: a swapped little-endian load printed in
                 // place is a load in the target's byte order.
                 let target_order_load = emit::big_endian_memory(self.summary.convention)
@@ -3193,6 +3225,11 @@ impl Printer<'_> {
                 } else if let Some(divide) = emit::mips_division(function, id) {
                     self.mips_division(line, id, &divide);
                 } else if self.repeated_constant(line, id) {
+                } else if let Some(IntrinsicDef::Value {
+                    op: super::hir::ValueOp::PowerFloat { op, single },
+                }) = function.intrinsics.get(*name as usize)
+                {
+                    self.power_float_value(line, id, *op, *single, args, min);
                 } else {
                     let text = match function.intrinsics.get(*name as usize) {
                         Some(IntrinsicDef::Value {
@@ -3231,6 +3268,424 @@ impl Printer<'_> {
         }
     }
 
+    /// Unwrap PowerPC's architectural `target & ~3` instruction-fetch alignment
+    /// mask on `bctrl` / `bctr` indirect calls.
+    fn strip_power_target_align(&self, value: ValueId) -> ValueId {
+        if !matches!(
+            self.summary.convention,
+            Some(
+                crate::ir::CallConvention::Ppc64ElfV1
+                    | crate::ir::CallConvention::Ppc64ElfV2
+                    | crate::ir::CallConvention::CellPpuIlp32
+                    | crate::ir::CallConvention::Ppc32Sysv
+            )
+        ) {
+            return value;
+        }
+        if self.tree.var(value).is_none()
+            && let Op::Bin(BinaryOp::And, left, right) = self.function.value(value).op
+            && let Op::Const(c) = self.function.value(right).op
+        {
+            let bits = self.function.value(value).bits;
+            let align_mask = mask(bits) & !3_u128;
+            if (c.get() & mask(bits)) == align_mask {
+                return left;
+            }
+        }
+        value
+    }
+
+    /// Format a finite IEEE-754 single-precision constant as a readable C float literal.
+    fn format_f32_const(bits: u32) -> Option<String> {
+        let f = f32::from_bits(bits);
+        if !f.is_finite() {
+            return None;
+        }
+        if bits == 0 {
+            return Some("0.0f".to_owned());
+        }
+        if bits == 0x8000_0000 {
+            return Some("-0.0f".to_owned());
+        }
+        let s = format!("{f}");
+        if s.contains('.') || s.contains('e') || s.contains('E') {
+            Some(format!("{s}f"))
+        } else {
+            Some(format!("{s}.0f"))
+        }
+    }
+
+    /// Format a finite IEEE-754 double-precision constant as a readable C double literal.
+    fn format_f64_const(bits: u64) -> Option<String> {
+        let d = f64::from_bits(bits);
+        if !d.is_finite() {
+            return None;
+        }
+        if bits == 0 {
+            return Some("0.0".to_owned());
+        }
+        if bits == 0x8000_0000_0000_0000 {
+            return Some("-0.0".to_owned());
+        }
+        let s = format!("{d}");
+        if s.contains('.') || s.contains('e') || s.contains('E') {
+            Some(s)
+        } else {
+            Some(format!("{s}.0"))
+        }
+    }
+
+    /// Render a PowerPC float operand, decoding inline `.rodata` f64 constants
+    /// when `sccp` folded them to an `Op::Const`.
+    fn power_float_arg(&mut self, line: &mut Line, id: ValueId, min: u8) {
+        let value = self.function.value(id);
+        if self.tree.var(id).is_none()
+            && value.bits == 64
+            && let Op::Const(c) = value.op
+            && let Some(text) = Self::format_f64_const(c.get() as u64)
+        {
+            self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
+            return;
+        }
+        self.operand(line, id, min);
+    }
+
+    /// Render `Op::FloatCmp` whose compare source is a `ValueOp::PowerFloat`
+    /// (`fcmpu`/`fcmpo`) as a native C floating-point comparison (`a < b`, etc.).
+    fn power_float_compare(
+        &mut self,
+        line: &mut Line,
+        id: ValueId,
+        pred: super::hir::FloatPred,
+        compare: ValueId,
+        min: u8,
+    ) -> bool {
+        let function = self.function;
+        let Op::Intrinsic { name, args } = &function.value(compare).op else {
+            return false;
+        };
+        let Some(IntrinsicDef::Value {
+            op:
+                super::hir::ValueOp::PowerFloat {
+                    op:
+                        crate::ir::PowerFloatOp::CompareUnordered
+                        | crate::ir::PowerFloatOp::CompareOrdered,
+                    ..
+                },
+        }) = function.intrinsics.get(*name as usize)
+        else {
+            return false;
+        };
+        let [a, b] = args.as_ref() else {
+            return false;
+        };
+        let value = function.value(id);
+        use super::hir::FloatPred::*;
+        let (sym, prec) = match pred {
+            Oeq => ("==", EQUAL),
+            Une => ("!=", EQUAL),
+            Olt | Ult => ("<", RELATION),
+            Ole | Ule => ("<=", RELATION),
+            Ogt | Ugt => (">", RELATION),
+            Oge | Uge => (">=", RELATION),
+            Uno => {
+                let parens = LOGICAL < min;
+                if parens {
+                    line.text.push('(');
+                }
+                line.text.push_str("isnan(");
+                self.power_float_arg(line, *a, TOP);
+                line.text.push_str(") || isnan(");
+                self.power_float_arg(line, *b, TOP);
+                line.text.push(')');
+                if parens {
+                    line.text.push(')');
+                }
+                return true;
+            }
+            Ord => {
+                let parens = LOGICAL < min;
+                if parens {
+                    line.text.push('(');
+                }
+                line.text.push_str("!isnan(");
+                self.power_float_arg(line, *a, TOP);
+                line.text.push_str(") && !isnan(");
+                self.power_float_arg(line, *b, TOP);
+                line.text.push(')');
+                if parens {
+                    line.text.push(')');
+                }
+                return true;
+            }
+        };
+        let parens = prec < min;
+        if parens {
+            line.text.push('(');
+        }
+        self.power_float_arg(line, *a, prec + 1);
+        line.text.push(' ');
+        self.token(line, sym, TokenKind::Operator, value.origin, value.basis);
+        line.text.push(' ');
+        self.power_float_arg(line, *b, prec + 1);
+        if parens {
+            line.text.push(')');
+        }
+        true
+    }
+
+    /// Render `ValueOp::PowerFloat` as native C floating-point expressions and
+    /// typed `*(float*)(addr)` loads / `.rodata` float literals.
+    fn power_float_value(
+        &mut self,
+        line: &mut Line,
+        id: ValueId,
+        op: crate::ir::PowerFloatOp,
+        single: bool,
+        args: &[ValueId],
+        min: u8,
+    ) {
+        use crate::ir::PowerFloatOp;
+        let function = self.function;
+        let value = function.value(id);
+        match (op, args) {
+            (PowerFloatOp::SingleToDouble, [arg]) => {
+                // `lfs`: folded `.rodata` constant -> float literal (`1.0f`),
+                // memory load -> `*(float*)(addr)`, else `(double)(float)(arg)`.
+                if self.tree.var(*arg).is_none()
+                    && let Op::Const(c) = function.value(*arg).op
+                    && let Some(text) = Self::format_f32_const(c.get() as u32)
+                {
+                    self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
+                    return;
+                }
+                let load_addr = emit::big_endian_memory(self.summary.convention)
+                    .then(|| emit::whole_byte_swap(function, *arg))
+                    .flatten()
+                    .filter(|&inner| self.tree.var(inner).is_none())
+                    .or(Some(*arg))
+                    .filter(|&inner| self.tree.var(inner).is_none())
+                    .and_then(|inner| match function.value(inner).op {
+                        Op::Load { addr, .. } if function.value(inner).bits == 32 => Some(addr),
+                        _ => None,
+                    });
+                if let Some(addr) = load_addr {
+                    self.token(
+                        line,
+                        "*(float*)",
+                        TokenKind::Operator,
+                        value.origin,
+                        value.basis,
+                    );
+                    self.operand(line, addr, UNARY);
+                    return;
+                }
+                let parens = UNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                line.text.push_str("(float)");
+                self.operand(line, *arg, UNARY);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (PowerFloatOp::Add, [a, b]) => {
+                let parens = ADD < min;
+                if parens {
+                    line.text.push('(');
+                }
+                self.power_float_arg(line, *a, ADD);
+                line.text.push(' ');
+                self.token(line, "+", TokenKind::Operator, value.origin, value.basis);
+                line.text.push(' ');
+                self.power_float_arg(line, *b, ADD + 1);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (PowerFloatOp::Subtract, [a, b]) => {
+                let parens = ADD < min;
+                if parens {
+                    line.text.push('(');
+                }
+                self.power_float_arg(line, *a, ADD);
+                line.text.push(' ');
+                self.token(line, "-", TokenKind::Operator, value.origin, value.basis);
+                line.text.push(' ');
+                self.power_float_arg(line, *b, ADD + 1);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (PowerFloatOp::Multiply, [a, b]) => {
+                let parens = MULTIPLY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                self.power_float_arg(line, *a, MULTIPLY);
+                line.text.push(' ');
+                self.token(line, "*", TokenKind::Operator, value.origin, value.basis);
+                line.text.push(' ');
+                self.power_float_arg(line, *b, MULTIPLY + 1);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (PowerFloatOp::Divide, [a, b]) => {
+                let parens = MULTIPLY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                self.power_float_arg(line, *a, MULTIPLY);
+                line.text.push(' ');
+                self.token(line, "/", TokenKind::Operator, value.origin, value.basis);
+                line.text.push(' ');
+                self.power_float_arg(line, *b, MULTIPLY + 1);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (PowerFloatOp::MultiplyAdd | PowerFloatOp::MultiplySubtract, [a, c, b]) => {
+                let sym = if op == PowerFloatOp::MultiplyAdd {
+                    "+"
+                } else {
+                    "-"
+                };
+                let parens = ADD < min;
+                if parens {
+                    line.text.push('(');
+                }
+                self.power_float_arg(line, *a, MULTIPLY);
+                line.text.push_str(" * ");
+                self.power_float_arg(line, *c, MULTIPLY + 1);
+                line.text.push(' ');
+                self.token(line, sym, TokenKind::Operator, value.origin, value.basis);
+                line.text.push(' ');
+                self.power_float_arg(line, *b, ADD + 1);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (
+                PowerFloatOp::NegatedMultiplyAdd | PowerFloatOp::NegatedMultiplySubtract,
+                [a, c, b],
+            ) => {
+                let sym = if op == PowerFloatOp::NegatedMultiplyAdd {
+                    "+"
+                } else {
+                    "-"
+                };
+                let parens = UNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                line.text.push_str("-(");
+                self.power_float_arg(line, *a, MULTIPLY);
+                line.text.push_str(" * ");
+                self.power_float_arg(line, *c, MULTIPLY + 1);
+                line.text.push(' ');
+                self.token(line, sym, TokenKind::Operator, value.origin, value.basis);
+                line.text.push(' ');
+                self.power_float_arg(line, *b, ADD + 1);
+                line.text.push(')');
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (PowerFloatOp::Select, [a, c, b]) => {
+                let parens = TERNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                self.power_float_arg(line, *a, RELATION + 1);
+                line.text.push_str(" >= 0.0 ? ");
+                self.power_float_arg(line, *c, TERNARY + 1);
+                line.text.push_str(" : ");
+                self.power_float_arg(line, *b, TERNARY + 1);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (PowerFloatOp::RoundToSingle, [a]) => {
+                let parens = UNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                line.text.push_str("(float)");
+                self.power_float_arg(line, *a, UNARY);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (PowerFloatOp::FromSignedInt64 | PowerFloatOp::FromUnsignedInt64, [a]) => {
+                let parens = UNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                let ty = if op == PowerFloatOp::FromSignedInt64 {
+                    if single {
+                        "(float)(int64_t)"
+                    } else {
+                        "(double)(int64_t)"
+                    }
+                } else if single {
+                    "(float)(uint64_t)"
+                } else {
+                    "(double)(uint64_t)"
+                };
+                line.text.push_str(ty);
+                self.operand(line, *a, UNARY);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (
+                PowerFloatOp::ToSignedInt32
+                | PowerFloatOp::ToUnsignedInt32
+                | PowerFloatOp::ToSignedInt64
+                | PowerFloatOp::ToUnsignedInt64,
+                [a],
+            ) => {
+                let parens = UNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                let cast = match op {
+                    PowerFloatOp::ToSignedInt32 => "(int32_t)",
+                    PowerFloatOp::ToUnsignedInt32 => "(uint32_t)",
+                    PowerFloatOp::ToSignedInt64 => "(int64_t)",
+                    _ => "(uint64_t)",
+                };
+                line.text.push_str(cast);
+                self.power_float_arg(line, *a, UNARY);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (PowerFloatOp::SquareRoot, [a]) => {
+                let name = if single { "sqrtf" } else { "sqrt" };
+                self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
+                line.text.push('(');
+                self.power_float_arg(line, *a, TOP);
+                line.text.push(')');
+            }
+            // Keep estimate instructions (`fres`, `frsqrte`, etc.) explicit
+            // per hardware-accuracy semantics — never fold them.
+            _ => {
+                let name = format!("__{}", op.mnemonic(single));
+                self.token(line, &name, TokenKind::Intrinsic, value.origin, value.basis);
+                line.text.push('(');
+                for (index, &arg) in args.iter().enumerate() {
+                    if index > 0 {
+                        line.text.push_str(", ");
+                    }
+                    self.power_float_arg(line, arg, TERNARY + 1);
+                }
+                line.text.push(')');
+            }
+        }
+    }
     fn mips_division(&mut self, line: &mut Line, id: ValueId, divide: &emit::RenderedMipsDivision) {
         let value = self.function.value(id);
         if divide.guarded() {
@@ -4378,14 +4833,16 @@ impl Printer<'_> {
             (None, Target::Indirect { value }) if self.valid_c => {
                 // Valid C: the target is an integer the text holds, called
                 // through a function pointer of the convention's width that
-                // C does not check the arguments of.
-                let bits = if function.value(value).bits == 32 {
+                // C does not check the arguments of. Strip PowerPC's architectural
+                // `& ~3` instruction-fetch alignment mask on `bctrl`.
+                let shown = self.strip_power_target_align(value);
+                let bits = if function.value(shown).bits == 32 {
                     32
                 } else {
                     64
                 };
                 let _ = write!(line.text, "((uint{bits}_t (*)())");
-                self.operand(line, value, UNARY);
+                self.operand(line, shown, UNARY);
                 line.text.push(')');
                 self.token_with(
                     line,
@@ -4957,6 +5414,46 @@ impl Printer<'_> {
             if self.source_operand(line, id, source, bits, reads, args, !first) {
                 first = false;
             }
+        } else if let Effect::Aarch64Divide {
+            destination,
+            bits: bits @ (32 | 64),
+            signed,
+            ..
+        } = effect.as_ref()
+            && destination.root.starts_with("ppc_")
+            && args.len() >= 2
+        {
+            // Render PowerPC `divd`/`divdu`/`divw`/`divwu` as native C division
+            // instead of `__aarch64_divide_bits64__ppc_r3(...)`.
+            let non_mem: Vec<ValueId> = reads
+                .iter()
+                .zip(args.iter())
+                .filter_map(|(&var, &arg)| {
+                    (function.value(arg).class != Class::Mem && !status_only(var)).then_some(arg)
+                })
+                .collect();
+            if non_mem.len() == 2 {
+                let cast = match (*signed, *bits) {
+                    (true, 32) => Some("(int32_t)"),
+                    (true, 64) => Some("(int64_t)"),
+                    (false, 32) => Some("(uint32_t)"),
+                    _ => None,
+                };
+                line.text.push('(');
+                if let Some(c) = cast {
+                    line.text.push_str(c);
+                }
+                self.operand(line, non_mem[0], MULTIPLY + 1);
+                line.text.push(' ');
+                self.token(line, "/", TokenKind::Operator, value.origin, value.basis);
+                line.text.push(' ');
+                if let Some(c) = cast {
+                    line.text.push_str(c);
+                }
+                self.operand(line, non_mem[1], MULTIPLY + 1);
+                line.text.push(')');
+                return;
+            }
         } else if let Effect::Arm32System { op, name, .. } = effect.as_ref()
             && let Some((intrinsic, before, after)) = op.coprocessor_call(name)
             && results.len() <= 1
@@ -5039,13 +5536,62 @@ impl Printer<'_> {
                          {integer_bits}{zero}_frac{fractional_bits}_{round}{suffix}"
                     )
                 }
+                Effect::PowerFloat {
+                    op: crate::ir::PowerFloatOp::Select,
+                    ..
+                } if args.len() == 3 => {
+                    // `fsel fT, fA, fC, fB` -> `(a >= 0.0 ? c : b)` (NaN picks b).
+                    line.text.push('(');
+                    self.operand(line, args[0], TERNARY + 1);
+                    line.text.push_str(" >= 0.0 ? ");
+                    self.operand(line, args[1], TERNARY + 1);
+                    line.text.push_str(" : ");
+                    self.operand(line, args[2], TERNARY + 1);
+                    line.text.push(')');
+                    return;
+                }
+                Effect::PowerFloat { op, single, .. } => {
+                    format!("__{}", op.mnemonic(*single))
+                }
+                Effect::PowerVector { op, .. } => {
+                    if op.starts_with("sys_") {
+                        op.clone()
+                    } else {
+                        format!("__ppc_{op}")
+                    }
+                }
                 other => format!("__{}{suffix}", label(other)),
             };
             self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
             line.text.push('(');
-            // The operand-roles layer: the operands of an ARM effect in the
-            // instruction's order, where the registers read do not show it.
-            if self.operand_roles
+            // PowerPC vector / Cell PPU intrinsics lowered with exact ordered
+            // `ValueId` operands (`reads.is_empty()`): print every non-memory
+            // argument cleanly in instruction order.
+            if let Effect::PowerVector { op, .. } = effect.as_ref()
+                && reads.is_empty()
+            {
+                for (arg_idx, &arg) in args.iter().enumerate() {
+                    if function.value(arg).class == Class::Mem {
+                        continue;
+                    }
+                    if !std::mem::replace(&mut first, false) {
+                        line.text.push_str(", ");
+                    }
+                    // For 128-bit vector loads (`lvx`/`lvlx`/`lvrx`), print
+                    // the effective address rather than `__load_le128(...)`.
+                    if arg_idx == 0
+                        && matches!(
+                            op.as_str(),
+                            "lvx" | "lvxl" | "lvlx" | "lvlxl" | "lvrx" | "lvrxl"
+                        )
+                        && let Op::Load { addr, .. } = function.value(arg).op
+                    {
+                        self.operand(line, addr, TERNARY + 1);
+                    } else {
+                        self.operand(line, arg, TERNARY + 1);
+                    }
+                }
+            } else if self.operand_roles
                 && self.effect_operands_by_role(line, id, effect, reads, args, &status_only)
             {
                 first = false;
@@ -5949,7 +6495,7 @@ impl Printer<'_> {
                     None => self.function.value(inner).op.is_leaf(),
                 };
         }
-        self.summary.convention != Some(crate::ir::CallConvention::M68kGcc)
+        !emit::big_endian_memory(self.summary.convention)
             || self.tree.var(swap).is_none()
             || self.tree.var(inner).is_some()
             || matches!(
@@ -5977,7 +6523,7 @@ impl Printer<'_> {
         emit::whole_byte_swap(self.function, value)
     }
 
-    /// 68000 family: an assignment of a byte swap that only big-endian
+    /// Big-endian targets: an assignment of a byte swap that only big-endian
     /// stores read. Each of them prints the wrapped value
     /// ([`Self::stored_swap_readable`]), so no text reads the variable.
     fn unread_stored_swap(&self, value: ValueId) -> bool {
@@ -5987,9 +6533,7 @@ impl Printer<'_> {
                 .is_some_and(|inner| self.stored_swap_readable(value, inner));
         }
         let function = self.function;
-        if self.summary.convention != Some(crate::ir::CallConvention::M68kGcc)
-            || function.value(value).bits <= 8
-        {
+        if !emit::big_endian_memory(self.summary.convention) || function.value(value).bits <= 8 {
             return false;
         }
         let Some(inner) = emit::whole_byte_swap(function, value) else {
@@ -7276,10 +7820,12 @@ impl Printer<'_> {
         else {
             return false;
         };
-        if !same_join_variable(&self.tree.vars, var, other)
-            || !self.declares_nothing(yes)
-            || !self.declares_nothing(no)
-        {
+        if !same_join_variable(&self.tree.vars, var, other) {
+            return false;
+        }
+        let yes_ok = self.declares_nothing(yes);
+        let no_ok = self.declares_nothing(no);
+        if !yes_ok || !no_ok {
             return false;
         }
         let set = |statement: &Stmt| match statement {
@@ -7714,22 +8260,36 @@ impl Printer<'_> {
 
     /// Whether printing a statement declares no variable: each variable it
     /// writes is already declared.
-    fn declares_nothing(&self, statement: &Stmt) -> bool {
+    fn declares_nothing(&mut self, statement: &Stmt) -> bool {
         // A variable shared by several blocks is declared after the header
         // when a nested block names it first.
-        let declared = |var: VarIx| {
+        let mut check_var = |var: VarIx| {
             let slot = var as usize;
-            self.declared[slot] || self.tree.vars[slot].web || self.hoisted[slot]
+            if self.declared[slot] || self.tree.vars[slot].web || self.hoisted[slot] {
+                true
+            } else {
+                if let Some(b) = self.hoist_blocked.get_mut(slot) {
+                    *b = true;
+                }
+                false
+            }
         };
         match statement {
-            Stmt::Assign { var, .. } | Stmt::Copy { var, .. } => declared(*var),
-            Stmt::Move { dst, .. } => declared(*dst),
+            Stmt::Assign { var, .. } | Stmt::Copy { var, .. } => check_var(*var),
+            Stmt::Move { dst, .. } => check_var(*dst),
             Stmt::Effect { value, binds } => {
-                !self.condensed.folds(*value)
-                    && binds
-                        .iter()
-                        .filter_map(|&bind| self.tree.var(bind))
-                        .all(declared)
+                if self.condensed.folds(*value) {
+                    return false;
+                }
+                let mut ok = true;
+                for &bind in binds {
+                    if let Some(var) = self.tree.var(bind)
+                        && !check_var(var)
+                    {
+                        ok = false;
+                    }
+                }
+                ok
             }
             Stmt::MemJoin { .. } | Stmt::HiddenSave { .. } => false,
         }
@@ -9685,6 +10245,60 @@ impl Printer<'_> {
         grouped
     }
 
+    /// Bit-exact in-place hoisting of escaped local variables before
+    /// `declarations()` runs, avoiding a full second print pass over the body.
+    fn hoist_escaped_in_place(&mut self) {
+        if self.record || self.limited || self.fold_failed || !self.escaped.contains(&true) {
+            return;
+        }
+        // Bail out to Pass 2 if any escaped variable either blocked a `declares_nothing`
+        // rewrite (ternary / AssignFold) or lacks an inline-decl record while declared inline.
+        for (v, &esc) in self.escaped.iter().enumerate() {
+            if esc
+                && (self.hoist_blocked[v]
+                    || !self.declared[v]
+                    || self.declared_in[v] == 0
+                    || (!self.top_declared[v] && self.inline_decls[v].is_none()))
+            {
+                return;
+            }
+        }
+        // Collect all inline declaration removals sorted by `(line_idx, reverse byte_start)`
+        // so removing multiple declarations on the same line never invalidates earlier offsets.
+        let mut patches: Vec<(usize, usize, usize, usize)> = Vec::new();
+        for (v, &esc) in self.escaped.iter().enumerate() {
+            if !esc {
+                continue;
+            }
+            self.top_declared[v] = true;
+            if let Some(loc) = self.inline_decls[v] {
+                patches.push(loc);
+            }
+        }
+        patches.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        for (line_idx, byte_start, byte_len, tok_idx) in patches {
+            let Some(line) = self.lines.get_mut(line_idx) else {
+                continue;
+            };
+            if byte_start + byte_len <= line.text.len()
+                && line.text.is_char_boundary(byte_start)
+                && line.text.is_char_boundary(byte_start + byte_len)
+            {
+                line.text.drain(byte_start..byte_start + byte_len);
+                self.bytes = self.bytes.saturating_sub(byte_len);
+            }
+            if tok_idx < line.tokens.len() {
+                line.tokens.remove(tok_idx);
+                self.bytes = self.bytes.saturating_sub(16);
+                self.stats.tokens = self.stats.tokens.saturating_sub(1);
+                for tok in &mut line.tokens[tok_idx..] {
+                    tok.start = tok.start.saturating_sub(byte_len as u32);
+                }
+            }
+        }
+        self.escaped.fill(false);
+    }
+
     /// The declarations after the header: the variables that are assigned
     /// on several paths or named outside the block of their assignment,
     /// unless the function's own block declared them where it first
@@ -9722,21 +10336,27 @@ impl Printer<'_> {
             Some(super::inferred_types::Decl::Bool) => 1,
             _ => info.bits,
         };
+        // Precompute `typed(var)` once per top-declared variable so the grouping
+        // loop below does zero repeated `String` allocations.
+        let mut top_vars: Vec<(usize, u16, Class, Option<String>)> = Vec::new();
         let mut widths: Vec<(u16, Class, Option<String>)> = Vec::new();
         for (var, info) in self.tree.vars.iter().enumerate() {
             if !self.top_declared[var] || self.names[var] == 0 {
                 continue;
             }
-            let key = (width(var, info), info.class, typed(var));
+            let w = width(var, info);
+            let ty = typed(var);
+            let key = (w, info.class, ty.clone());
             if !widths.contains(&key) {
                 // Keep this small set ordered as it is built, preserving
                 // first occurrence for keys that compare equal.
-                let i = widths.partition_point(|(bits, class, ty)| {
-                    (ty.is_some(), *class == Class::Flags, *bits, ty)
+                let i = widths.partition_point(|(bits, class, t)| {
+                    (t.is_some(), *class == Class::Flags, *bits, t)
                         <= (key.2.is_some(), key.1 == Class::Flags, key.0, &key.2)
                 });
                 widths.insert(i, key);
             }
+            top_vars.push((var, w, info.class, ty));
         }
         let mut lines = Vec::new();
         // The registers that only pushes for room show (`i386_pushes`).
@@ -9961,19 +10581,10 @@ impl Printer<'_> {
         }
         self.object_declarations(&mut lines);
         for (bits, class, ty) in widths {
-            let mut names: Vec<(u32, VarIx)> = self
-                .tree
-                .vars
+            let mut names: Vec<(u32, VarIx)> = top_vars
                 .iter()
-                .enumerate()
-                .filter(|(var, info)| {
-                    self.top_declared[*var]
-                        && self.names[*var] != 0
-                        && width(*var, info) == bits
-                        && info.class == class
-                        && typed(*var).as_deref() == ty.as_deref()
-                })
-                .map(|(var, _)| (self.names[var], var as VarIx))
+                .filter(|(_, w, c, t)| *w == bits && *c == class && t.as_deref() == ty.as_deref())
+                .map(|(var, ..)| (self.names[*var], *var as VarIx))
                 .collect();
             names.sort_unstable();
             let group = if ty.is_some() { 1 } else { names.len().max(1) };
@@ -9981,7 +10592,7 @@ impl Printer<'_> {
                 let mut line = self.line(1);
                 match &ty {
                     Some(ty) => line.text.push_str(ty),
-                    None => line.text.push_str(&self.type_of(bits, class)),
+                    None => line.text.push_str(self.type_of(bits, class).as_str()),
                 }
                 for (index, &(name, var)) in names.iter().enumerate() {
                     let separator = match (index, line.text.ends_with('*')) {
@@ -11473,6 +12084,8 @@ fn emit_with(
             open_blocks: vec![0],
             declared_in: vec![0; tree.vars.len()],
             escaped: vec![false; tree.vars.len()],
+            inline_decls: vec![None; tree.vars.len()],
+            hoist_blocked: vec![false; tree.vars.len()],
             cited: vec![false; function.insns.len()],
             // What a callee without a result left on a path that returns none
             // is no gap of the text.
@@ -11613,6 +12226,7 @@ fn emit_with(
                 printer.plain(0, "}");
             }
         }
+        printer.hoist_escaped_in_place();
         printer.declarations(
             profile.has_individual_frame_declarations()
                 && !printer.calls.compact_frame_declarations,
