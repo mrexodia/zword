@@ -1089,6 +1089,15 @@ pub trait CalleeSource {
         None
     }
 
+    /// Floating-point return classification for `address` when known from
+    /// debug info or interprocedural caller analysis:
+    /// - `Some(Some(lane))`: returns a scalar float/double of width `lane`.
+    /// - `Some(None)`: returns void or an integer/pointer (not a float).
+    /// - `None`: unknown; fall back to local CFG analysis.
+    fn known_float_return(&self, _address: u64) -> Option<Option<FloatLane>> {
+        None
+    }
+
     /// Semantic row 98 only (`itanium_names`). `shown` is the name this
     /// source printed for `which` and it is still a mangled Itanium name:
     /// the answer is the decoded spelling of the table's own name

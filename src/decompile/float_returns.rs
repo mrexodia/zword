@@ -564,6 +564,12 @@ fn left_by(
     let &Callee::Address(address) = callee else {
         return None;
     };
+    if let Some(known) = callees.known_float_return(address) {
+        return Some(match known {
+            Some(lane) => Left::Value(lane),
+            None => Left::Nothing,
+        });
+    }
     // The code of a function is asked only where the reads are recorded too
     // (`calls::asks_vector_reads`): not under the convention of Windows x64.
     super::arm_vectors::registers(convention)?;
@@ -682,6 +688,14 @@ pub(crate) fn find(
     let Some(registers) = registers(convention) else {
         return found;
     };
+    let own_float = (convention == FloatConvention::Ppc64)
+        .then(|| callees.known_float_return(ir.entry))
+        .flatten();
+    if own_float == Some(None) {
+        found.nothing = true;
+        return found;
+    }
+    let known_float = own_float.flatten().is_some();
     let mut calls = BTreeMap::new();
     // A function may call another one thousands of times.
     let mut known: InputMap<u64, Option<Left>> = InputMap::default();
@@ -731,7 +745,7 @@ pub(crate) fn find(
         }
     }
     found.calls = calls;
-    if !one && !(reported && none) && !writes {
+    if !one && !(reported && none) && !writes && !known_float {
         return found;
     }
     let steps: Vec<Vec<Step>> = ir
@@ -756,7 +770,7 @@ pub(crate) fn find(
     let every = || steps.iter().flatten();
     // Without a write of the register every value in it is a caller's or
     // what a callee nothing is known of left.
-    let leaves_one = every().any(|step| step.writes_first || step.float_call);
+    let leaves_one = known_float || every().any(|step| step.writes_first || step.float_call);
     let leaves_none = reported && every().any(|step| step.other_call);
     if !leaves_one && !leaves_none {
         return found;
@@ -869,6 +883,11 @@ pub(crate) fn find(
             && only(state.integer, MOVED | CALLED)
             && state.integer & MOVED != 0;
         if !decided && !likely {
+            if convention == FloatConvention::Ppc64 && known_float {
+                found.alone.insert(last.address);
+                found.register = Some(registers.floats[0]);
+                continue;
+            }
             let half = !matches!(
                 convention,
                 FloatConvention::MicrosoftX64 | FloatConvention::Ppc64
@@ -878,9 +897,16 @@ pub(crate) fn find(
             let both = made && state.integer & KEPT != 0;
             if half || contradicted || both {
                 found.open.insert(last.address);
-            } else if state.first & USED != 0
+            } else if (state.first & USED != 0
                 && only(state.first, UNREAD | USED | CLEARED)
-                && state.integer & (MADE | WITH_FLAGS | KEPT | OPEN) == 0
+                && state.integer & (MADE | WITH_FLAGS | KEPT | OPEN) == 0)
+                || (convention == FloatConvention::Ppc64
+                    && state.first & (ENTRY | USED | UNREAD | CALLED) != 0
+                    && only(
+                        state.first,
+                        ENTRY | UNREAD | USED | CLEARED | CALLED | COPIED,
+                    )
+                    && state.integer & (MADE | WITH_FLAGS | KEPT | OPEN) == 0)
             {
                 others.push((last.address, state.integer & USED != 0));
             }
@@ -912,6 +938,7 @@ pub(crate) fn find(
     }
     let takes = |instruction: &InstructionIr| may_take_first(instruction, registers.calls, callees);
     if !found.alone.is_empty()
+        && !known_float
         && !written_to_return(ir, &index, &steps, &found.alone, &takes)
         && callees.prototype(&Callee::Address(ir.entry)).is_none()
     {

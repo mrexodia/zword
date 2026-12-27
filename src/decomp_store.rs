@@ -6765,6 +6765,13 @@ mod callee_log {
             self.inner.dwarf_parameter_registers(address)
         }
 
+        fn known_float_return(
+            &self,
+            address: u64,
+        ) -> Option<Option<crate::decompile::calls::FloatLane>> {
+            self.inner.known_float_return(address)
+        }
+
         fn parameter_gpr_mask(&self, callee: &crate::decompile::calls::Callee<'_>) -> Option<u16> {
             self.inner.parameter_gpr_mask(callee)
         }

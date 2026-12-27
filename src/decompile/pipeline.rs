@@ -2173,6 +2173,14 @@ fn float_convention(
     {
         return Some(super::xmm_results::FloatConvention::MicrosoftX64);
     }
+    if let Some(side) = side
+        && profile.has_outputs_025_later()
+        && let Some(convention) = calls::function_convention(ir, Some(side), profile)
+        && super::xmm_results::FloatConvention::of(convention)
+            == Some(super::xmm_results::FloatConvention::Ppc64)
+    {
+        return Some(super::xmm_results::FloatConvention::Ppc64);
+    }
     if base != profile::SYSTEM_FLOAT_VALUES_PROFILE {
         return None;
     }
@@ -2337,7 +2345,8 @@ fn native_forked(
     let renders_float_returns = profile.renders_float_returns() || ppc64_float;
     let float_sites_from =
         |ir: &FunctionIr, entries: &[super::xmm_results::Hidden]| match float_convention {
-            Some(_) if renders_float_returns && (profile.renders_xmm_values() || ppc64_float) => {
+            Some(_) if ppc64_float => super::xmm_results::Sites::default(),
+            Some(_) if renders_float_returns && profile.renders_xmm_values() => {
                 super::xmm_results::sites_from(entries)
             }
             // Row 83 places no argument: the positional rule its calls
@@ -2376,6 +2385,7 @@ fn native_forked(
     // function; only the discharge's shown-place merge needs a second one.
     let mut beside = Vec::new();
     let mut float_hidden = float_convention
+        .filter(|convention| *convention != super::xmm_results::FloatConvention::Ppc64)
         .map(|convention| {
             super::xmm_results::hidden_beside(
                 &ir,
@@ -3239,7 +3249,8 @@ fn native_forked(
                 );
                 // The floating-point values the recovered calls and
                 // returns show are no longer missing from the text.
-                let float_kept = if (profile.renders_float_returns() || ppc64_float)
+                let float_kept = if profile.renders_float_returns()
+                    && !ppc64_float
                     && let Some(convention) = float_convention
                 {
                     super::xmm_results::discharge(

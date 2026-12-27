@@ -1869,7 +1869,7 @@ impl Printer<'_> {
             Some(Mips32O32 | Mips32O32Be | MipsN32 | MipsN32Be | MipsN64 | MipsN64Be) => {
                 return "f0";
             }
-            Some(Ppc32Sysv | Ppc64ElfV1 | Ppc64ElfV2) => return "f1",
+            Some(Ppc32Sysv | Ppc64ElfV1 | Ppc64ElfV2 | CellPpuIlp32) => return "f1",
             Some(Sparc64) => return "d0",
             _ => {}
         }
@@ -1886,7 +1886,7 @@ impl Printer<'_> {
             Some(Aapcs64) => "x0",
             Some(Aapcs32Vfp) => "arm_r0",
             Some(Mips32O32 | Mips32O32Be | MipsN32 | MipsN32Be | MipsN64 | MipsN64Be) => "v0",
-            Some(Ppc32Sysv | Ppc64ElfV1 | Ppc64ElfV2) => "r3",
+            Some(Ppc32Sysv | Ppc64ElfV1 | Ppc64ElfV2 | CellPpuIlp32) => "r3",
             Some(Sparc64) => "o0",
             _ => "rax",
         }
