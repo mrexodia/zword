@@ -5555,11 +5555,25 @@ impl<'a> Builder<'a> {
                     result.push((RetLoc::Vector(var), var));
                 }
                 // PowerPC64 / Cell PPU returns scalar floats and doubles in `ppc_f1`.
+                // Observe `RetLoc::Vector` only at returns `float_sites.returns`
+                // selected (matching AArch64 `v0` and x86-64 `xmm0`), keeping
+                // `RetLoc::Live` elsewhere so void/int functions do not fabricate
+                // bogus float returns from scratch `ppc_f1` values.
                 if kind == ReturnKind::Register
                     && let Some(var) = lookup("ppc_f1")
-                    && !result.iter().any(|(_, seen)| *seen == var)
                 {
-                    result.push((RetLoc::Vector(var), var));
+                    let hidden = self
+                        .instructions(block)
+                        .last()
+                        .is_some_and(|last| self.float_sites.returns.contains(&last.address));
+                    let loc = if hidden {
+                        RetLoc::Vector(var)
+                    } else {
+                        RetLoc::Live(var)
+                    };
+                    if !result.iter().any(|(_, seen)| *seen == var) {
+                        result.push((loc, var));
+                    }
                 }
                 if let Some(var) = memory {
                     result.push((RetLoc::Memory(var), var));

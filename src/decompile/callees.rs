@@ -3454,11 +3454,24 @@ impl CalleeNames {
             } else {
                 (1u8 << float_count).wrapping_sub(1)
             };
-            let is_void = !hidden_ret
-                && matches!(
-                    func.signature.ret.as_ref().map(|r| resolve_ty(r, &defs, 0)),
-                    None | Some(Ty::Void)
-                );
+            let resolved_ret = func.signature.ret.as_ref().map(|r| resolve_ty(r, &defs, 0));
+            let is_void = !hidden_ret && matches!(resolved_ret, None | Some(Ty::Void));
+            let float_return = if hidden_ret {
+                Some(None)
+            } else {
+                match resolved_ret {
+                    Some(Ty::Base {
+                        encoding: crate::types::model::Encoding::Float,
+                        size,
+                        ..
+                    }) => Some(
+                        u16::try_from(*size)
+                            .ok()
+                            .and_then(|s| super::calls::FloatLane::of_bits(s * 8)),
+                    ),
+                    _ => Some(None),
+                }
+            };
             if ppc_abi && !ordered_regs.is_empty() {
                 param_orders.push((func.low, ordered_regs));
             }
@@ -3471,6 +3484,8 @@ impl CalleeNames {
                     variadic: func.signature.variadic,
                     returns_void: is_void,
                     known_void: Some(is_void),
+                    float_return,
+                    libc_row: None,
                     from_dwarf: true,
                 },
             ));
@@ -3578,14 +3593,56 @@ impl CalleeNames {
         }
 
         // Materialize stripped summaries for functions without DWARF prototypes.
+        let family = Family::for_format(&self.format);
+        let ppc_abi = matches!(
+            self.architecture.as_str(),
+            "cell_ppu" | "cell-ppu" | "ppc64" | "ppc64le" | "powerpc64" | "powerpc64le"
+        );
+        let data_model = super::abi::AbiId::SysvAmd64.model().data_model;
         let mut inferred: Vec<(u64, CalleeSummary)> = Vec::with_capacity(graphs.len());
+        let mut itanium_orders: Vec<(u64, Vec<&'static str>)> = Vec::new();
         for (addr, _graph) in graphs {
             if self.dwarf_prototypes.contains_key(addr) {
                 continue;
             }
-            let Some(&(gpr_mask, float_mask, is_tail_forwarder)) = param_masks.get(addr) else {
+            let Some(&(mut gpr_mask, mut float_mask, is_tail_forwarder)) = param_masks.get(addr)
+            else {
                 continue;
             };
+            let raw_sym = self.functions.get(addr).map(Entry::raw);
+            let bare_sym = raw_sym.map(|s| s.strip_prefix('.').unwrap_or(s));
+            let libc_lookup = bare_sym
+                .zip(family)
+                .and_then(|(bare, fam)| protos::lookup(fam, None, bare));
+            let wide_variadic_fixed = bare_sym.and_then(|bare| match bare {
+                "swprintf" => Some(3u8),
+                "fwprintf" | "swscanf" | "fwscanf" => Some(2u8),
+                "wprintf" | "wscanf" => Some(1u8),
+                _ => None,
+            });
+            let mut variadic = false;
+            let mut libc_row = None;
+            let mut parameters = if gpr_mask != 0 {
+                (16 - gpr_mask.leading_zeros()) as u8
+            } else {
+                0
+            };
+            if let Some(found) = &libc_lookup
+                && found.prototype.is_variadic()
+                && let Some(proto) = convert(found.prototype, &self.format, &self.architecture)
+            {
+                variadic = true;
+                parameters = proto.parameters;
+                gpr_mask = (1u16 << parameters.min(8)).wrapping_sub(1);
+                float_mask = 0;
+                libc_row = Some(proto.row);
+            } else if let Some(fixed) = wide_variadic_fixed {
+                variadic = true;
+                parameters = fixed;
+                gpr_mask = (1u16 << fixed.min(8)).wrapping_sub(1);
+                float_mask = 0;
+            }
+
             let caller_info = caller_uses.get(addr).copied();
             let (returns_void, known_void) = match caller_info {
                 // At least one caller explicitly read `r3` or `f1`: definitely non-void.
@@ -3596,13 +3653,44 @@ impl CalleeNames {
                 Some((0, 0, 1)) => (true, None),
                 _ => (false, None),
             };
-            let parameters = if gpr_mask != 0 {
-                (16 - gpr_mask.leading_zeros()) as u8
-            } else {
-                0
+            let float_return = match caller_info {
+                Some((0, f1, _)) if f1 > 0 => {
+                    let lane = libc_lookup
+                        .as_ref()
+                        .and_then(|found| {
+                            match found.prototype.result_kinds(data_model).as_slice() {
+                                [super::abi::ParamKind::Float { bytes }] => {
+                                    super::calls::FloatLane::of_bits(u16::from(*bytes) * 8)
+                                }
+                                _ => None,
+                            }
+                        })
+                        .unwrap_or(super::calls::FloatLane::Double);
+                    Some(Some(lane))
+                }
+                Some((r3, 0, _)) if r3 > 0 => Some(None),
+                Some((0, 0, kills)) if kills >= 2 => Some(None),
+                _ => libc_lookup.as_ref().and_then(|found| {
+                    match found.prototype.result_kinds(data_model).as_slice() {
+                        [super::abi::ParamKind::Float { bytes }] => {
+                            Some(super::calls::FloatLane::of_bits(u16::from(*bytes) * 8))
+                        }
+                        [] | [super::abi::ParamKind::Integer { .. }] => Some(None),
+                        _ => None,
+                    }
+                }),
             };
-            if is_tail_forwarder && parameters == 0 && float_mask == 0 {
+            if is_tail_forwarder && parameters == 0 && float_mask == 0 && !variadic {
                 continue;
+            }
+            if ppc_abi
+                && !variadic
+                && float_mask != 0
+                && !self.dwarf_param_order.contains_key(addr)
+                && let Some(raw) = raw_sym
+                && let Some(order) = itanium_ppc_param_order(raw, gpr_mask, float_mask)
+            {
+                itanium_orders.push((*addr, order));
             }
             inferred.push((
                 *addr,
@@ -3610,9 +3698,11 @@ impl CalleeNames {
                     parameters,
                     gpr_mask,
                     float_mask,
-                    variadic: false,
+                    variadic,
                     returns_void,
                     known_void,
+                    float_return,
+                    libc_row,
                     from_dwarf: false,
                 },
             ));
@@ -3620,6 +3710,9 @@ impl CalleeNames {
 
         for (addr, summary) in inferred {
             self.dwarf_prototypes.entry(addr).or_insert(summary);
+        }
+        for (addr, order) in itanium_orders {
+            self.dwarf_param_order.entry(addr).or_insert(order);
         }
     }
 
@@ -4527,8 +4620,129 @@ struct CalleeSummary {
     variadic: bool,
     returns_void: bool,
     known_void: Option<bool>,
-    #[allow(dead_code)]
+    float_return: Option<Option<super::calls::FloatLane>>,
+    libc_row: Option<u32>,
     from_dwarf: bool,
+}
+
+/// Derive the ordered PowerPC64 / Cell PPU argument registers (`ppc_r3..r10`,
+/// `ppc_f1..f13`) from an Itanium C++ mangled symbol name when no DWARF
+/// parameter list is available, disambiguating member (`this` in `ppc_r3`) vs
+/// static/free functions using the observed `(gpr_mask, float_mask)` reads.
+fn itanium_ppc_param_order(
+    raw_symbol: &str,
+    gpr_mask: u16,
+    float_mask: u8,
+) -> Option<Vec<&'static str>> {
+    const PPC_INT_REGS: [&str; 8] = [
+        "ppc_r3", "ppc_r4", "ppc_r5", "ppc_r6", "ppc_r7", "ppc_r8", "ppc_r9", "ppc_r10",
+    ];
+    const PPC_FP_REGS: [&str; 13] = [
+        "ppc_f1", "ppc_f2", "ppc_f3", "ppc_f4", "ppc_f5", "ppc_f6", "ppc_f7", "ppc_f8", "ppc_f9",
+        "ppc_f10", "ppc_f11", "ppc_f12", "ppc_f13",
+    ];
+    let sym = raw_symbol.strip_prefix('.').unwrap_or(raw_symbol);
+    let mangled = sym.strip_prefix("__SCECGC__").unwrap_or(sym);
+    if !mangled.starts_with("_Z") {
+        return None;
+    }
+    let decoded = crate::classes::demangle::itanium_symbol(mangled)?;
+    if decoded.params.is_empty() {
+        return None;
+    }
+    let param_types: Vec<&str> = decoded.params.iter().map(String::as_str).collect();
+
+    let is_scalar_float = |ty: &str| -> bool {
+        if ty.contains('*') || ty.contains('&') || ty.contains('[') || ty.contains('(') {
+            return false;
+        }
+        let mut s = ty.trim();
+        loop {
+            let next = s
+                .strip_prefix("const ")
+                .or_else(|| s.strip_prefix("volatile "))
+                .or_else(|| s.strip_suffix(" const"))
+                .or_else(|| s.strip_suffix(" volatile"))
+                .map(str::trim);
+            match next {
+                Some(t) => s = t,
+                None => break,
+            }
+        }
+        matches!(s, "float" | "double" | "long double" | "__float128")
+    };
+
+    let build = |has_this: bool| -> (Vec<&'static str>, u16, u8) {
+        let mut regs = Vec::new();
+        let mut gpr_bits = 0u16;
+        let mut fp_bits = 0u8;
+        let mut slot = 0usize;
+        let mut fseq = 0usize;
+        if has_this {
+            regs.push(PPC_INT_REGS[0]);
+            gpr_bits |= 1;
+            slot = 1;
+        }
+        for &pty in &param_types {
+            if pty == "..." {
+                break;
+            }
+            if is_scalar_float(pty) {
+                if fseq < PPC_FP_REGS.len() {
+                    regs.push(PPC_FP_REGS[fseq]);
+                    if fseq < 8 {
+                        fp_bits |= 1u8 << fseq;
+                    }
+                }
+                fseq += 1;
+                slot += 1;
+            } else {
+                if slot < PPC_INT_REGS.len() {
+                    regs.push(PPC_INT_REGS[slot]);
+                    gpr_bits |= 1u16 << slot;
+                }
+                slot += 1;
+            }
+        }
+        (regs, gpr_bits, fp_bits)
+    };
+
+    let must_have_this = decoded.is_const
+        || decoded.structor.is_some()
+        || mangled.starts_with("_ZTh")
+        || mangled.starts_with("_ZTv")
+        || mangled.starts_with("_ZNK");
+    let maybe_member = decoded.scope.is_some();
+    let candidates: Vec<(Vec<&'static str>, u16, u8)> = if must_have_this {
+        vec![build(true)]
+    } else if maybe_member {
+        vec![build(true), build(false)]
+    } else {
+        vec![build(false)]
+    };
+
+    let observed_gprs = gpr_mask & 0xff;
+    let observed_fps = float_mask;
+    let mut best: Option<((u32, u32, usize), Vec<&'static str>)> = None;
+    for (regs, cand_gprs, cand_fps) in candidates {
+        if cand_fps == 0 {
+            continue;
+        }
+        let missing_fps = (observed_fps & !cand_fps).count_ones();
+        if missing_fps > 0 {
+            continue;
+        }
+        let missing_gprs = (observed_gprs & !cand_gprs).count_ones();
+        let unused_gprs = (cand_gprs & !observed_gprs).count_ones();
+        let score = (missing_gprs, unused_gprs, regs.len());
+        if best
+            .as_ref()
+            .is_none_or(|(best_score, _)| score < *best_score)
+        {
+            best = Some((score, regs));
+        }
+    }
+    best.and_then(|((missing, _, _), regs)| (missing == 0).then_some(regs))
 }
 
 /// Fast PowerPC64 big-endian machine-word register read/write summary.
@@ -5148,6 +5362,12 @@ impl CalleeSource for CalleeNames {
         self.dwarf_param_order.get(&address).cloned()
     }
 
+    fn known_float_return(&self, address: u64) -> Option<Option<super::calls::FloatLane>> {
+        self.dwarf_prototypes
+            .get(&address)
+            .and_then(|summary| summary.float_return)
+    }
+
     fn objc_arc_register(&self, address: u64) -> Option<ObjcArcRegister> {
         let entry = self.functions.get(&address)?;
         if entry.source != NameSource::ImportStub {
@@ -5484,20 +5704,31 @@ impl CalleeSource for CalleeNames {
             // A routine a library rule identified has its library's
             // declaration: the parameter count the rule's routine declares.
             Callee::Address(address) => {
+                if let Some(summary) = self.dwarf_prototypes.get(&address)
+                    && summary.from_dwarf
+                {
+                    return Some(Prototype {
+                        parameters: summary.parameters,
+                        variadic: summary.variadic,
+                        row: calls::DWARF_PROTO_ROW,
+                    });
+                }
+                if let Some(entry) = self.functions.get(&address)
+                    && entry.source != NameSource::Identified
+                    && let Some(proto) = self.library_prototype(entry)
+                {
+                    return Some(proto);
+                }
                 if let Some(summary) = self.dwarf_prototypes.get(&address) {
                     return Some(Prototype {
                         parameters: summary.parameters,
                         variadic: summary.variadic,
-                        row: if summary.from_dwarf {
-                            calls::DWARF_PROTO_ROW
-                        } else {
-                            calls::STRIPPED_SUMMARY_ROW
-                        },
+                        row: summary.libc_row.unwrap_or(calls::STRIPPED_SUMMARY_ROW),
                     });
                 }
                 let entry = self.functions.get(&address)?;
                 if entry.source != NameSource::Identified {
-                    return self.library_prototype(entry);
+                    return None;
                 }
                 self.identified
                     .get(&address)

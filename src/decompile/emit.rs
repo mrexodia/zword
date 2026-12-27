@@ -586,10 +586,32 @@ fn returned_under(
         RetLoc::Integer(var) if pair || returned_value(function, var, value) => Some((loc, value)),
         _ => None,
     });
-    let ppc_f1_entry = |var: VarId, value: ValueId| -> bool {
-        function.var_is(var, "ppc_f1")
-            && matches!(function.value(value).op, Op::LiveIn(_))
-            && integer.is_none_or(|(_, iv)| super::calls::leftover(function, iv, true))
+    let ppc_f1_returnable = |var: VarId, value: ValueId| -> bool {
+        if !function.var_is(var, "ppc_f1")
+            || !integer.is_none_or(|(_, iv)| super::calls::leftover(function, iv, true))
+        {
+            return false;
+        }
+        // `RetLoc::Vector(ppc_f1)` is only attached at returns selected by
+        // `float_sites.returns`; allow pass-through `LiveIn(ppc_f1)` and `Phi`s
+        // mixing `LiveIn(ppc_f1)`, call results, and computed values (e.g.
+        // `if (isnan(x)) return x;` merging with computed paths).
+        let mut seen: smallvec::SmallVec<[ValueId; 16]> = smallvec::SmallVec::new();
+        let mut work: smallvec::SmallVec<[(ValueId, u8); 16]> = smallvec::smallvec![(value, 0u8)];
+        while let Some((id, depth)) = work.pop() {
+            if seen.contains(&id) {
+                continue;
+            }
+            seen.push(id);
+            match &function.value(id).op {
+                Op::Unknown { .. } => return false,
+                Op::Phi { inputs, .. } if depth < 8 && seen.len() < 64 => {
+                    work.extend(inputs.iter().map(|&(_, input)| (input, depth + 1)));
+                }
+                _ => {}
+            }
+        }
+        true
     };
     let float = values.iter().find_map(|&(loc, value)| match loc {
         RetLoc::Vector(var)
@@ -598,7 +620,7 @@ fn returned_under(
                 || function.var_is(var, "arm_d0")
                 || function.var_is(var, "ppc_f1"))
                 && (function.result_in_d0.is_some()
-                    || ppc_f1_entry(var, value)
+                    || ppc_f1_returnable(var, value)
                     || returned_value(function, var, value)) =>
         {
             // The lane itself where the register holds it zero-extended;
