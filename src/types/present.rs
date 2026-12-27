@@ -805,6 +805,11 @@ struct Context<'a> {
     inferred_decl_edits: HashMap<usize, (String, LineEdit)>,
     /// Inferred locals that actually rewrote at least one field/deref access.
     inferred_local_used: std::collections::HashSet<String>,
+    /// Straight-line aliases `vN = <obj>->_vptr$` / `<obj>._vptr$` tracked
+    /// across lines within a block for indirect virtual-call folding.
+    vptr_aliases: HashMap<String, (String, &'static str)>,
+    /// Straight-line aliases `vN = <obj>->_vptr$[slot]` tracked within a block.
+    vslot_aliases: HashMap<String, (String, &'static str, u64)>,
     slots: BTreeMap<i64, Var>,
     globals: Arc<GlobalIndex>,
     tls_symbols: Arc<HashMap<i64, String>>,
@@ -1051,6 +1056,8 @@ impl Context<'_> {
             inferred_local_vars: _,
             inferred_decl_edits: _,
             inferred_local_used: _,
+            vptr_aliases: _,
+            vslot_aliases: _,
             current_line: _,
             line_scopes: _,
             slot_union_arms: _,
@@ -2601,6 +2608,8 @@ fn apply_inner(
         inferred_local_vars: std::collections::HashSet::new(),
         inferred_decl_edits: HashMap::new(),
         inferred_local_used: std::collections::HashSet::new(),
+        vptr_aliases: HashMap::new(),
+        vslot_aliases: HashMap::new(),
         slots: BTreeMap::new(),
         globals,
         tls_symbols,
@@ -11891,9 +11900,10 @@ impl Context<'_> {
         }
 
         // Fixed-point local struct-pointer propagation from typed pointer
-        // fields/globals (`uint32_t v3 = *(uint32_t*)...`) and pointer copies
+        // fields/globals (`uint32_t v3 = *(uint32_t*)...`,
+        // `uint64_t v1 = (uint64_t)*(uint32_t*)...`) and pointer copies
         // (`v2 = v1;`, `uint64_t v2 = (uint64_t)v1;`).
-        for _pass in 0..3 {
+        for _pass in 0..5 {
             let mut candidates: HashMap<String, Option<Ty>> = HashMap::new();
             for line in lines {
                 let text = line.text.as_str();
@@ -11907,7 +11917,7 @@ impl Context<'_> {
                 if !is_generated_local(lhs_var) || self.vars.contains_key(lhs_var) {
                     continue;
                 }
-                let rhs = rhs.trim().trim_end_matches(';').trim();
+                let rhs = strip_int_cast(rhs.trim().trim_end_matches(';').trim());
                 let rhs_ty = if rhs.starts_with("*(") {
                     Parser::new(rhs, 0)
                         .deref(0)
@@ -11915,8 +11925,7 @@ impl Context<'_> {
                         .and_then(|(_, node)| self.eval(&node, 0))
                         .and_then(|shown| shown.ty)
                 } else {
-                    let src = strip_int_cast(rhs);
-                    self.vars.get(src).map(|v| v.ty.clone())
+                    self.vars.get(rhs).map(|v| v.ty.clone())
                 };
                 let struct_ptr = rhs_ty.filter(|ty| {
                     matches!(self.strip(ty), Ty::Pointer { to, .. }
@@ -12122,8 +12131,57 @@ impl Context<'_> {
         }
 
         // 2. Cell PPU `.opd` indirect / virtual call collapsing.
-        if self.abi.name.starts_with("cell-ppu") && text.contains("((uint64_t (*)())") {
-            text = fold_cell_ppu_opd_calls(&text, &self.vars, &self.vtable_slots, &self.resolvers);
+        if self.abi.name.starts_with("cell-ppu") {
+            let cur_trimmed = text.trim();
+            if cur_trimmed.ends_with(':')
+                || cur_trimmed.starts_with('}')
+                || cur_trimmed.starts_with("else")
+                || cur_trimmed.starts_with("case ")
+                || cur_trimmed.starts_with("default:")
+            {
+                self.vptr_aliases.clear();
+                self.vslot_aliases.clear();
+            }
+            if text.contains("(*)())") {
+                text = fold_cell_ppu_opd_calls(
+                    &text,
+                    &self.vars,
+                    &self.vtable_slots,
+                    &self.resolvers,
+                    &self.vptr_aliases,
+                    &self.vslot_aliases,
+                );
+            }
+            // Update straight-line vptr / vslot local aliases from the
+            // rendered line (`uint64_t v2 = (uint64_t)this->_vptr$;` or
+            // `uint64_t v24 = (uint64_t)(uint32_t)this->_vptr$[3];`).
+            let post_trimmed = text.trim();
+            if let Some((lhs_var, rhs)) = parse_simple_local_assign(post_trimmed) {
+                let lhs_owned = lhs_var.to_owned();
+                let rhs_clean = strip_int_cast(rhs.trim().trim_end_matches(';').trim());
+                self.vptr_aliases.remove(&lhs_owned);
+                self.vslot_aliases.remove(&lhs_owned);
+                self.vptr_aliases.retain(|_, (obj, _)| {
+                    obj != lhs_var
+                        && !obj.starts_with(&format!("{lhs_var}->"))
+                        && !obj.starts_with(&format!("{lhs_var}."))
+                });
+                self.vslot_aliases.retain(|_, (obj, _, _)| {
+                    obj != lhs_var
+                        && !obj.starts_with(&format!("{lhs_var}->"))
+                        && !obj.starts_with(&format!("{lhs_var}."))
+                });
+                if let Some((obj, sep, slot)) = parse_vptr_slot_expr(rhs_clean) {
+                    self.vslot_aliases
+                        .insert(lhs_owned, (obj.to_owned(), sep, slot));
+                } else if let Some((obj, sep)) = parse_vptr_base_expr(rhs_clean) {
+                    self.vptr_aliases.insert(lhs_owned, (obj.to_owned(), sep));
+                }
+            }
+            if post_trimmed.ends_with('{') {
+                self.vptr_aliases.clear();
+                self.vslot_aliases.clear();
+            }
         }
 
         // 3 & 4. Direct-callee DWARF signature enum args & variadic format capping.
@@ -12445,6 +12503,10 @@ fn is_generated_local(name: &str) -> bool {
 fn strip_int_cast(s: &str) -> &str {
     let mut cur = s.trim();
     loop {
+        if cur.starts_with('(') && find_matching_paren(cur, 0) == Some(cur.len() - 1) {
+            cur = cur[1..cur.len() - 1].trim();
+            continue;
+        }
         if let Some(rest) = cur.strip_prefix('(')
             && let Some(close) = rest.find(')')
         {
@@ -12703,79 +12765,164 @@ fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
     None
 }
 
+/// Finds the next function-pointer cast prefix `((<ret_ty> (*)())` in `s`,
+/// returning `(start_of_outer_paren, end_of_cast_prefix)`.
+fn find_fn_ptr_cast(s: &str) -> Option<(usize, usize)> {
+    const MARKER: &str = "(*)())";
+    let mut search = 0;
+    while let Some(rel) = s[search..].find(MARKER) {
+        let marker_at = search + rel;
+        let prefix_end = marker_at + MARKER.len();
+        // Walk back from `marker_at` across `<ret_ty> ` to `((`.
+        let before = &s[..marker_at];
+        if let Some(open) = before.rfind("((") {
+            let ret_ty = before[open + 2..].trim();
+            if !ret_ty.is_empty()
+                && ret_ty
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b' ' | b'*'))
+            {
+                return Some((open, prefix_end));
+            }
+        }
+        search = prefix_end;
+    }
+    None
+}
+
+/// Parses `<obj>->_vptr$[<slot>]`, `<obj>._vptr$[<slot>]`, `*<obj>->_vptr$`,
+/// or `*<obj>._vptr$` (after stripping integer casts / outer parens).
+fn parse_vptr_slot_expr(expr: &str) -> Option<(&str, &'static str, u64)> {
+    let cur = strip_int_cast(expr);
+    if let Some(deref) = cur.strip_prefix('*') {
+        let (obj, sep) = parse_vptr_base_expr(deref)?;
+        return Some((obj, sep, 0));
+    }
+    for (pat, sep) in [("->_vptr$[", "->"), ("._vptr$[", ".")] {
+        if let Some(vp_pos) = cur.find(pat) {
+            let idx_start = vp_pos + pat.len();
+            if let Some(close_br) = cur[idx_start..].find(']')
+                && idx_start + close_br + 1 == cur.len()
+                && let Ok(slot) = cur[idx_start..idx_start + close_br].parse::<u64>()
+            {
+                let obj = strip_int_cast(&cur[..vp_pos]);
+                if !obj.is_empty() {
+                    return Some((obj, sep, slot));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parses `<obj>->_vptr$` or `<obj>._vptr$`.
+fn parse_vptr_base_expr(expr: &str) -> Option<(&str, &'static str)> {
+    let cur = strip_int_cast(expr);
+    if let Some(obj) = cur.strip_suffix("->_vptr$") {
+        let clean = strip_int_cast(obj);
+        if !clean.is_empty() {
+            return Some((clean, "->"));
+        }
+    }
+    if let Some(obj) = cur.strip_suffix("._vptr$") {
+        let clean = strip_int_cast(obj);
+        if !clean.is_empty() {
+            return Some((clean, "."));
+        }
+    }
+    None
+}
+
 /// Collapses PS3 Cell PPU `.opd` double-dereference indirect/virtual calls:
-/// `((uint64_t (*)())(uint64_t)*(uint32_t*)((uint64_t)*(uint32_t*)(<inner>)))`
-/// into readable `this->_vptr$[idx /* Method */]` or `(*(void (***)())obj)[idx]`.
+/// `((<ret> (*)())(uint64_t)*(uint32_t*)((uint64_t)*(uint32_t*)(<inner>)))`
+/// into readable `this->_vptr$->Method`, `this->m_Sub._vptr$->Method`,
+/// `this->_vptr$[idx]`, or `(*(void (***)())obj)[idx]`.
 fn fold_cell_ppu_opd_calls(
     text: &str,
     vars: &HashMap<String, Var>,
     vtable_slots: &HashMap<(String, u64), String>,
     resolvers: &Resolvers<'_>,
+    vptr_aliases: &HashMap<String, (String, &'static str)>,
+    vslot_aliases: &HashMap<String, (String, &'static str, u64)>,
 ) -> String {
-    const PREFIX: &str = "((uint64_t (*)())";
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
-    while let Some(rel) = text[cursor..].find(PREFIX) {
-        let start = cursor + rel;
+    while let Some((rel_start, rel_prefix_end)) = find_fn_ptr_cast(&text[cursor..]) {
+        let start = cursor + rel_start;
+        let prefix_end = cursor + rel_prefix_end;
         let Some(outer_close) = find_matching_paren(text, start) else {
             break;
         };
-        let body = text[start + PREFIX.len()..outer_close].trim();
-        let after_cast = body.strip_prefix("(uint64_t)").unwrap_or(body).trim();
-        if let Some(opd_ptr_expr) = after_cast.strip_prefix("*(uint32_t*)")
-            && opd_ptr_expr.starts_with('(')
-            && find_matching_paren(opd_ptr_expr, 0) == Some(opd_ptr_expr.len() - 1)
-        {
-            let opd_inner = opd_ptr_expr[1..opd_ptr_expr.len() - 1].trim();
-            let opd_inner = opd_inner
-                .strip_prefix("(uint64_t)")
-                .unwrap_or(opd_inner)
-                .trim();
+        let body = text[prefix_end..outer_close].trim();
+        let after_cast = strip_int_cast(body);
+
+        // Case 0: direct single-deref vtable slot already typed by `eval`:
+        // `((void (*)())(uint32_t)this->m_Allocator._vptr$[5])` or `((void (*)())*v12->_vptr$)`.
+        if let Some((obj, sep, slot)) = parse_vptr_slot_expr(after_cast) {
+            let method_note = lookup_vtable_method(obj, slot * 4, vars, vtable_slots, resolvers);
+            let folded = format_vtable_call(obj, sep, slot, method_note.as_deref());
+            out.push_str(&text[cursor..start]);
+            out.push_str(&folded);
+            cursor = outer_close + 1;
+            continue;
+        }
+
+        // Case 1+: `.opd` descriptor dereference `*(uint32_t*)(<opd_inner>)` or `*(uint32_t*)<var>`.
+        if let Some(opd_ptr_expr) = after_cast.strip_prefix("*(uint32_t*)") {
+            let opd_ptr_expr = opd_ptr_expr.trim();
+            let opd_inner = strip_int_cast(opd_ptr_expr);
+
             // Case A: `Context::eval` already rewrote the inner vtable load to
-            // `<obj>->_vptr$[<slot>]` (e.g. `this->_vptr$[174]`).
-            if let Some(vp_pos) = opd_inner.find("->_vptr$[")
-                && let Some(close_br) = opd_inner[vp_pos + 9..].find(']')
-                && vp_pos + 9 + close_br + 1 == opd_inner.len()
-                && let Ok(slot) = opd_inner[vp_pos + 9..vp_pos + 9 + close_br].parse::<u64>()
-            {
-                let obj = &opd_inner[..vp_pos];
-                let byte_off = slot * 4;
-                let clean_obj = strip_int_cast(obj);
+            // `<obj>->_vptr$[<slot>]`, `<obj>._vptr$[<slot>]`, or `*<obj>->_vptr$`.
+            if let Some((obj, sep, slot)) = parse_vptr_slot_expr(opd_inner) {
                 let method_note =
-                    lookup_vtable_method(clean_obj, byte_off, vars, vtable_slots, resolvers);
-                let folded = format_vtable_call(clean_obj, slot, method_note.as_deref());
+                    lookup_vtable_method(obj, slot * 4, vars, vtable_slots, resolvers);
+                let folded = format_vtable_call(obj, sep, slot, method_note.as_deref());
                 out.push_str(&text[cursor..start]);
                 out.push_str(&folded);
                 cursor = outer_close + 1;
                 continue;
             }
+
+            // Case A2: hoisted vtable slot alias (`v24 = this->_vptr$[3]; ((void (*)())*(uint32_t*)v24)(...)`).
+            if let Some((obj, sep, slot)) = vslot_aliases.get(opd_inner) {
+                let method_note =
+                    lookup_vtable_method(obj, slot * 4, vars, vtable_slots, resolvers);
+                let folded = format_vtable_call(obj, sep, *slot, method_note.as_deref());
+                out.push_str(&text[cursor..start]);
+                out.push_str(&folded);
+                cursor = outer_close + 1;
+                continue;
+            }
+
             // Case B: raw double-deref `*(uint32_t*)(<base> + <off>)`.
             if let Some(vslot_expr) = opd_inner.strip_prefix("*(uint32_t*)") {
-                let vslot_trimmed = if vslot_expr.starts_with('(')
-                    && find_matching_paren(vslot_expr, 0) == Some(vslot_expr.len() - 1)
-                {
-                    vslot_expr[1..vslot_expr.len() - 1].trim()
-                } else {
-                    vslot_expr.trim()
-                };
+                let vslot_trimmed = strip_int_cast(vslot_expr.trim());
                 let (base_part, byte_off) = split_trailing_add_const(vslot_trimmed);
-                let base_clean = strip_outer_u64_cast(base_part);
-                let folded = if let Some(obj) = base_clean.strip_suffix("->_vptr$")
+                let base_clean = strip_int_cast(base_part);
+                let folded = if let Some((obj, sep)) = parse_vptr_base_expr(base_clean)
                     && byte_off % 4 == 0
                 {
                     let slot = byte_off / 4;
                     let method_note =
                         lookup_vtable_method(obj, byte_off, vars, vtable_slots, resolvers);
-                    format_vtable_call(obj, slot, method_note.as_deref())
+                    format_vtable_call(obj, sep, slot, method_note.as_deref())
+                } else if let Some((obj, sep)) = vptr_aliases.get(base_clean)
+                    && byte_off % 4 == 0
+                {
+                    let slot = byte_off / 4;
+                    let method_note =
+                        lookup_vtable_method(obj, byte_off, vars, vtable_slots, resolvers);
+                    format_vtable_call(obj, sep, slot, method_note.as_deref())
                 } else if let Some(deref_vptr) = base_clean.strip_prefix("*(uint32_t*)")
                     && byte_off % 4 == 0
                 {
-                    let obj = strip_outer_u64_cast(deref_vptr.trim());
+                    let obj = strip_int_cast(deref_vptr.trim());
                     let slot = byte_off / 4;
                     if let Some(m) =
                         lookup_vtable_method(obj, byte_off, vars, vtable_slots, resolvers)
                     {
-                        format_vtable_call(obj, slot, Some(&m))
+                        format_vtable_call(obj, "->", slot, Some(&m))
                     } else {
                         format!("(*(void (***)()){obj})[{slot}]")
                     }
@@ -12787,6 +12934,33 @@ fn fold_cell_ppu_opd_calls(
                 cursor = outer_close + 1;
                 continue;
             }
+
+            // Case B2: single-deref hoisted vtable pointer (`v2 = this->_vptr$; ((void (*)())*(uint32_t*)(v2 + 0x48))(...)`).
+            let (base_part, byte_off) = split_trailing_add_const(opd_inner);
+            let base_clean = strip_int_cast(base_part);
+            if byte_off % 4 == 0 {
+                if let Some((obj, sep)) = vptr_aliases.get(base_clean) {
+                    let slot = byte_off / 4;
+                    let method_note =
+                        lookup_vtable_method(obj, byte_off, vars, vtable_slots, resolvers);
+                    let folded = format_vtable_call(obj, sep, slot, method_note.as_deref());
+                    out.push_str(&text[cursor..start]);
+                    out.push_str(&folded);
+                    cursor = outer_close + 1;
+                    continue;
+                }
+                if let Some((obj, sep)) = parse_vptr_base_expr(base_clean) {
+                    let slot = byte_off / 4;
+                    let method_note =
+                        lookup_vtable_method(obj, byte_off, vars, vtable_slots, resolvers);
+                    let folded = format_vtable_call(obj, sep, slot, method_note.as_deref());
+                    out.push_str(&text[cursor..start]);
+                    out.push_str(&folded);
+                    cursor = outer_close + 1;
+                    continue;
+                }
+            }
+
             // Case C: general `.opd` function pointer dereference `((void (*)())opd_inner)`.
             if !opd_inner.is_empty() && !opd_inner.contains("/*") {
                 let folded = format!("((void (*)()){opd_inner})");
@@ -12796,29 +12970,14 @@ fn fold_cell_ppu_opd_calls(
                 continue;
             }
         }
-        out.push_str(&text[cursor..start + PREFIX.len()]);
-        cursor = start + PREFIX.len();
+        out.push_str(&text[cursor..prefix_end]);
+        cursor = prefix_end;
     }
     if cursor == 0 {
         return text.to_owned();
     }
     out.push_str(&text[cursor..]);
     out
-}
-
-fn strip_outer_u64_cast(s: &str) -> &str {
-    let mut cur = s.trim();
-    loop {
-        if cur.starts_with('(') && find_matching_paren(cur, 0) == Some(cur.len() - 1) {
-            cur = cur[1..cur.len() - 1].trim();
-            continue;
-        }
-        if let Some(rest) = cur.strip_prefix("(uint64_t)") {
-            cur = rest.trim();
-            continue;
-        }
-        return cur;
-    }
 }
 
 fn split_trailing_add_const(s: &str) -> (&str, u64) {
@@ -12836,11 +12995,11 @@ fn split_trailing_add_const(s: &str) -> (&str, u64) {
     (s, 0)
 }
 
-fn format_vtable_call(obj: &str, slot: u64, method: Option<&str>) -> String {
+fn format_vtable_call(obj: &str, sep: &str, slot: u64, method: Option<&str>) -> String {
     match method {
-        Some("__cxa_pure_virtual") => format!("{obj}->_vptr$[{slot} /* pure_virtual */]"),
-        Some(m) if !m.is_empty() => format!("{obj}->_vptr$->{m}"),
-        _ => format!("{obj}->_vptr$[{slot}]"),
+        Some("__cxa_pure_virtual") => format!("{obj}{sep}_vptr$[{slot} /* pure_virtual */]"),
+        Some(m) if !m.is_empty() => format!("{obj}{sep}_vptr$->{m}"),
+        _ => format!("{obj}{sep}_vptr$[{slot}]"),
     }
 }
 
@@ -12877,11 +13036,16 @@ fn resolve_expr_ty(
     {
         return Some(var.ty.clone());
     }
-    // Walk member access chains (`this->m_pMgr`, `v1->m_sub.m_handler`).
+    // Walk member access chains (`this->m_pMgr`, `v1->m_sub.m_handler`,
+    // `this->m_Work.m_RelatedBases.m_Allocator`).
     let mut parts: Vec<&str> = Vec::new();
     let mut rest = trimmed;
     loop {
-        if let Some(idx) = rest.find("->").or_else(|| rest.find('.')) {
+        let next_sep = match (rest.find("->"), rest.find('.')) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if let Some(idx) = next_sep {
             let sep_len = if rest[idx..].starts_with("->") { 2 } else { 1 };
             parts.push(rest[..idx].trim());
             rest = rest[idx + sep_len..].trim();
@@ -12901,21 +13065,23 @@ fn resolve_expr_ty(
         let field_name = field_raw.split('[').next().unwrap_or(field_raw).trim();
         let class_name = unwrap_class_name(cur_ty, resolvers)?;
         let mut found = None;
-        let mut search_class = class_name;
-        for _ in 0..8 {
+        let mut queue = std::collections::VecDeque::from([class_name]);
+        let mut seen = std::collections::HashSet::new();
+        while let Some(search_class) = queue.pop_front() {
+            if seen.len() >= 32 || !seen.insert(search_class.clone()) {
+                continue;
+            }
             let Some(def) = resolvers.lookup(DefKind::Struct, &search_class) else {
-                break;
+                continue;
             };
             if let Some(f) = def.fields.iter().find(|f| f.name == field_name) {
                 found = Some(f.ty.clone());
                 break;
             }
-            if let Some(base) = def.fields.iter().find(|f| f.name == "__base_0")
-                && let Some(bn) = unwrap_class_name(base.ty.clone(), resolvers)
-            {
-                search_class = bn;
-            } else {
-                break;
+            for base in def.fields.iter().filter(|f| f.name.starts_with("__base_")) {
+                if let Some(bn) = unwrap_class_name(base.ty.clone(), resolvers) {
+                    queue.push_back(bn);
+                }
             }
         }
         cur_ty = found?;
@@ -23620,13 +23786,20 @@ mod tests {
             },
         );
         let mut vslots = HashMap::new();
+        vslots.insert(("Demo::Handler".to_owned(), 0), "Init".to_owned());
         vslots.insert(("Demo::Handler".to_owned(), 174 * 4), "OnReload".to_owned());
+        let mut vptr_aliases = HashMap::new();
+        vptr_aliases.insert("v2".to_owned(), ("this".to_owned(), "->"));
+        let mut vslot_aliases = HashMap::new();
+        vslot_aliases.insert("v24".to_owned(), ("this".to_owned(), "->", 174));
         assert_eq!(
             fold_cell_ppu_opd_calls(
                 "    ((uint64_t (*)())(uint64_t)*(uint32_t*)((uint64_t)this->_vptr$[174]))(this);",
                 &vars,
                 &vslots,
                 &resolvers,
+                &vptr_aliases,
+                &vslot_aliases,
             ),
             "    this->_vptr$->OnReload(this);"
         );
@@ -23636,6 +23809,41 @@ mod tests {
                 &vars,
                 &vslots,
                 &resolvers,
+                &vptr_aliases,
+                &vslot_aliases,
+            ),
+            "    this->_vptr$->OnReload(this);"
+        );
+        assert_eq!(
+            fold_cell_ppu_opd_calls(
+                "    ((void (*)())(uint32_t)*this->_vptr$)(this);",
+                &vars,
+                &vslots,
+                &resolvers,
+                &vptr_aliases,
+                &vslot_aliases,
+            ),
+            "    this->_vptr$->Init(this);"
+        );
+        assert_eq!(
+            fold_cell_ppu_opd_calls(
+                "    ((void (*)())*(uint32_t*)(v2 + 0x2b8))(this);",
+                &vars,
+                &vslots,
+                &resolvers,
+                &vptr_aliases,
+                &vslot_aliases,
+            ),
+            "    this->_vptr$->OnReload(this);"
+        );
+        assert_eq!(
+            fold_cell_ppu_opd_calls(
+                "    ((void (*)())*(uint32_t*)v24)(this);",
+                &vars,
+                &vslots,
+                &resolvers,
+                &vptr_aliases,
+                &vslot_aliases,
             ),
             "    this->_vptr$->OnReload(this);"
         );

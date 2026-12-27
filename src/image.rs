@@ -7019,7 +7019,8 @@ impl Image {
                     | crate::riscv::RV32_ARCHITECTURE
                     | crate::power::PPC64LE_ARCHITECTURE
                     | crate::power::PPC64_ARCHITECTURE
-                    | crate::power::PPC32_ARCHITECTURE => self.frame_layout()?,
+                    | crate::power::PPC32_ARCHITECTURE
+                    | crate::power::CELL_PPU_ARCHITECTURE => self.frame_layout()?,
                     _ => return None,
                 };
                 if self.info.format != "elf" || self.elf_metadata.unwind_headers.is_empty() {
@@ -7045,6 +7046,20 @@ impl Image {
     /// full (at most `pe_eh::MAX_DIRECTORY_ROWS` rows). A row whose end is
     /// not after its start is left out. Read once; only the no-return
     /// closure of `analysis::settles_pe_noreturn_closure` asks.
+    /// Whether this is a PS3 Cell PPU ELF image built without `.eh_frame` /
+    /// `.gcc_except_table` / `PT_GNU_EH_FRAME` unwind tables (no C++ exception
+    /// landing pads can catch a noreturn call inside such an image).
+    pub(crate) fn cell_ppu_without_unwind_tables(&self) -> bool {
+        self.info.format == "elf"
+            && self.info.architecture == crate::power::CELL_PPU_ARCHITECTURE
+            && self.elf_metadata.unwind_headers.is_empty()
+            && !self
+                .info
+                .segments
+                .iter()
+                .any(|s| matches!(s.name.as_deref(), Some(".eh_frame" | ".gcc_except_table")))
+    }
+
     pub(crate) fn pe_x64_handler_cover(&self) -> Option<&crate::unwind_fragments::PeHandlerCover> {
         self.function_evidence
             .pe_x64_handler_cover

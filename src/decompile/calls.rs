@@ -1045,6 +1045,12 @@ pub trait CalleeSource {
         None
     }
 
+    /// Ordered argument registers declared by debug info (e.g. DWARF) for the
+    /// function at `address`, resolving mixed-class parameter ordering.
+    fn dwarf_parameter_registers(&self, _address: u64) -> Option<Vec<&'static str>> {
+        None
+    }
+
     /// Semantic row 98 only (`itanium_names`). `shown` is the name this
     /// source printed for `which` and it is still a mangled Itanium name:
     /// the answer is the decoded spelling of the table's own name

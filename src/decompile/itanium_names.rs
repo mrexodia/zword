@@ -1117,6 +1117,34 @@ impl CalleeSource for ItaniumNames<'_> {
     fn itanium_questions(&self) -> super::calls::ItaniumQuestions<'_> {
         self.questions()
     }
+
+    fn power_save_millicode(&self, address: u64) -> Option<crate::power_ir::PowerSaveMillicode> {
+        self.inner.power_save_millicode(address)
+    }
+
+    fn power_toc(&self) -> Option<u64> {
+        self.inner.power_toc()
+    }
+
+    fn power_toc_slot_u32(&self, address: u64) -> Option<u32> {
+        self.inner.power_toc_slot_u32(address)
+    }
+
+    fn power_toc_slot_u64(&self, address: u64) -> Option<u64> {
+        self.inner.power_toc_slot_u64(address)
+    }
+
+    fn dwarf_parameter_registers(&self, address: u64) -> Option<Vec<&'static str>> {
+        self.inner.dwarf_parameter_registers(address)
+    }
+
+    fn parameter_gpr_mask(&self, callee: &Callee<'_>) -> Option<u16> {
+        self.inner.parameter_gpr_mask(callee)
+    }
+
+    fn known_returns_void(&self, callee: &Callee<'_>) -> Option<bool> {
+        self.inner.known_returns_void(callee)
+    }
 }
 
 #[cfg(test)]
