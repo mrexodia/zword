@@ -587,13 +587,20 @@ fn returned_under(
         RetLoc::Integer(var) if pair || returned_value(function, var, value) => Some((loc, value)),
         _ => None,
     });
+    let ppc_f1_entry = |var: VarId, value: ValueId| -> bool {
+        function.var_is(var, "ppc_f1")
+            && matches!(function.value(value).op, Op::LiveIn(_))
+            && integer.is_none_or(|(_, iv)| super::calls::leftover(function, iv, true))
+    };
     let float = values.iter().find_map(|&(loc, value)| match loc {
         RetLoc::Vector(var)
             if (function.var_is(var, "xmm0")
                 || function.var_is(var, "v0")
                 || function.var_is(var, "arm_d0")
                 || function.var_is(var, "ppc_f1"))
-                && (function.result_in_d0.is_some() || returned_value(function, var, value)) =>
+                && (function.result_in_d0.is_some()
+                    || ppc_f1_entry(var, value)
+                    || returned_value(function, var, value)) =>
         {
             // The lane itself where the register holds it zero-extended;
             // nothing where it holds a vector.

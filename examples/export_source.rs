@@ -491,6 +491,54 @@ fn main() {
         }
         None
     };
+    // Pre-index class inheritance offsets `(derived_class, byte_offset) -> base_class`
+    // so secondary vtables (`offset_to_top < 0`) inside `_ZTV...` map directly
+    // to their secondary base interfaces (e.g. `Button` at +0xec -> `IButton`).
+    let mut direct_bases: HashMap<String, Vec<(u64, String)>> = HashMap::new();
+    let mut primary_base: HashMap<String, String> = HashMap::new();
+    for td in &dinfo.types {
+        if td.kind == zword::types::model::DefKind::Struct {
+            for f in &td.fields {
+                if f.name.starts_with("__base_")
+                    && let zword::types::model::Ty::Named {
+                        kind: zword::types::model::DefKind::Struct,
+                        name: base_name,
+                    } = &f.ty
+                {
+                    direct_bases
+                        .entry(td.name.clone())
+                        .or_default()
+                        .push((f.offset, base_name.clone()));
+                    if f.name == "__base_0" && f.offset == 0 {
+                        primary_base.insert(td.name.clone(), base_name.clone());
+                    }
+                }
+            }
+        }
+    }
+    let resolve_base_at_offset = |root: &str, target_off: u64| -> Option<String> {
+        let mut stack: Vec<(&str, u64)> = vec![(root, 0)];
+        let mut visited = 0usize;
+        while let Some((cls, cur_off)) = stack.pop() {
+            if visited >= 64 {
+                break;
+            }
+            visited += 1;
+            if let Some(bases) = direct_bases.get(cls) {
+                for (off, base_name) in bases {
+                    let total = cur_off.saturating_add(*off);
+                    if total == target_off && *off > 0 {
+                        return Some(base_name.clone());
+                    }
+                    if total <= target_off {
+                        stack.push((base_name.as_str(), total));
+                    }
+                }
+            }
+        }
+        None
+    };
+
     let is_cell_ppu = matches!(img.info.architecture.as_str(), "cell_ppu" | "cell-ppu");
     for sym in obj.symbols() {
         let Ok(raw) = sym.name() else {
@@ -532,10 +580,34 @@ fn main() {
                     let opd_range = obj
                         .section_by_name(".opd")
                         .map(|s| (s.address(), s.address() + s.size()));
-                    let entries_bytes = (sym.size() - 8).min(4096);
-                    let mut off = 0u64;
-                    while off + 4 <= entries_bytes {
-                        if let Some(opd_ptr) = read_be_u32(vptr_addr + off)
+                    let primary_ti = read_be_u32(sym.address() + 4).unwrap_or(0);
+                    let total_bytes = sym.size().min(16384);
+                    let mut pos = 8u64;
+                    let mut slot_off = 0u64;
+                    let mut cur_class: Option<String> = Some(class_name.to_owned());
+                    while pos + 4 <= total_bytes {
+                        // Detect start of a secondary sub-vtable:
+                        // `[offset_to_top: i32 (< 0), typeinfo_ptr: u32 (== primary_ti)]`.
+                        if pos + 8 <= total_bytes
+                            && let Some(raw_ott) = read_be_u32(sym.address() + pos)
+                            && let Some(raw_ti) = read_be_u32(sym.address() + pos + 4)
+                        {
+                            let ott = raw_ott as i32;
+                            if ott < 0
+                                && ott >= -0x10_0000
+                                && raw_ti == primary_ti
+                                && (primary_ti != 0
+                                    || resolve_base_at_offset(class_name, (-ott) as u64).is_some())
+                            {
+                                let delta = (-ott) as u64;
+                                cur_class = resolve_base_at_offset(class_name, delta);
+                                slot_off = 0;
+                                pos += 8;
+                                continue;
+                            }
+                        }
+                        if let Some(target_class) = &cur_class
+                            && let Some(opd_ptr) = read_be_u32(sym.address() + pos)
                             && opd_ptr != 0
                         {
                             let ptr = u64::from(opd_ptr);
@@ -549,7 +621,7 @@ fn main() {
                                 ptr
                             };
                             if let Some(method) = code_short_names.get(&code) {
-                                let key = (class_name.to_owned(), off);
+                                let key = (target_class.clone(), slot_off);
                                 if method != "__cxa_pure_virtual"
                                     || !vtable_slots.contains_key(&key)
                                 {
@@ -557,7 +629,8 @@ fn main() {
                                 }
                             }
                         }
-                        off += 4;
+                        slot_off += 4;
+                        pos += 4;
                     }
                 }
             }
@@ -600,44 +673,45 @@ fn main() {
             vtable_slots.insert(key, method.clone());
         }
     }
-    // Propagate concrete derived-class vtable method names up to pure-virtual
-    // primary-base (`__base_0` at offset 0) slots. In C++ single primary
-    // inheritance, a concrete override at slot `off` shares the exact method
-    // name of the pure-virtual base slot (excluding destructors `~Class`).
-    let mut primary_base: HashMap<String, String> = HashMap::new();
-    for td in &dinfo.types {
-        if td.kind == zword::types::model::DefKind::Struct
-            && let Some(base) = td
-                .fields
-                .iter()
-                .find(|f| f.name == "__base_0" && f.offset == 0)
-            && let zword::types::model::Ty::Named {
-                kind: zword::types::model::DefKind::Struct,
-                name: base_name,
-            } = &base.ty
-        {
-            primary_base.insert(td.name.clone(), base_name.clone());
-        }
-    }
+    // Propagate concrete derived-class vtable method names up to primary-base
+    // (`__base_0` at offset 0) slots:
+    // 1. Overwrite explicit `__cxa_pure_virtual` slots on bases that have `_ZTV`.
+    // 2. For abstract bases without `_ZTV`, fill missing slots when all derived
+    //    classes providing a concrete method at `(base, off)` agree on the name.
     let concrete_slots: Vec<(String, u64, String)> = vtable_slots
         .iter()
         .filter(|(_, m)| !m.is_empty() && *m != "__cxa_pure_virtual" && !m.starts_with('~'))
         .map(|((c, off), m)| (c.clone(), *off, m.clone()))
         .collect();
-    for (derived, off, method) in concrete_slots {
+    let mut consensus: HashMap<(String, u64), Option<String>> = HashMap::new();
+    for (derived, off, method) in &concrete_slots {
         let mut cur = derived.as_str();
         for _ in 0..8 {
             let Some(base) = primary_base.get(cur) else {
                 break;
             };
-            let key = (base.clone(), off);
+            let key = (base.clone(), *off);
             if vtable_slots
                 .get(&key)
                 .is_some_and(|existing| existing == "__cxa_pure_virtual")
             {
-                vtable_slots.insert(key, method.clone());
+                vtable_slots.insert(key.clone(), method.clone());
+            } else if !vtable_slots.contains_key(&key) {
+                consensus
+                    .entry(key)
+                    .and_modify(|slot| {
+                        if slot.as_deref() != Some(method.as_str()) {
+                            *slot = None;
+                        }
+                    })
+                    .or_insert_with(|| Some(method.clone()));
             }
             cur = base.as_str();
+        }
+    }
+    for (key, method_opt) in consensus {
+        if let Some(method) = method_opt {
+            vtable_slots.entry(key).or_insert(method);
         }
     }
     let batch_types = zword::types::present::BatchContext::new(&ann_set).map(|bt| {

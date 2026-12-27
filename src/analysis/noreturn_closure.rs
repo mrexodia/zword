@@ -1205,7 +1205,7 @@ fn handler_free(image: &Image, target: u64, graph: &FunctionGraph) -> bool {
         .unwind_cover()
         .or_else(|| image.pe_x64_handler_cover().map(|pe| &pe.cover))
     else {
-        return false;
+        return image.cell_ppu_without_unwind_tables();
     };
     cover.handler_free(target) && calls.all(|address| cover.handler_free(address))
 }

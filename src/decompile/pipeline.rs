@@ -3932,7 +3932,11 @@ fn typed_text(
         && !(profile.has_outputs_025_later()
             && side
                 .and_then(|side| calls::stub_parameters(function.entry, side, callees))
-                .is_some_and(|declared| summary.order_parameters(&declared)));
+                .is_some_and(|declared| summary.order_parameters(&declared)))
+        // Debug info (e.g. DWARF) already gives the exact C parameter order.
+        && !callees
+            .dwarf_parameter_registers(function.entry)
+            .is_some_and(|declared| summary.order_declared_parameters(&declared));
     // The address of the result stands in front of the arguments, whatever
     // their classes: it is none of them.
     if let Some(own) = own_address {

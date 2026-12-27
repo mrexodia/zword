@@ -132,10 +132,10 @@ fn registers(convention: FloatConvention) -> Option<Registers> {
         FloatConvention::MicrosoftX64 => ("rax", "rsp", CallConvention::MicrosoftX64),
         FloatConvention::SysVAmd64 => ("rax", "rsp", CallConvention::SysvAmd64),
         FloatConvention::Aapcs64 => ("x0", "sp", CallConvention::Aapcs64),
+        FloatConvention::Ppc64 => ("ppc_r3", "ppc_r1", CallConvention::CellPpuIlp32),
         FloatConvention::GoInternalAmd64
         | FloatConvention::GoInternalArm64
-        | FloatConvention::Aapcs32Vfp
-        | FloatConvention::Ppc64 => return None,
+        | FloatConvention::Aapcs32Vfp => return None,
     };
     Some(Registers {
         integer,
@@ -223,9 +223,12 @@ fn step(
     let mut general = 0usize;
     let mut reads = false;
     let mut spare = false;
-    let zero = (convention != FloatConvention::Aapcs64)
-        .then(|| super::xmm_results::zero_idiom(instruction))
-        .flatten();
+    let zero = (!matches!(
+        convention,
+        FloatConvention::Aapcs64 | FloatConvention::Ppc64
+    ))
+    .then(|| super::xmm_results::zero_idiom(instruction))
+    .flatten();
     step.keeps_integer = convention == FloatConvention::SysVAmd64
         && super::arm_vectors::keeps_value(instruction, registers.integer);
     step.zeroes_first = zero == Some(0)
@@ -277,13 +280,18 @@ fn step(
                 step.reads_integer |= root == registers.integer;
                 if float == Some(0) {
                     step.reads_first = true;
+                    let fpr_bits = if convention == FloatConvention::Ppc64 {
+                        64
+                    } else {
+                        128
+                    };
                     let whole = match effect {
                         Effect::Write {
                             destination: Location::Memory { bits, .. },
                             ..
-                        } => *bits >= 128,
+                        } => *bits >= fpr_bits,
                         // `stp q0, q0, [sp]`.
-                        Effect::StorePair { element_bits, .. } => *element_bits >= 128,
+                        Effect::StorePair { element_bits, .. } => *element_bits >= fpr_bits,
                         _ => false,
                     };
                     computes_first |= !whole;
@@ -861,8 +869,10 @@ pub(crate) fn find(
             && only(state.integer, MOVED | CALLED)
             && state.integer & MOVED != 0;
         if !decided && !likely {
-            let half = convention != FloatConvention::MicrosoftX64
-                && state.first & USED != 0
+            let half = !matches!(
+                convention,
+                FloatConvention::MicrosoftX64 | FloatConvention::Ppc64
+            ) && state.first & USED != 0
                 && state.second & MADE != 0;
             let contradicted = state.first & NO_FLOAT != 0 && state.first & UNREAD != 0;
             let both = made && state.integer & KEPT != 0;
@@ -880,9 +890,12 @@ pub(crate) fn find(
         found.register = Some(registers.floats[0]);
         found.integer_beside |=
             convention == FloatConvention::SysVAmd64 && state.integer & USED != 0;
-        // Microsoft x64 returns nothing in the second register.
-        let second = convention != FloatConvention::MicrosoftX64
-            && (state.second & MADE != 0 || (state.second == ENTRY && hands_second_on));
+        // Microsoft x64 returns nothing in the second register, and PowerPC64
+        // / Cell PPU uses f2 as a volatile scratch register on scalar floats.
+        let second = !matches!(
+            convention,
+            FloatConvention::MicrosoftX64 | FloatConvention::Ppc64
+        ) && (state.second & MADE != 0 || (state.second == ENTRY && hands_second_on));
         // Two `float`s in one register.
         let pair = convention == FloatConvention::SysVAmd64
             && state.first & COPIED != 0

@@ -1035,6 +1035,9 @@ pub struct CalleeNames {
     /// Debug-info callee prototypes keyed by function entry address:
     /// `(int_param_slots, variadic, returns_void)`.
     dwarf_prototypes: InputMap<u64, CalleeSummary>,
+    /// Ordered argument registers declared by debug info for each function
+    /// entry address, used to disambiguate mixed integer/float signatures.
+    dwarf_param_order: InputMap<u64, Vec<&'static str>>,
     /// Import slots of data objects (ELF `STT_OBJECT` imports): the slot
     /// holds the variable's address, so a call through the pointer the
     /// variable holds is a call through the variable.
@@ -3344,11 +3347,20 @@ impl CalleeNames {
             }
         }
 
+        const PPC_INT_REGS: [&str; 8] = [
+            "ppc_r3", "ppc_r4", "ppc_r5", "ppc_r6", "ppc_r7", "ppc_r8", "ppc_r9", "ppc_r10",
+        ];
+        const PPC_FP_REGS: [&str; 13] = [
+            "ppc_f1", "ppc_f2", "ppc_f3", "ppc_f4", "ppc_f5", "ppc_f6", "ppc_f7", "ppc_f8",
+            "ppc_f9", "ppc_f10", "ppc_f11", "ppc_f12", "ppc_f13",
+        ];
         let cell_ppu = abi.name == "cell-ppu-ilp32";
+        let ppc_abi = cell_ppu || abi.name.starts_with("ppc64");
         let positional_slots =
             cell_ppu || abi.name.starts_with("ppc64") || abi.name.starts_with("win64");
 
         let mut rows: Vec<(u64, CalleeSummary)> = Vec::with_capacity(debug.functions.len());
+        let mut param_orders: Vec<(u64, Vec<&'static str>)> = Vec::new();
         for func in &debug.functions {
             if func.low == 0 {
                 continue;
@@ -3368,6 +3380,11 @@ impl CalleeNames {
             let mut slots: usize = usize::from(hidden_ret);
             let mut gpr_mask: u16 = if hidden_ret { 1 } else { 0 };
             let mut float_count: usize = 0;
+            let mut float_seq: usize = 0;
+            let mut ordered_regs: Vec<&'static str> = Vec::new();
+            if ppc_abi && hidden_ret {
+                ordered_regs.push(PPC_INT_REGS[0]);
+            }
             for param in &func.params {
                 if let Location::Register { name: reg } = &param.location {
                     if let Some(rest) = reg.strip_prefix('r')
@@ -3377,13 +3394,22 @@ impl CalleeNames {
                         let idx = n - 3;
                         gpr_mask |= 1u16 << idx;
                         slots = slots.max(idx + 1);
+                        if ppc_abi && !ordered_regs.contains(&PPC_INT_REGS[idx]) {
+                            ordered_regs.push(PPC_INT_REGS[idx]);
+                        }
                         continue;
                     }
                     if let Some(rest) = reg.strip_prefix('f')
                         && let Ok(n) = rest.parse::<usize>()
-                        && (1..=8).contains(&n)
+                        && (1..=13).contains(&n)
                     {
-                        float_count = float_count.max(n);
+                        if n <= 8 {
+                            float_count = float_count.max(n);
+                        }
+                        float_seq = float_seq.max(n);
+                        if ppc_abi && !ordered_regs.contains(&PPC_FP_REGS[n - 1]) {
+                            ordered_regs.push(PPC_FP_REGS[n - 1]);
+                        }
                         if positional_slots {
                             slots += 1;
                         }
@@ -3404,6 +3430,9 @@ impl CalleeNames {
                     for k in 0..cnt {
                         if slots + k < 8 {
                             gpr_mask |= 1u16 << (slots + k);
+                            if ppc_abi && !ordered_regs.contains(&PPC_INT_REGS[slots + k]) {
+                                ordered_regs.push(PPC_INT_REGS[slots + k]);
+                            }
                         }
                     }
                     slots += cnt;
@@ -3414,6 +3443,13 @@ impl CalleeNames {
                         ..
                     }
                 ) {
+                    if ppc_abi && float_seq < PPC_FP_REGS.len() {
+                        let reg = PPC_FP_REGS[float_seq];
+                        if !ordered_regs.contains(&reg) {
+                            ordered_regs.push(reg);
+                        }
+                    }
+                    float_seq += 1;
                     float_count = (float_count + 1).min(8);
                     if positional_slots {
                         slots += 1;
@@ -3421,6 +3457,9 @@ impl CalleeNames {
                 } else {
                     if slots < 8 {
                         gpr_mask |= 1u16 << slots;
+                        if ppc_abi && !ordered_regs.contains(&PPC_INT_REGS[slots]) {
+                            ordered_regs.push(PPC_INT_REGS[slots]);
+                        }
                     }
                     slots += 1;
                 }
@@ -3435,6 +3474,9 @@ impl CalleeNames {
                     func.signature.ret.as_ref().map(|r| resolve_ty(r, &defs, 0)),
                     None | Some(Ty::Void)
                 );
+            if ppc_abi && !ordered_regs.is_empty() {
+                param_orders.push((func.low, ordered_regs));
+            }
             rows.push((
                 func.low,
                 CalleeSummary {
@@ -3449,6 +3491,7 @@ impl CalleeNames {
             ));
         }
         self.dwarf_prototypes = rows.into_iter().collect();
+        self.dwarf_param_order = param_orders.into_iter().collect();
     }
 
     /// Populate interprocedural callee summaries (`gpr_mask`, `float_mask`,
@@ -5170,6 +5213,10 @@ impl CalleeSource for CalleeNames {
         let off = usize::try_from(address.checked_sub(*base)?).ok()?;
         let slice = bytes.get(off..off + 8)?;
         Some(u64::from_be_bytes(slice.try_into().ok()?))
+    }
+
+    fn dwarf_parameter_registers(&self, address: u64) -> Option<Vec<&'static str>> {
+        self.dwarf_param_order.get(&address).cloned()
     }
 
     fn objc_arc_register(&self, address: u64) -> Option<ObjcArcRegister> {
@@ -8962,6 +9009,7 @@ impl Builder {
             power_toc: self.power_toc,
             power_got: self.power_got,
             dwarf_prototypes: InputMap::default(),
+            dwarf_param_order: InputMap::default(),
             data_slots: named(self.data_slots, data_slot_names),
             data_extents,
             data_exports: named(self.export_data, export_names),

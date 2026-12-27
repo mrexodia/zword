@@ -229,6 +229,34 @@ impl FunctionSummary {
         self.params.sort_by_key(position);
         true
     }
+
+    /// Put the register parameters in the order of `declared` (from debug
+    /// info), dropping any low-confidence shadowed gap-fillers that `declared`
+    /// shows are not integer parameters of the function.
+    pub(super) fn order_declared_parameters(&mut self, declared: &[&str]) -> bool {
+        if !self.uncertain.is_empty() {
+            return false;
+        }
+        let position = |param: &Param| declared.iter().position(|root| *root == param.name);
+        // Every non-stack register the body actually reads must belong to the
+        // declared prototype.
+        if !self.params.iter().all(|param| {
+            matches!(param.place, ParamPlace::Stack { .. })
+                || param.confidence == Confidence::Low
+                || position(param).is_some()
+        }) {
+            return false;
+        }
+        self.params.retain(|param| {
+            matches!(param.place, ParamPlace::Stack { .. }) || position(param).is_some()
+        });
+        let stack_base = declared.len();
+        self.params.sort_by_key(|param| match param.place {
+            ParamPlace::Stack { offset } => (1usize, offset as usize),
+            ParamPlace::Register(_) => (0usize, position(param).unwrap_or(stack_base)),
+        });
+        true
+    }
 }
 
 /// The floating-point argument registers of a convention that numbers them apart
