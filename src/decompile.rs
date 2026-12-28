@@ -141,6 +141,7 @@ pub mod id_hash;
 pub mod inferred_types;
 #[cfg(test)]
 mod inside_frame_tests;
+pub mod interproc;
 pub(crate) mod itanium_names;
 #[cfg(test)]
 mod kept_lanes_tests;
@@ -255,6 +256,7 @@ mod spill_width_tests;
 pub mod ssa_build;
 mod stack;
 pub mod stack_arguments;
+mod stack_frame;
 pub mod stmt;
 mod structure;
 #[cfg(test)]
