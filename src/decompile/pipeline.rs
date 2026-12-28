@@ -3171,6 +3171,12 @@ fn native_forked(
                                 calls::goes_on_by_reads(&side.format, &side.architecture)
                             }),
                     );
+                if side
+                    .as_ref()
+                    .is_some_and(|s| s.format == "pe" && s.architecture == "i386")
+                {
+                    calls::i386::materialize_ternary_pushes(&mut function);
+                }
                 let mut table = calls::recover_with_objc_arc(
                     &function,
                     callees,

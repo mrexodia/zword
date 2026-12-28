@@ -1323,6 +1323,10 @@ pub struct Function {
     /// a result (`condense_demand::drop_kept_entry_values`).
     #[serde(skip)]
     pub upper_part_dropped: bool,
+    /// Ternary stack arguments materialized across a memory `Op::Phi` for
+    /// 32-bit x86 calls (`(site_mem, stack_offset_bytes, phi_value)`).
+    #[serde(skip)]
+    pub i386_ternary_args: Vec<(ValueId, u32, ValueId)>,
     /// With `explicit_returns`: the integer return register is also one of
     /// the convention's argument registers (R0 under AAPCS32, X0 under
     /// AAPCS64), so its entry value is one a caller passed and a return

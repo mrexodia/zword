@@ -920,12 +920,40 @@ pub(crate) fn lift_function(graph: &FunctionGraph, blocks: &mut [IrBlock]) -> (u
             (summary.leaves == Some(crate::x86_32_results::Leaves::St0)).then_some(addr)
         })
         .collect();
-    // CRT float-to-int helpers (`_ftol`, `_ftol2`, `_ftol2_sse`): proven by
-    // callee code inspection (`CalleeStack::consumes_st0`) to pop `st(0)` at entry.
-    let ftol_callees: HashSet<u64> = summaries
+    // CRT x87 helpers (`_ftol2`, `__CIsin`/`__CIcos`, `__CIfmod`/`__CIpow`):
+    // `consumes_st0` is 1 for 1-arg `st(0)` helpers, 2 for 2-arg `st(0), st(1)` helpers.
+    let st0_in_callees: HashMap<u64, u8> = summaries
         .iter()
-        .filter_map(|(&addr, summary)| summary.consumes_st0.then_some(addr))
+        .filter_map(|(&addr, summary)| {
+            (summary.consumes_st0 > 0).then_some((addr, summary.consumes_st0))
+        })
         .collect();
+    let next_depth_after_call = |insn: &Instruction, b_idx: usize, after_i: usize, cur: u8| -> u8 {
+        let direct_target =
+            (insn.op0_kind() == OpKind::NearBranch32).then(|| insn.near_branch_target());
+        let known_st0 = direct_target.is_some_and(|t| st0_callees.contains(&t));
+        let st0_in = direct_target
+            .and_then(|t| st0_in_callees.get(&t).copied())
+            .unwrap_or(0);
+        if st0_in == 2 && cur >= 2 {
+            // 2-arg MSVC `__CI*` (`__CIfmod`, `__CIpow`, `__CIatan2`): consumes
+            // `st(0)` and `st(1)`, leaves result in `st(0)` -> net delta -1.
+            return cur - 1;
+        }
+        if st0_in == 1 && cur >= 1 {
+            // 1-arg helper: if it also produces `st(0)` (`__CIsin`, `__CIcos`,
+            // `__CIsqrt`, etc.), net delta is 0; otherwise (`_ftol2`) it pops `st(0)`.
+            if known_st0 || call_produces_st0(graph, &decoded, &starts, b_idx, after_i, cur - 1) {
+                return cur;
+            }
+            return cur - 1;
+        }
+        if known_st0 || call_produces_st0(graph, &decoded, &starts, b_idx, after_i, cur) {
+            (cur + 1).min(8)
+        } else {
+            cur
+        }
+    };
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum DepthState {
@@ -958,15 +986,7 @@ pub(crate) fn lift_function(graph: &FunctionGraph, blocks: &mut [IrBlock]) -> (u
                 insn.flow_control(),
                 FlowControl::Call | FlowControl::IndirectCall
             ) {
-                let direct_target =
-                    (insn.op0_kind() == OpKind::NearBranch32).then(|| insn.near_branch_target());
-                let known_st0 = direct_target.is_some_and(|t| st0_callees.contains(&t));
-                if known_st0 || call_produces_st0(graph, &decoded, &starts, b_idx, i + 1, cur) {
-                    cur = (cur + 1).min(8);
-                } else if cur >= 1 && direct_target.is_some_and(|t| ftol_callees.contains(&t)) {
-                    // `_ftol` / `_ftol2` / `_ftol2_sse` consumes `st(0)`.
-                    cur -= 1;
-                }
+                cur = next_depth_after_call(insn, b_idx, i + 1, cur);
                 continue;
             }
             if is_x87_mnemonic(insn.mnemonic()) {
@@ -1030,15 +1050,7 @@ pub(crate) fn lift_function(graph: &FunctionGraph, blocks: &mut [IrBlock]) -> (u
                 insn.flow_control(),
                 FlowControl::Call | FlowControl::IndirectCall
             ) {
-                let direct_target =
-                    (insn.op0_kind() == OpKind::NearBranch32).then(|| insn.near_branch_target());
-                let known_st0 = direct_target.is_some_and(|t| st0_callees.contains(&t));
-                if known_st0 || call_produces_st0(graph, &decoded, &starts, b_idx, i + 1, cur) {
-                    cur = (cur + 1).min(8);
-                } else if cur >= 1 && direct_target.is_some_and(|t| ftol_callees.contains(&t)) {
-                    // `_ftol` / `_ftol2` / `_ftol2_sse` consumes `st(0)`.
-                    cur -= 1;
-                }
+                cur = next_depth_after_call(insn, b_idx, i + 1, cur);
                 continue;
             }
             if !is_x87_mnemonic(insn.mnemonic()) {

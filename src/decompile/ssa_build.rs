@@ -4999,6 +4999,7 @@ impl<'a> Builder<'a> {
                 memory_orders: Vec::new(),
                 explicit_returns: false,
                 upper_part_dropped: false,
+                i386_ternary_args: Vec::new(),
                 explicit_entry_returns: false,
                 shared_result: false,
                 undecided_result: false,

@@ -245,7 +245,9 @@ fn unbiased(function: &Function, sel: ValueId) -> Option<(ValueId, u128)> {
         _ => None,
     };
     match function.value(sel).op {
-        Op::Bin(BinaryOp::Add, a, b) => Some((a, constant(b)?)),
+        Op::Bin(BinaryOp::Add, a, b) => constant(b)
+            .map(|c| (a, c))
+            .or_else(|| constant(a).map(|c| (b, c))),
         Op::Bin(BinaryOp::Subtract, a, b) => Some((a, constant(b)?.wrapping_neg())),
         _ => None,
     }
@@ -690,8 +692,10 @@ fn recover_one(
             nodes: 0,
             memo: Default::default(),
             selects: clamped || clamps,
-            unbiased: crate::gba_flow::CaseHelper::of_encoding(&evidence.encoding)
-                .and_then(|_| unbiased(function, sel)),
+            unbiased: (crate::gba_flow::CaseHelper::of_encoding(&evidence.encoding).is_some()
+                || evidence.encoding.starts_with("x86_"))
+            .then(|| unbiased(function, sel))
+            .flatten(),
         };
         let address = evaluate.eval(*target)?;
         read = evaluate.read;

@@ -276,8 +276,10 @@ pub(crate) struct CalleeStack {
     /// The XMM registers in which its code takes a value (`x86_32_results`),
     /// bit 0 for XMM0. Only the 0.2.5 outputs read it.
     pub taken: u8,
-    /// Whether the callee pops `st(0)` at entry (`_ftol` / `_ftol2` / `_ftol2_sse`).
-    pub consumes_st0: bool,
+    /// Number of x87 stack inputs the callee reads/pops at entry:
+    /// `0` = none, `1` = `st(0)` (`_ftol2`, `__CIsin`, `__CIcos`, etc.),
+    /// `2` = `st(0)` and `st(1)` (`__CIfmod`, `__CIpow`, `__CIatan2`).
+    pub consumes_st0: u8,
 }
 
 impl Default for CalleeStack {
@@ -300,7 +302,7 @@ impl Default for CalleeStack {
             guard: false,
             leaves: None,
             taken: 0,
-            consumes_st0: false,
+            consumes_st0: 0,
         }
     }
 }
@@ -503,8 +505,10 @@ impl CalleeStack {
         if self.taken != 0 {
             words.push(format!("xmm={:#x}", self.taken));
         }
-        if self.consumes_st0 {
-            words.push("st0-in".to_owned());
+        match self.consumes_st0 {
+            1 => words.push("st0-in".to_owned()),
+            2 => words.push("st0-in2".to_owned()),
+            _ => {}
         }
         words
     }
@@ -518,7 +522,8 @@ impl CalleeStack {
                 "ecx" => summary.ecx = true,
                 "edx" => summary.edx = true,
                 "escapes" => summary.escapes = true,
-                "st0-in" => summary.consumes_st0 = true,
+                "st0-in" => summary.consumes_st0 = 1,
+                "st0-in2" => summary.consumes_st0 = 2,
                 "restored" => summary.restored = true,
                 "caller-cleanup-first" => summary.caller_cleanup_first = true,
                 word => {
@@ -1077,17 +1082,21 @@ fn summarize_uncached(
     (summary, reach)
 }
 
-/// Whether the callee expects an input already on top of the x87 stack and
-/// pops it (MSVC CRT `_ftol`, `_ftol2`, `_ftol2_sse`, `_CIsin`, etc.):
-/// checks if the first non-control x87 instruction along the entry path
-/// pops `st(0)` (`fstp`/`fistp`/`fisttp`) without any preceding push (`fld`/`fild`).
-fn callee_consumes_st0(graph: &FunctionGraph) -> bool {
+/// How many x87 stack inputs the callee reads/pops at entry without any
+/// preceding push (`fld`/`fild`):
+/// - `2`: 2-arg MSVC CRT intrinsic (`__CIfmod`, `__CIpow`, `__CIatan2`) whose
+///   entry reads `st(1)` via `fxch` before any `fld`.
+/// - `1`: 1-arg MSVC CRT helper (`_ftol`, `_ftol2`, `_ftol2_sse`, `__CIsin`,
+///   `__CIcos`, `__CIsqrt`, etc.) whose entry reads/pops `st(0)` via
+///   `fst`/`fstp`/`fistp`/`fisttp` or unary x87 op before any `fld`.
+/// - `0`: ordinary callee.
+fn callee_consumes_st0(graph: &FunctionGraph) -> u8 {
     let mut visited = 0usize;
-    for block in graph.blocks.iter().take(4) {
+    for block in graph.blocks.iter().take(6) {
         for record in &block.instructions {
             visited += 1;
-            if visited > 64 {
-                return false;
+            if visited > 96 {
+                return 0;
             }
             let Some(insn) = decode(record) else {
                 continue;
@@ -1101,13 +1110,26 @@ fn callee_consumes_st0(graph: &FunctionGraph) -> bool {
                 | Mnemonic::Fldl2t
                 | Mnemonic::Fldl2e
                 | Mnemonic::Fldlg2
-                | Mnemonic::Fldln2 => return false,
-                Mnemonic::Fstp | Mnemonic::Fistp | Mnemonic::Fisttp => return true,
+                | Mnemonic::Fldln2 => return 0,
+                Mnemonic::Fxch => return 2,
+                Mnemonic::Fst
+                | Mnemonic::Fstp
+                | Mnemonic::Fistp
+                | Mnemonic::Fisttp
+                | Mnemonic::Fabs
+                | Mnemonic::Fchs
+                | Mnemonic::Fsqrt
+                | Mnemonic::Fsin
+                | Mnemonic::Fcos
+                | Mnemonic::Fsincos
+                | Mnemonic::Fptan
+                | Mnemonic::Ftst
+                | Mnemonic::Fxam => return 1,
                 _ => {}
             }
         }
     }
-    false
+    0
 }
 
 /// The bytes of a graph that is one block, entered at its start, with no
@@ -1633,12 +1655,68 @@ fn estimate_indirect_pops_for_callee(
             }
         }
     }
+    let block_index: HashMap<u64, usize> = graph
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.start, i))
+        .collect();
+    let mut block_in_saved: Vec<Option<u8>> = vec![None; graph.blocks.len()];
+    if let Some(&e_idx) = block_index.get(&graph.entry) {
+        block_in_saved[e_idx] = Some(0);
+        let mut work = vec![e_idx];
+        let mut budget = graph.blocks.len().saturating_mul(8).max(64);
+        while let Some(b_idx) = work.pop() {
+            if budget == 0 {
+                break;
+            }
+            budget -= 1;
+            let block = &graph.blocks[b_idx];
+            let mut saved = block_in_saved[b_idx].unwrap_or(0);
+            for record in &block.instructions {
+                let Some(insn) = decode(record) else { continue };
+                if insn.code() == Code::Push_r32
+                    && let Some(idx) = index_of(insn.op0_register())
+                    && matches!(idx, 3 | 6 | 7)
+                    && (popped_saved & (1 << idx)) != 0
+                    && (saved & (1 << idx)) == 0
+                {
+                    saved |= 1 << idx;
+                } else if insn.code() == Code::Pop_r32
+                    && let Some(idx) = index_of(insn.op0_register())
+                    && matches!(idx, 3 | 6 | 7)
+                {
+                    saved &= !(1 << idx);
+                }
+            }
+            for &succ in &block.successors {
+                let Some(&s_idx) = block_index.get(&succ) else {
+                    continue;
+                };
+                let merged = match block_in_saved[s_idx] {
+                    None => saved,
+                    Some(prev) => prev & saved,
+                };
+                if block_in_saved[s_idx] != Some(merged) {
+                    block_in_saved[s_idx] = Some(merged);
+                    work.push(s_idx);
+                }
+            }
+        }
+    }
+
     let mut out = HashMap::new();
-    for block in &graph.blocks {
+    for (b_idx, block) in graph.blocks.iter().enumerate() {
         let is_entry = block.start == graph.entry;
+        let is_block_prologue = !is_entry && starts_with_ebp_prologue(block);
         let mut pending: i64 = 0;
-        let mut in_prologue = is_entry;
-        let mut saved_seen: u8 = if is_entry { 0 } else { entry_saved };
+        let mut in_prologue = is_entry || is_block_prologue;
+        let mut has_ebp_frame = false;
+        let mut saved_seen: u8 = if is_entry {
+            0
+        } else {
+            block_in_saved[b_idx].unwrap_or(entry_saved)
+        };
         for (index, record) in block.instructions.iter().enumerate() {
             let Some(insn) = decode(record) else {
                 pending = 0;
@@ -1660,6 +1738,17 @@ fn estimate_indirect_pops_for_callee(
                     }
                     continue;
                 }
+                // MSVC 1-byte `push ecx` / `push eax` / `push edx` right after
+                // `mov ebp, esp` allocates a 4-byte local stack slot (`sub esp, 4`).
+                if has_ebp_frame
+                    && insn.code() == Code::Push_r32
+                    && matches!(
+                        insn.op0_register(),
+                        Register::EAX | Register::ECX | Register::EDX
+                    )
+                {
+                    continue;
+                }
                 let is_frame = matches!(
                     (mnem, insn.op0_kind(), insn.op0_register()),
                     (
@@ -1673,6 +1762,13 @@ fn estimate_indirect_pops_for_callee(
                     )
                 );
                 if is_frame {
+                    if mnem == Mnemonic::Mov
+                        && insn.op0_register() == Register::EBP
+                        && insn.op1_kind() == OpKind::Register
+                        && insn.op1_register() == Register::ESP
+                    {
+                        has_ebp_frame = true;
+                    }
                     continue;
                 }
                 in_prologue = false;
@@ -1714,6 +1810,12 @@ fn estimate_indirect_pops_for_callee(
                     pending += -sp_inc;
                 }
             } else if sp_inc > 0 {
+                if insn.code() == Code::Pop_r32
+                    && let Some(idx) = index_of(insn.op0_register())
+                    && matches!(idx, 3 | 6 | 7)
+                {
+                    saved_seen &= !(1 << idx);
+                }
                 pending = (pending - sp_inc).max(0);
             } else if insn.op_count() > 0
                 && insn.op0_kind() == OpKind::Register
@@ -1725,7 +1827,7 @@ fn estimate_indirect_pops_for_callee(
                     }
                     (Mnemonic::Sub, OpKind::Immediate8to32 | OpKind::Immediate32) => {
                         let bytes = i64::from(insn.immediate(1) as i32);
-                        if bytes > 0 && bytes <= 64 {
+                        if bytes > 0 && bytes <= 64 && sub_esp_is_arg_alloc(block, index) {
                             pending += bytes;
                         }
                     }
@@ -2817,6 +2919,11 @@ pub(crate) fn model_calls(
         if block.instructions.len() != lifted.instructions.len() {
             return 0;
         }
+        // Track uncleaned `__cdecl` calls within the block so MSVC's coalesced
+        // `add esp, N` after back-to-back `__cdecl` calls is split per call
+        // rather than attributing the entire sum to the final call.
+        let mut uncleaned_cdecl = false;
+        let mut local_pushed_bytes: u16 = 0;
         for (index, (record, instruction)) in block
             .instructions
             .iter()
@@ -2829,7 +2936,54 @@ pub(crate) fn model_calls(
                 {
                     target
                 }
-                _ => continue,
+                _ => {
+                    if let Some(insn) = decode(record) {
+                        let sp_inc = i64::from(insn.stack_pointer_increment());
+                        if sp_inc < 0 {
+                            local_pushed_bytes =
+                                local_pushed_bytes.saturating_add((-sp_inc) as u16);
+                        } else if sp_inc > 0 {
+                            local_pushed_bytes = local_pushed_bytes.saturating_sub(sp_inc as u16);
+                        } else if insn.op_count() > 0
+                            && insn.op0_kind() == OpKind::Register
+                            && insn.op0_register() == Register::ESP
+                        {
+                            match (insn.mnemonic(), insn.op1_kind()) {
+                                (Mnemonic::Add, OpKind::Immediate8to32 | OpKind::Immediate32) => {
+                                    let b = insn.immediate(1) as i32;
+                                    if b > 0 {
+                                        uncleaned_cdecl = false;
+                                        local_pushed_bytes =
+                                            local_pushed_bytes.saturating_sub(b as u16);
+                                    }
+                                }
+                                (Mnemonic::Lea, OpKind::Memory)
+                                    if insn.memory_base() == Register::ESP
+                                        && insn.memory_index() == Register::None =>
+                                {
+                                    let b = insn.memory_displacement32() as i32;
+                                    if b > 0 {
+                                        uncleaned_cdecl = false;
+                                        local_pushed_bytes =
+                                            local_pushed_bytes.saturating_sub(b as u16);
+                                    }
+                                }
+                                (Mnemonic::Sub, OpKind::Immediate8to32 | OpKind::Immediate32) => {
+                                    let b = insn.immediate(1) as i32;
+                                    if b > 0 && b <= 64 && sub_esp_is_arg_alloc(block, index) {
+                                        local_pushed_bytes =
+                                            local_pushed_bytes.saturating_add(b as u16);
+                                    }
+                                }
+                                _ => {
+                                    uncleaned_cdecl = false;
+                                    local_pushed_bytes = 0;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
             };
             let next = instruction
                 .address
@@ -2837,9 +2991,18 @@ pub(crate) fn model_calls(
             if matches!(target, ControlTarget::Direct { address } if *address == next) {
                 // A call to the next instruction pushes its address: it is
                 // no call, and stays as it is.
+                local_pushed_bytes = local_pushed_bytes.saturating_add(4);
                 continue;
             }
-            let cleanup = caller_cleanup(graph, block, index);
+            let raw_cleanup = caller_cleanup(graph, block, index);
+            let cleanup = match raw_cleanup {
+                Some(bytes)
+                    if uncleaned_cdecl && local_pushed_bytes > 0 && local_pushed_bytes < bytes =>
+                {
+                    Some(local_pushed_bytes)
+                }
+                other => other,
+            };
             let returns = index + 1 < block.instructions.len() || !block.successors.is_empty();
             // A frame helper no convention describes (stack delta unproven):
             // its effect is composed from its code instead.
@@ -2870,6 +3033,26 @@ pub(crate) fn model_calls(
             if matches!(decision, Ok(Decision::Inline(..))) {
                 pushed.insert(record.address, pushes_before(block, index));
             }
+            match &decision {
+                Ok(Decision::Call(c)) if c.callee_pops == 0 && raw_cleanup.is_none() => {
+                    if local_pushed_bytes > 0 {
+                        uncleaned_cdecl = true;
+                    }
+                    local_pushed_bytes = 0;
+                }
+                Err(_) if raw_cleanup.is_none() => {
+                    if local_pushed_bytes > 0 {
+                        uncleaned_cdecl = true;
+                    }
+                    local_pushed_bytes = 0;
+                }
+                _ => {
+                    if raw_cleanup.is_some() {
+                        uncleaned_cdecl = false;
+                    }
+                    local_pushed_bytes = 0;
+                }
+            }
             decisions.insert(record.address, decision);
         }
     }
@@ -2877,9 +3060,10 @@ pub(crate) fn model_calls(
         return 0;
     }
     // Recover callee-clean (`__thiscall` / `__stdcall`) or 0-arg indirect call
-    // stack deltas when no explicit post-call `add esp` was present, then
-    // verify the result under the full stack-balance and join-consistency walk.
-    let inferred_indirect = infer_indirect_calls(graph, &mut decisions);
+    // and virtual tail-thunk stack deltas when no explicit post-call `add esp`
+    // was present, then verify the result under the full stack-balance and
+    // join-consistency walk.
+    let inferred_indirect = infer_indirect_calls(graph, &callees, &mut decisions);
     // Follow the stack with the modeled calls: every return must find the
     // stack pointer at the return address, and joins must agree. A frame
     // helper's call is composed with what the walk knows at it.
@@ -2945,7 +3129,7 @@ pub(crate) fn model_calls(
     if !inferred_indirect.is_empty() && (report.conflict || unbalanced) {
         let mut fixed = false;
         if inferred_indirect.len() == 1 && !report.conflict {
-            let addr = inferred_indirect[0];
+            let addr = inferred_indirect[0].0;
             let deltas: Vec<i64> = report
                 .returns
                 .values()
@@ -2980,24 +3164,43 @@ pub(crate) fn model_calls(
             }
         }
         if !fixed {
-            // Try reverting inferred indirect calls one at a time (or adjusting
-            // to `callee_pops = 0`) when there are a few indirect calls, so one
-            // ambiguous site does not discard all clean virtual calls in the
-            // same function.
-            let saved_inferred: Vec<(u64, Result<Decision, String>)> = inferred_indirect
-                .iter()
-                .filter_map(|&a| decisions.get(&a).cloned().map(|d| (a, d)))
-                .collect();
-            if saved_inferred.len() <= 24 {
-                for &(addr, _) in &saved_inferred {
-                    let backup = decisions.get(&addr).cloned();
-                    decisions.insert(
-                        addr,
-                        Err(
-                            "an indirect call with no evidence of who removes its arguments"
-                                .to_owned(),
-                        ),
-                    );
+            // First try adjusting a single inferred call with `callee_pops > 0`
+            // down to `callee_pops = 0` (e.g. an interleaved 0-arg virtual getter
+            // whose preceding pushes belonged to an outer call). Only if that
+            // does not balance, try reverting one ambiguous site to its original
+            // error before falling back to reverting all inferred sites.
+            if inferred_indirect.len() <= 24 {
+                for (addr, _) in &inferred_indirect {
+                    let prev = match decisions.get(addr) {
+                        Some(Ok(Decision::Call(c))) if c.callee_pops > 0 => *c,
+                        _ => continue,
+                    };
+                    let mut zeroed = prev;
+                    zeroed.callee_pops = 0;
+                    zeroed.stack_words = Some(0);
+                    if zeroed.kind == I386Kind::Stdcall {
+                        zeroed.kind = I386Kind::Cdecl;
+                    }
+                    decisions.insert(*addr, Ok(Decision::Call(zeroed)));
+                    let (r, c) = run_verify(&decisions);
+                    let u = r
+                        .returns
+                        .values()
+                        .any(|esp| matches!(esp, Some(esp) if *esp != 0));
+                    if !r.conflict && !u {
+                        report = r;
+                        composed = c;
+                        unbalanced = false;
+                        fixed = true;
+                        break;
+                    }
+                    decisions.insert(*addr, Ok(Decision::Call(prev)));
+                }
+            }
+            if !fixed && inferred_indirect.len() <= 24 {
+                for (addr, orig_err) in &inferred_indirect {
+                    let backup = decisions.get(addr).cloned();
+                    decisions.insert(*addr, Err(orig_err.clone()));
                     let (r, c) = run_verify(&decisions);
                     let u = r
                         .returns
@@ -3011,19 +3214,13 @@ pub(crate) fn model_calls(
                         break;
                     }
                     if let Some(b) = backup {
-                        decisions.insert(addr, b);
+                        decisions.insert(*addr, b);
                     }
                 }
             }
             if !fixed {
-                for addr in inferred_indirect {
-                    decisions.insert(
-                        addr,
-                        Err(
-                            "an indirect call with no evidence of who removes its arguments"
-                                .to_owned(),
-                        ),
-                    );
+                for (addr, orig_err) in inferred_indirect {
+                    decisions.insert(addr, Err(orig_err));
                 }
                 let (retry_report, retry_composed) = run_verify(&decisions);
                 report = retry_report;
@@ -3092,19 +3289,146 @@ enum Decision {
     Inline(u64, Vec<u8>),
 }
 
+/// Whether a block begins with a fresh `push ebp; mov ebp, esp` prologue
+/// (typical of a tail-followed callee inside the same CFG).
+fn starts_with_ebp_prologue(block: &crate::analysis::Block) -> bool {
+    let Some(first) = block.instructions.first().and_then(decode) else {
+        return false;
+    };
+    let Some(second) = block.instructions.get(1).and_then(decode) else {
+        return false;
+    };
+    first.code() == Code::Push_r32
+        && first.op0_register() == Register::EBP
+        && second.mnemonic() == Mnemonic::Mov
+        && second.op0_kind() == OpKind::Register
+        && second.op0_register() == Register::EBP
+        && second.op1_kind() == OpKind::Register
+        && second.op1_register() == Register::ESP
+}
+
+/// Whether `sub esp, N` at `index` in `block` allocates outgoing call-argument
+/// space (e.g. `sub esp, 8; fstp qword ptr [esp]; call` or `sub esp, 54h; mov ecx, esp; call`)
+/// rather than a local stack frame (`sub esp, 10h; push edi`).
+fn sub_esp_is_arg_alloc(block: &crate::analysis::Block, index: usize) -> bool {
+    let mut saw_esp_use = false;
+    for later in &block.instructions[index + 1..] {
+        let Some(next) = decode(later) else { break };
+        match next.flow_control() {
+            FlowControl::Call | FlowControl::IndirectCall => return saw_esp_use,
+            FlowControl::Return
+            | FlowControl::ConditionalBranch
+            | FlowControl::UnconditionalBranch
+            | FlowControl::IndirectBranch => return false,
+            _ => {}
+        }
+        // Writing through `[esp + ...]` or taking `esp` as a pointer (`mov reg, esp` / `lea reg, [esp...]`).
+        if next.op_count() > 0
+            && next.op0_kind() == OpKind::Memory
+            && next.memory_base() == Register::ESP
+        {
+            saw_esp_use = true;
+        } else if next.mnemonic() == Mnemonic::Mov
+            && next.op_count() >= 2
+            && next.op0_kind() == OpKind::Register
+            && next.op1_kind() == OpKind::Register
+            && next.op1_register() == Register::ESP
+            && !matches!(next.op0_register(), Register::EBP | Register::EBX)
+        {
+            saw_esp_use = true;
+        } else if next.mnemonic() == Mnemonic::Lea
+            && next.op_count() >= 2
+            && next.op1_kind() == OpKind::Memory
+            && next.memory_base() == Register::ESP
+        {
+            saw_esp_use = true;
+        }
+    }
+    false
+}
+
+/// Net outgoing stack bytes needed by subsequent ALREADY-KNOWN `callee_pops > 0`
+/// calls in the same block beyond the pushes occurring between `index` and
+/// those calls. Handles MSVC's right-to-left evaluation of `obj->Get()->Foo(a, b)`
+/// (`push b; push a; call vgetter; mov ecx, eax; call Foo_ret8`), preventing the
+/// 0-arg virtual getter from stealing `Foo`'s pushed arguments.
+fn subsequent_known_call_deficit(
+    block: &crate::analysis::Block,
+    index: usize,
+    decisions: &HashMap<u64, Result<Decision, String>>,
+    unresolved: &HashMap<u64, String>,
+) -> i64 {
+    let mut added_pushes: i64 = 0;
+    let mut max_deficit: i64 = 0;
+    let mut cum_pops: i64 = 0;
+    for (offset, later) in block.instructions[index + 1..].iter().enumerate() {
+        let Some(next) = decode(later) else { break };
+        match next.flow_control() {
+            FlowControl::Return
+            | FlowControl::ConditionalBranch
+            | FlowControl::UnconditionalBranch
+            | FlowControl::IndirectBranch => break,
+            FlowControl::Call | FlowControl::IndirectCall => {
+                if unresolved.contains_key(&later.address) {
+                    break;
+                }
+                match decisions.get(&later.address) {
+                    Some(Ok(Decision::Call(c))) if c.callee_pops > 0 => {
+                        cum_pops += i64::from(c.callee_pops);
+                        let deficit = cum_pops - added_pushes;
+                        if deficit > max_deficit {
+                            max_deficit = deficit;
+                        }
+                    }
+                    _ => break,
+                }
+                continue;
+            }
+            _ => {}
+        }
+        let sp_inc = i64::from(next.stack_pointer_increment());
+        if sp_inc < 0 {
+            added_pushes += -sp_inc;
+        } else if sp_inc > 0 {
+            break;
+        } else if next.op_count() > 0
+            && next.op0_kind() == OpKind::Register
+            && next.op0_register() == Register::ESP
+        {
+            match (next.mnemonic(), next.op1_kind()) {
+                (Mnemonic::Sub, OpKind::Immediate8to32 | OpKind::Immediate32) => {
+                    let b = i64::from(next.immediate(1) as i32);
+                    if b > 0 && b <= 64 && sub_esp_is_arg_alloc(block, index + 1 + offset) {
+                        added_pushes += b;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+    max_deficit
+}
+
 /// Infer callee-clean (`__thiscall` / `__stdcall`) or 0-arg stack deltas for
-/// indirect calls that had no explicit post-call `add esp, N`. Returns the
-/// call addresses whose decisions were updated so the caller can verify them
-/// globally under `walk()` and safely revert on any conflict.
+/// indirect calls and direct virtual tail-call thunks that had no explicit
+/// post-call `add esp, N`. Returns `(call_address, original_error)` pairs so
+/// the caller can verify them globally under `walk()` and safely revert on any
+/// conflict.
 fn infer_indirect_calls(
     graph: &FunctionGraph,
+    callees: &HashMap<u64, CalleeStack>,
     decisions: &mut HashMap<u64, Result<Decision, String>>,
-) -> Vec<u64> {
-    let mut unresolved = Vec::new();
+) -> Vec<(u64, String)> {
+    let mut unresolved: HashMap<u64, String> = HashMap::new();
     for (&addr, res) in decisions.iter() {
-        if matches!(res, Err(msg) if msg == "an indirect call with no evidence of who removes its arguments")
+        if let Err(msg) = res
+            && (msg == "an indirect call with no evidence of who removes its arguments"
+                || msg.ends_with("returns are not understood (tail)")
+                || msg.ends_with("returns are not understood (depth-unknown)"))
         {
-            unresolved.push(addr);
+            unresolved.insert(addr, msg.clone());
         }
     }
     if unresolved.is_empty() {
@@ -3126,8 +3450,7 @@ fn infer_indirect_calls(
     }
 
     // Pre-scan the entry block's leading prologue to know which callee-saved
-    // registers (`ebx`/`esi`/`edi`) were ALREADY pushed at entry, so later
-    // blocks never mistake an argument `push esi` for a deferred register save.
+    // registers (`ebx`/`esi`/`edi`) were ALREADY pushed at entry.
     let mut entry_saved: u8 = 0;
     if let Some(entry_block) = graph.blocks.iter().find(|b| b.start == graph.entry) {
         for record in entry_block.instructions.iter().take(12) {
@@ -3154,10 +3477,12 @@ fn infer_indirect_calls(
         }
     }
 
-    // Propagate pending outgoing argument bytes across block edges via a
-    // forward CFG worklist so ternary/branch argument pushes
-    // (`if (c) push a; else push b; call reg`) arrive at the call with the
-    // exact pushed byte count instead of resetting to 0 at block boundaries.
+    // Propagate pending outgoing argument bytes AND saved callee-register masks
+    // across block edges via a forward CFG worklist so:
+    // 1. Ternary/branch argument pushes arrive with their exact byte count.
+    // 2. Deferred callee-saved pushes (`push ebx/esi/edi` in a non-entry block)
+    //    are recorded once on the path from entry, so later argument pushes of
+    //    those registers in successor/loop blocks are counted accurately.
     let block_index: HashMap<u64, usize> = graph
         .blocks
         .iter()
@@ -3167,10 +3492,12 @@ fn infer_indirect_calls(
     let mut block_in_pending: Vec<Option<i64>> = vec![None; graph.blocks.len()];
     let mut block_in_conflict: Vec<bool> = vec![false; graph.blocks.len()];
     let mut block_in_ecx: Vec<bool> = vec![false; graph.blocks.len()];
+    let mut block_in_saved: Vec<Option<u8>> = vec![None; graph.blocks.len()];
     if let Some(&e_idx) = block_index.get(&graph.entry) {
         block_in_pending[e_idx] = Some(0);
+        block_in_saved[e_idx] = Some(0);
         let mut work = vec![e_idx];
-        let mut budget = graph.blocks.len().saturating_mul(8).max(64);
+        let mut budget = graph.blocks.len().saturating_mul(12).max(96);
         while let Some(b_idx) = work.pop() {
             if budget == 0 {
                 break;
@@ -3178,13 +3505,19 @@ fn infer_indirect_calls(
             budget -= 1;
             let block = &graph.blocks[b_idx];
             let is_entry = block.start == graph.entry;
+            let is_block_prologue = !is_entry && starts_with_ebp_prologue(block);
             let mut pending = if block_in_conflict[b_idx] {
                 0
             } else {
                 block_in_pending[b_idx].unwrap_or(0)
             };
-            let mut in_pro = is_entry;
-            let mut saved = if is_entry { 0 } else { entry_saved };
+            let mut in_pro = is_entry || is_block_prologue;
+            let mut has_ebp_frame = false;
+            let mut saved = if is_entry {
+                0
+            } else {
+                block_in_saved[b_idx].unwrap_or(entry_saved)
+            };
             let mut ecx_set = block_in_ecx[b_idx];
             for (index, record) in block.instructions.iter().enumerate() {
                 let Some(insn) = decode(record) else {
@@ -3206,6 +3539,15 @@ fn infer_indirect_calls(
                         if let Some(idx) = index_of(insn.op0_register()) {
                             saved |= 1 << idx;
                         }
+                        continue;
+                    }
+                    if has_ebp_frame
+                        && insn.code() == Code::Push_r32
+                        && matches!(
+                            insn.op0_register(),
+                            Register::EAX | Register::ECX | Register::EDX
+                        )
+                    {
                         continue;
                     }
                     let is_frame = matches!(
@@ -3232,6 +3574,13 @@ fn infer_indirect_calls(
                             && insn.op1_kind() == OpKind::Register
                             && insn.op1_register() == Register::ECX);
                     if is_frame {
+                        if mnem == Mnemonic::Mov
+                            && insn.op0_register() == Register::EBP
+                            && insn.op1_kind() == OpKind::Register
+                            && insn.op1_register() == Register::ESP
+                        {
+                            has_ebp_frame = true;
+                        }
                         continue;
                     }
                     in_pro = false;
@@ -3240,10 +3589,10 @@ fn infer_indirect_calls(
                     insn.flow_control(),
                     FlowControl::Call | FlowControl::IndirectCall
                 ) {
-                    if unresolved.contains(&record.address) {
-                        // Either deferred cleanup or callee-clean consumes pending args.
-                        let _ = index;
-                        pending = 0;
+                    if unresolved.contains_key(&record.address) {
+                        let deficit =
+                            subsequent_known_call_deficit(block, index, decisions, &unresolved);
+                        pending = deficit.min(pending);
                     } else if let Some(Ok(Decision::Call(c))) = decisions.get(&record.address)
                         && c.callee_pops > 0
                     {
@@ -3280,6 +3629,12 @@ fn infer_indirect_calls(
                         pending += -sp_inc;
                     }
                 } else if sp_inc > 0 {
+                    if insn.code() == Code::Pop_r32
+                        && let Some(idx) = index_of(insn.op0_register())
+                        && matches!(idx, 3 | 6 | 7)
+                    {
+                        saved &= !(1 << idx);
+                    }
                     pending = (pending - sp_inc).max(0);
                 } else if insn.op_count() > 0
                     && insn.op0_kind() == OpKind::Register
@@ -3291,7 +3646,7 @@ fn infer_indirect_calls(
                         }
                         (Mnemonic::Sub, OpKind::Immediate8to32 | OpKind::Immediate32) => {
                             let bytes = i64::from(insn.immediate(1) as i32);
-                            if bytes > 0 && bytes <= 64 {
+                            if bytes > 0 && bytes <= 64 && sub_esp_is_arg_alloc(block, index) {
                                 pending += bytes;
                             }
                         }
@@ -3303,27 +3658,36 @@ fn infer_indirect_calls(
                 let Some(&s_idx) = block_index.get(&succ) else {
                     continue;
                 };
-                if block_in_conflict[s_idx] {
-                    continue;
-                }
-                let changed = match block_in_pending[s_idx] {
-                    None => {
-                        block_in_pending[s_idx] = Some(pending);
-                        block_in_ecx[s_idx] = ecx_set;
-                        true
-                    }
-                    Some(prev) if prev == pending => {
-                        let new_ecx = block_in_ecx[s_idx] || ecx_set;
-                        let c = new_ecx != block_in_ecx[s_idx];
-                        block_in_ecx[s_idx] = new_ecx;
-                        c
-                    }
-                    Some(_) => {
-                        block_in_conflict[s_idx] = true;
-                        block_in_pending[s_idx] = Some(0);
-                        true
-                    }
+                let mut changed = false;
+                let merged_saved = match block_in_saved[s_idx] {
+                    None => saved,
+                    Some(prev) => prev & saved,
                 };
+                if block_in_saved[s_idx] != Some(merged_saved) {
+                    block_in_saved[s_idx] = Some(merged_saved);
+                    changed = true;
+                }
+                if !block_in_conflict[s_idx] {
+                    let p_changed = match block_in_pending[s_idx] {
+                        None => {
+                            block_in_pending[s_idx] = Some(pending);
+                            block_in_ecx[s_idx] = ecx_set;
+                            true
+                        }
+                        Some(prev) if prev == pending => {
+                            let new_ecx = block_in_ecx[s_idx] || ecx_set;
+                            let c = new_ecx != block_in_ecx[s_idx];
+                            block_in_ecx[s_idx] = new_ecx;
+                            c
+                        }
+                        Some(_) => {
+                            block_in_conflict[s_idx] = true;
+                            block_in_pending[s_idx] = Some(0);
+                            true
+                        }
+                    };
+                    changed |= p_changed;
+                }
                 if changed {
                     work.push(s_idx);
                 }
@@ -3334,6 +3698,7 @@ fn infer_indirect_calls(
     let mut updated = Vec::new();
     for (b_idx, block) in graph.blocks.iter().enumerate() {
         let is_entry = block.start == graph.entry;
+        let is_block_prologue = !is_entry && starts_with_ebp_prologue(block);
         // Track pending argument push bytes since the last steady point
         // (seeded from CFG predecessors when they agree).
         let mut pending_push_bytes: i64 = if block_in_conflict[b_idx] {
@@ -3341,8 +3706,13 @@ fn infer_indirect_calls(
         } else {
             block_in_pending[b_idx].unwrap_or(0)
         };
-        let mut in_prologue = is_entry;
-        let mut saved_seen: u8 = if is_entry { 0 } else { entry_saved };
+        let mut in_prologue = is_entry || is_block_prologue;
+        let mut has_ebp_frame = false;
+        let mut saved_seen: u8 = if is_entry {
+            0
+        } else {
+            block_in_saved[b_idx].unwrap_or(entry_saved)
+        };
         let mut ecx_loaded_since_steady = block_in_ecx[b_idx];
 
         for (index, record) in block.instructions.iter().enumerate() {
@@ -3354,22 +3724,31 @@ fn infer_indirect_calls(
             };
             let mnem = insn.mnemonic();
             // Skip prologue frame setup and callee-saved register pushes at the
-            // start of the entry block.
+            // start of the entry block (or a tail-inlined callee prologue).
             if in_prologue {
-                let is_prologue_push = insn.code() == Code::Push_r32
+                let is_pro_push = insn.code() == Code::Push_r32
                     && index_of(insn.op0_register()).is_some_and(|idx| {
                         idx == 5
                             || (matches!(idx, 3 | 6 | 7)
                                 && (popped_saved & (1 << idx)) != 0
                                 && (saved_seen & (1 << idx)) == 0)
                     });
-                if is_prologue_push {
+                if is_pro_push {
                     if let Some(idx) = index_of(insn.op0_register()) {
                         saved_seen |= 1 << idx;
                     }
                     continue;
                 }
-                let is_frame_setup = matches!(
+                if has_ebp_frame
+                    && insn.code() == Code::Push_r32
+                    && matches!(
+                        insn.op0_register(),
+                        Register::EAX | Register::ECX | Register::EDX
+                    )
+                {
+                    continue;
+                }
+                let is_frame = matches!(
                     (mnem, insn.op0_kind(), insn.op0_register()),
                     (
                         Mnemonic::Mov,
@@ -3392,7 +3771,14 @@ fn infer_indirect_calls(
                         )
                         && insn.op1_kind() == OpKind::Register
                         && insn.op1_register() == Register::ECX);
-                if is_frame_setup {
+                if is_frame {
+                    if mnem == Mnemonic::Mov
+                        && insn.op0_register() == Register::EBP
+                        && insn.op1_kind() == OpKind::Register
+                        && insn.op1_register() == Register::ESP
+                    {
+                        has_ebp_frame = true;
+                    }
                     continue;
                 }
                 in_prologue = false;
@@ -3402,7 +3788,16 @@ fn infer_indirect_calls(
                 insn.flow_control(),
                 FlowControl::Call | FlowControl::IndirectCall
             ) {
-                if unresolved.contains(&record.address) {
+                if let Some(orig_err) = unresolved.get(&record.address).cloned() {
+                    // Preserve known register inputs when inferring a direct
+                    // tail-call forwarding thunk (`callee.ecx` / `callee.edx`).
+                    let direct_callee = (insn.op0_kind() == OpKind::NearBranch32)
+                        .then(|| insn.near_branch_target())
+                        .and_then(|t| callees.get(&t));
+                    let known_ecx = direct_callee.is_some_and(|c| c.ecx);
+                    let known_edx = direct_callee.is_some_and(|c| c.edx);
+                    let use_ecx = known_ecx || ecx_loaded_since_steady;
+
                     // Check for a deferred `add esp, M` within the next few
                     // non-call instructions in this block (MSVC sometimes moves
                     // `eax` or tests a flag before cleaning up a cdecl call).
@@ -3439,14 +3834,20 @@ fn infer_indirect_calls(
                         }
                     }
 
+                    let deficit =
+                        subsequent_known_call_deficit(block, index, decisions, &unresolved);
+                    let own_pending = (pending_push_bytes - deficit).max(0);
+                    let kind_for_inferred = |pops: u16| match (use_ecx, known_edx) {
+                        (true, true) | (false, true) => I386Kind::Fastcall,
+                        (true, false) => I386Kind::Thiscall,
+                        (false, false) if pops > 0 => I386Kind::Stdcall,
+                        (false, false) => I386Kind::Cdecl,
+                    };
+
                     let call = if let Some(clean) = deferred_cleanup {
                         let words = u8::try_from(clean / 4).ok();
                         I386Call {
-                            kind: if ecx_loaded_since_steady {
-                                I386Kind::Thiscall
-                            } else {
-                                I386Kind::Cdecl
-                            },
+                            kind: kind_for_inferred(0),
                             callee_pops: 0,
                             stack_words: words,
                             basis: I386Basis::CallerCleanup,
@@ -3454,21 +3855,11 @@ fn infer_indirect_calls(
                             edx_alone: false,
                             extra_regs: 0,
                         }
-                    } else if pending_push_bytes >= 0
-                        && pending_push_bytes % 4 == 0
-                        && pending_push_bytes <= 64
-                    {
-                        let pops = pending_push_bytes as u16;
+                    } else if own_pending >= 0 && own_pending % 4 == 0 && own_pending <= 64 {
+                        let pops = own_pending as u16;
                         let words = u8::try_from(pops / 4).ok();
-                        let kind = if ecx_loaded_since_steady {
-                            I386Kind::Thiscall
-                        } else if pops > 0 {
-                            I386Kind::Stdcall
-                        } else {
-                            I386Kind::Cdecl
-                        };
                         I386Call {
-                            kind,
+                            kind: kind_for_inferred(pops),
                             callee_pops: pops,
                             stack_words: words,
                             basis: I386Basis::CallerCleanup,
@@ -3482,8 +3873,8 @@ fn infer_indirect_calls(
                         continue;
                     };
                     decisions.insert(record.address, Ok(Decision::Call(call)));
-                    updated.push(record.address);
-                    pending_push_bytes = 0;
+                    updated.push((record.address, orig_err));
+                    pending_push_bytes = deficit.min(pending_push_bytes);
                     ecx_loaded_since_steady = false;
                     continue;
                 }
@@ -3530,6 +3921,12 @@ fn infer_indirect_calls(
                     pending_push_bytes += -sp_inc;
                 }
             } else if sp_inc > 0 {
+                if insn.code() == Code::Pop_r32
+                    && let Some(idx) = index_of(insn.op0_register())
+                    && matches!(idx, 3 | 6 | 7)
+                {
+                    saved_seen &= !(1 << idx);
+                }
                 pending_push_bytes = (pending_push_bytes - sp_inc).max(0);
             } else if insn.op_count() > 0
                 && insn.op0_kind() == OpKind::Register
@@ -3543,7 +3940,7 @@ fn infer_indirect_calls(
                     (Mnemonic::Sub, OpKind::Immediate8to32 | OpKind::Immediate32) => {
                         // Stack-slot argument passing (`sub esp, N; mov [esp], ...` / `fstp [esp]`).
                         let bytes = i64::from(insn.immediate(1) as i32);
-                        if bytes > 0 && bytes <= 64 {
+                        if bytes > 0 && bytes <= 64 && sub_esp_is_arg_alloc(block, index) {
                             pending_push_bytes += bytes;
                         }
                     }
@@ -3913,7 +4310,9 @@ fn decide(
                         kind: kind_for(bytes),
                         callee_pops: bytes,
                         stack_words: if bytes == 0 {
-                            cleanup.and_then(words)
+                            cleanup
+                                .and_then(words)
+                                .or_else(|| (callee.ecx || callee.edx).then_some(0))
                         } else {
                             words(bytes)
                         },

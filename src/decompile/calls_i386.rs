@@ -65,7 +65,7 @@ pub(super) fn arguments(
     frame: Option<&Frame>,
     call: I386Call,
     calls_at: &BTreeSet<InsnIx>,
-) -> (Vec<RecoveredArg>, Source) {
+) -> (Vec<RecoveredArg>, Source, u8) {
     let source = match (call.basis, call.stack_words) {
         (I386Basis::ImportPrototype, Some(_)) => Source::Prototype,
         (_, Some(_)) => Source::Summary,
@@ -84,14 +84,14 @@ pub(super) fn arguments(
         .chain(call.extra_register_names())
     {
         let Some(var) = register(function, root) else {
-            return (args, source);
+            return (args, source, 0);
         };
         let Some(arg) = site
             .args
             .iter()
             .find(|arg| arg.loc == ArgLoc::Register(var))
         else {
-            return (args, source);
+            return (args, source, 0);
         };
         args.push(RecoveredArg {
             unknown: false,
@@ -106,7 +106,7 @@ pub(super) fn arguments(
         None => MAX_STACK_ARGUMENTS,
     };
     if wanted == 0 {
-        return (args, source);
+        return (args, source, 0);
     }
     if !words.is_empty() {
         // A tail call: the words are the ones the jump leaves in place.
@@ -124,10 +124,10 @@ pub(super) fn arguments(
                     float: None,
                 }),
         );
-        return (args, source);
+        return (args, source, 0);
     }
     let Some(frame) = frame else {
-        return (args, source);
+        return (args, source, 0);
     };
     let Some(sp_arg_val) = site
         .args
@@ -135,7 +135,7 @@ pub(super) fn arguments(
         .find(|arg| arg.loc == ArgLoc::Register(frame.sp))
         .map(|arg| arg.value)
     else {
-        return (args, source);
+        return (args, source, 0);
     };
     // Express stack addresses either relative to entry `esp` (normal functions)
     // or relative to the common aligned stack base (MSVC `and esp, -8/-16`
@@ -167,6 +167,11 @@ pub(super) fn arguments(
         Blocked,
     }
     let mut slots = vec![Slot::Open; wanted];
+    // Outgoing stack slots initialized in-place by an earlier C++ constructor
+    // call (`sub esp, N; mov ecx, esp; call Ctor; call Outer`), recorded as
+    // `(slot_index, addr_value)` and applied only to slots that have no
+    // explicit store above the constructor.
+    let mut ctor_inits: Vec<(usize, ValueId)> = Vec::new();
     let mut memory = site.mem;
     let mut phi_mem: Option<ValueId> = None;
     for _ in 0..MAX_STORE_WALK {
@@ -174,15 +179,23 @@ pub(super) fn arguments(
             break;
         }
         if let Some(store) = string_store(function, memory, frame.sp) {
-            // `rep movsd` into an argument that is a structure: its words
-            // are not what an earlier store left there.
-            let Some((offset, bytes)) = store.bytes else {
+            // `rep movsd` / `rep stosd` whose destination does not alias the
+            // outgoing stack (e.g. clearing a heap or parameter buffer before
+            // a call) cannot touch freshly pushed arguments.
+            if !store.aliases_stack {
+                memory = store.before;
+                continue;
+            }
+            // `rep movsd` into the stack frame: compute its destination
+            // relative to `esp_at_call` (handling both normal and dynamically
+            // aligned `and esp, -8/-16` frames) so writes to local variables
+            // above the outgoing arguments do not block earlier pushes.
+            let Some((dest, bytes)) = store.dest.zip(store.byte_len) else {
                 break;
             };
-            let Some(sp_at_call) = entry_sp_at_call else {
+            let Some(relative) = relative_to_call(dest) else {
                 break;
             };
-            let relative = offset.wrapping_sub(sp_at_call);
             for (slot, found) in slots.iter_mut().enumerate() {
                 let start = 4 * slot as i64;
                 if matches!(found, Slot::Open) && relative < start + 4 && relative + bytes > start {
@@ -230,15 +243,32 @@ pub(super) fn arguments(
                 call: prev_call, ..
             }) => {
                 // Arguments for an outer call are sometimes pushed before an
-                // interleaved inner call (`push arg2; call helper; push eax; call foo`).
-                // Only look past `prev_call` for slots strictly above `prev_call`'s
-                // outgoing frame (above `prev_rel + prev_pops`), which `prev_call`
-                // cannot overwrite as its own stack frame.
+                // interleaved inner call (`push arg2; call helper; push eax; call foo`),
+                // or a C++ by-value object is constructed directly in `[esp + off]`
+                // (`sub esp, 54h; mov ecx, esp; call Ctor; call Outer`).
                 let Some(Op::Call(prev_site)) =
                     function.values.get(*prev_call as usize).map(|v| &v.op)
                 else {
                     break;
                 };
+                if call.stack_words.is_some() {
+                    for arg in &prev_site.args {
+                        let ArgLoc::Register(reg) = arg.loc;
+                        if reg == frame.sp {
+                            continue;
+                        }
+                        if let Some(rel) = relative_to_call(arg.value)
+                            && rel >= 0
+                            && rel % 4 == 0
+                            && let slot_idx = (rel / 4) as usize
+                            && slot_idx < wanted
+                            && matches!(slots[slot_idx], Slot::Open)
+                            && !ctor_inits.iter().any(|&(s, _)| s == slot_idx)
+                        {
+                            ctor_inits.push((slot_idx, arg.value));
+                        }
+                    }
+                }
                 let Some(prev_rel) = prev_site
                     .args
                     .iter()
@@ -267,6 +297,20 @@ pub(super) fn arguments(
             _ => break,
         }
     }
+    // Apply any ternary pushed stack arguments materialized across a memory
+    // `Op::Phi` before call recovery (`materialize_ternary_pushes`).
+    if !function.i386_ternary_args.is_empty() && slots.iter().any(|s| matches!(s, Slot::Open)) {
+        for &(mem_id, offset, phi_val) in &function.i386_ternary_args {
+            if mem_id == site.mem
+                && offset % 4 == 0
+                && let slot_idx = (offset / 4) as usize
+                && slot_idx < slots.len()
+                && matches!(slots[slot_idx], Slot::Open)
+            {
+                slots[slot_idx] = Slot::Found(phi_val);
+            }
+        }
+    }
     // If an `if/else` diamond sits between an earlier `push` and the `call`,
     // check whether every Phi predecessor agrees on the same pushed ValueId
     // for any remaining open slot.
@@ -284,28 +328,8 @@ pub(super) fn arguments(
             let mut agreed: Option<ValueId> = None;
             let mut ok = true;
             for &(_, pred_mem) in inputs {
-                let mut cur = pred_mem;
-                let mut hit: Option<ValueId> = None;
-                for _ in 0..24 {
-                    match function.values.get(cur as usize).map(|v| &v.op) {
-                        Some(Op::Store { mem_in, addr, v }) => {
-                            if let Some(rel) = relative_to_call(*addr) {
-                                let bytes = i64::from(function.value(*v).bits.div_ceil(8));
-                                if rel == target_rel && bytes == 4 {
-                                    hit = Some(*v);
-                                    break;
-                                }
-                                if rel < target_rel + 4 && rel + bytes > target_rel {
-                                    break;
-                                }
-                            } else if may_alias_outgoing_stack(function, *addr, frame.sp) {
-                                break;
-                            }
-                            cur = *mem_in;
-                        }
-                        _ => break,
-                    }
-                }
+                let hit =
+                    walk_pred_slot(function, pred_mem, frame.sp, target_rel, &relative_to_call);
                 match (agreed, hit) {
                     (None, Some(v)) => agreed = Some(v),
                     (Some(a), Some(b)) if a == b => {}
@@ -317,6 +341,29 @@ pub(super) fn arguments(
             }
             if ok && let Some(v) = agreed {
                 *found = Slot::Found(v);
+            }
+        }
+    }
+    // Apply in-place C++ constructor initializations for any contiguous run of
+    // still-open outgoing slots that had no explicit store above the ctor call.
+    let mut ctor_covered_words: u8 = 0;
+    if !ctor_inits.is_empty() && slots.iter().any(|s| matches!(s, Slot::Open)) {
+        ctor_inits.sort_unstable_by_key(|&(slot_idx, _)| slot_idx);
+        for (i, &(slot_idx, addr_val)) in ctor_inits.iter().enumerate() {
+            if !matches!(slots[slot_idx], Slot::Open) {
+                continue;
+            }
+            let next_ctor = ctor_inits
+                .get(i + 1)
+                .map_or(wanted, |&(next_slot, _)| next_slot);
+            slots[slot_idx] = Slot::Found(addr_val);
+            for slot in &mut slots[slot_idx + 1..next_ctor] {
+                if matches!(slot, Slot::Open) {
+                    *slot = Slot::Covered;
+                    ctor_covered_words = ctor_covered_words.saturating_add(1);
+                } else {
+                    break;
+                }
             }
         }
     }
@@ -348,7 +395,7 @@ pub(super) fn arguments(
             Slot::Open | Slot::Blocked => break,
         }
     }
-    (args, source)
+    (args, source, ctor_covered_words)
 }
 
 /// Strip constant `Add`/`Sub` displacements from `id` to recover `(base_id, disp)`.
@@ -392,13 +439,28 @@ fn split_base_offset(function: &Function, mut id: ValueId) -> (ValueId, i64) {
 /// memory, call results, and non-stack incoming registers (`ecx`/`esi`/`edi`/
 /// `eax`/`edx`) point outside the caller's newly pushed outgoing argument area.
 fn may_alias_outgoing_stack(function: &Function, addr: ValueId, sp: VarId) -> bool {
+    // `[ebp + disp]` or `[esp_entry + disp]` with `disp >= 0` addresses the
+    // saved frame pointer, return address, or caller's incoming arguments —
+    // strictly above any outgoing arguments pushed below the current frame.
+    let (base, disp) = split_base_offset(function, addr);
+    if disp >= 0
+        && matches!(
+            function.values.get(base as usize).map(|v| &v.op),
+            Some(Op::LiveIn(var)) if *var == sp || function.var_is(*var, "ebp") || function.var_is(*var, "esp")
+        )
+    {
+        return false;
+    }
     let mut stack = vec![(addr, 0u8)];
-    let mut visited = 0u8;
+    let mut seen: Vec<ValueId> = Vec::with_capacity(16);
     while let Some((id, depth)) = stack.pop() {
-        if depth > 12 || visited > 32 {
+        if seen.contains(&id) {
+            continue;
+        }
+        if depth > 12 || seen.len() >= 32 {
             return true;
         }
-        visited += 1;
+        seen.push(id);
         let Some(val) = function.values.get(id as usize) else {
             return true;
         };
@@ -421,7 +483,7 @@ fn may_alias_outgoing_stack(function: &Function, addr: ValueId, sp: VarId) -> bo
                 stack.push((*v, depth + 1));
             }
             Op::Phi { inputs, .. } => {
-                for &(_, input) in inputs.iter().take(6) {
+                for &(_, input) in inputs.iter().take(8) {
                     stack.push((input, depth + 1));
                 }
             }
@@ -435,14 +497,298 @@ fn may_alias_outgoing_stack(function: &Function, addr: ValueId, sp: VarId) -> bo
     false
 }
 
+/// Walk backward through one predecessor's memory chain looking for a 4/8/16-byte
+/// aligned store at `target_rel` relative to `esp_at_call`.
+fn walk_pred_slot(
+    function: &Function,
+    pred_mem: ValueId,
+    sp: VarId,
+    target_rel: i64,
+    relative_to_call: &dyn Fn(ValueId) -> Option<i64>,
+) -> Option<ValueId> {
+    let mut cur = pred_mem;
+    for _ in 0..32 {
+        if let Some(store) = string_store(function, cur, sp) {
+            if !store.aliases_stack {
+                cur = store.before;
+                continue;
+            }
+            if let Some((dest, bytes)) = store.dest.zip(store.byte_len)
+                && let Some(rel) = relative_to_call(dest)
+                && (rel >= target_rel + 4 || rel + bytes <= target_rel)
+            {
+                cur = store.before;
+                continue;
+            }
+            return None;
+        }
+        match function.values.get(cur as usize).map(|v| &v.op) {
+            Some(Op::Store { mem_in, addr, v }) => {
+                if let Some(rel) = relative_to_call(*addr) {
+                    let bytes = i64::from(function.value(*v).bits.div_ceil(8));
+                    if rel == target_rel && matches!(bytes, 4 | 8 | 16) {
+                        return Some(*v);
+                    }
+                    if rel < target_rel + 4 && rel + bytes > target_rel {
+                        return None;
+                    }
+                } else if may_alias_outgoing_stack(function, *addr, sp) {
+                    return None;
+                }
+                cur = *mem_in;
+            }
+            Some(Op::CallResult {
+                call: prev_call, ..
+            }) => {
+                let Some(Op::Call(prev_site)) =
+                    function.values.get(*prev_call as usize).map(|v| &v.op)
+                else {
+                    return None;
+                };
+                let Some(prev_rel) = prev_site
+                    .args
+                    .iter()
+                    .find(|arg| arg.loc == ArgLoc::Register(sp))
+                    .and_then(|arg| relative_to_call(arg.value))
+                else {
+                    return None;
+                };
+                let prev_pops = match prev_site.convention {
+                    Some(CallConvention::I386(c)) => i64::from(c.callee_pops),
+                    _ => 0,
+                };
+                if target_rel < prev_rel + prev_pops {
+                    return None;
+                }
+                cur = prev_site.mem;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Materialize `Op::Phi` values for 32-bit x86 ternary pushed stack arguments
+/// (`if (cond) push a; else push b; call foo`) where each predecessor of a
+/// memory `Op::Phi` pushed a different value to the same outgoing stack slot.
+/// Runs right before `calls::recover` (after simplification) so newly created
+/// Phis are immediately referenced as call arguments and rendered cleanly.
+pub(in crate::decompile) fn materialize_ternary_pushes(function: &mut Function) {
+    let Some(sp) = register(function, "esp") else {
+        return;
+    };
+    let phi_var = register(function, "eax").unwrap_or(sp);
+    // Collect `(call_mem, sp_arg_val, wanted)` for i386 calls with fixed stack words.
+    let mut candidates: Vec<(ValueId, ValueId, usize)> = Vec::new();
+    for val in &function.values {
+        let Op::Call(site) = &val.op else {
+            continue;
+        };
+        let Some(CallConvention::I386(call)) = site.convention else {
+            continue;
+        };
+        let Some(words) = call.stack_words.filter(|&w| w > 0) else {
+            continue;
+        };
+        let Some(sp_val) = site
+            .args
+            .iter()
+            .find(|arg| arg.loc == ArgLoc::Register(sp))
+            .map(|arg| arg.value)
+        else {
+            continue;
+        };
+        candidates.push((site.mem, sp_val, usize::from(words).min(MAX_STACK_WORDS)));
+    }
+    if candidates.is_empty() {
+        return;
+    }
+
+    let mut to_add: Vec<(
+        usize,
+        ValueId,
+        u32,
+        Vec<(super::super::hir::BlockId, ValueId)>,
+        ValueId,
+    )> = Vec::new();
+    for (site_mem, sp_arg_val, wanted) in candidates {
+        let entry_sp_at_call = entry_stack_offset(function, sp_arg_val, sp);
+        let aligned_sp_base = entry_sp_at_call
+            .is_none()
+            .then(|| split_base_offset(function, sp_arg_val));
+        let relative_to_call = |addr: ValueId| -> Option<i64> {
+            if let Some(sp_at_call) = entry_sp_at_call {
+                return entry_stack_offset(function, addr, sp)
+                    .map(|off| off.wrapping_sub(sp_at_call));
+            }
+            let (sp_base, sp_disp) = aligned_sp_base?;
+            let (addr_base, addr_disp) = split_base_offset(function, addr);
+            (addr_base == sp_base).then(|| addr_disp.wrapping_sub(sp_disp))
+        };
+
+        let mut open = vec![true; wanted];
+        let mut memory = site_mem;
+        let mut phi_mem = None;
+        for _ in 0..MAX_STORE_WALK {
+            if !open.iter().any(|&o| o) {
+                break;
+            }
+            if let Some(store) = string_store(function, memory, sp) {
+                if !store.aliases_stack {
+                    memory = store.before;
+                    continue;
+                }
+                let Some((dest, bytes)) = store.dest.zip(store.byte_len) else {
+                    break;
+                };
+                let Some(rel) = relative_to_call(dest) else {
+                    break;
+                };
+                for (slot, o) in open.iter_mut().enumerate() {
+                    let start = 4 * slot as i64;
+                    if *o && rel < start + 4 && rel + bytes > start {
+                        *o = false;
+                    }
+                }
+                memory = store.before;
+                continue;
+            }
+            match function.values.get(memory as usize).map(|v| &v.op) {
+                Some(Op::Store { mem_in, addr, v }) => {
+                    if let Some(rel) = relative_to_call(*addr) {
+                        let bytes = i64::from(function.value(*v).bits.div_ceil(8));
+                        for (slot, o) in open.iter_mut().enumerate() {
+                            let start = 4 * slot as i64;
+                            if *o && rel < start + 4 && rel + bytes > start {
+                                *o = false;
+                            }
+                        }
+                    } else if may_alias_outgoing_stack(function, *addr, sp) {
+                        break;
+                    }
+                    memory = *mem_in;
+                }
+                Some(Op::CallResult {
+                    call: prev_call, ..
+                }) => {
+                    let Some(Op::Call(prev_site)) =
+                        function.values.get(*prev_call as usize).map(|v| &v.op)
+                    else {
+                        break;
+                    };
+                    let Some(prev_rel) = prev_site
+                        .args
+                        .iter()
+                        .find(|arg| arg.loc == ArgLoc::Register(sp))
+                        .and_then(|arg| relative_to_call(arg.value))
+                    else {
+                        break;
+                    };
+                    let prev_pops = match prev_site.convention {
+                        Some(CallConvention::I386(c)) => i64::from(c.callee_pops),
+                        _ => 0,
+                    };
+                    let floor = prev_rel + prev_pops;
+                    for (slot, o) in open.iter_mut().enumerate() {
+                        if *o && 4 * (slot as i64) < floor {
+                            *o = false;
+                        }
+                    }
+                    memory = prev_site.mem;
+                }
+                Some(Op::Phi { .. }) => {
+                    phi_mem = Some(memory);
+                    break;
+                }
+                _ => break,
+            }
+        }
+        let Some(phi_id) = phi_mem else {
+            continue;
+        };
+        if !open.iter().any(|&o| o) {
+            continue;
+        }
+        let Some(phi_block_idx) = function
+            .blocks
+            .iter()
+            .position(|b| b.phis.contains(&phi_id))
+        else {
+            continue;
+        };
+        let Some(Op::Phi { inputs, .. }) = function.values.get(phi_id as usize).map(|v| &v.op)
+        else {
+            continue;
+        };
+        if inputs.len() < 2 || inputs.len() > 8 {
+            continue;
+        }
+        for (slot_idx, &is_open) in open.iter().enumerate() {
+            if !is_open {
+                continue;
+            }
+            let target_rel = 4 * slot_idx as i64;
+            let mut phi_inputs = Vec::with_capacity(inputs.len());
+            let mut ok = true;
+            for &(pred_block, pred_mem) in inputs {
+                if let Some(v) =
+                    walk_pred_slot(function, pred_mem, sp, target_rel, &relative_to_call)
+                    && function.value(v).bits == 32
+                    && function.value(v).class == Class::Int
+                {
+                    phi_inputs.push((pred_block, v));
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok && phi_inputs.windows(2).any(|w| w[0].1 != w[1].1) {
+                to_add.push((
+                    phi_block_idx,
+                    site_mem,
+                    (4 * slot_idx) as u32,
+                    phi_inputs,
+                    phi_id,
+                ));
+            }
+        }
+    }
+
+    if to_add.is_empty() {
+        return;
+    }
+    for (phi_block_idx, site_mem, offset, phi_inputs, mem_phi_id) in to_add {
+        let origin = function.value(mem_phi_id).origin;
+        let new_id = function.values.len() as ValueId;
+        function.values.push(Value {
+            op: Op::Phi {
+                var: phi_var,
+                inputs: phi_inputs.into_boxed_slice(),
+            },
+            bits: 32,
+            class: Class::Int,
+            origin,
+            basis: Basis::Derived,
+            uses: 1,
+            tainted: false,
+            rule: None,
+        });
+        function.blocks[phi_block_idx].phis.push(new_id);
+        function.i386_ternary_args.push((site_mem, offset, new_id));
+    }
+    function.recount();
+}
+
 /// What a string instruction stores.
 struct StringStore {
     /// The memory before it.
     before: ValueId,
-    /// The offset of its first byte from the stack pointer at entry and the
-    /// number of bytes. `None` where the start, the count or the direction
-    /// is not known: any byte may then have changed.
-    bytes: Option<(i64, i64)>,
+    /// Destination address value (`edi`).
+    dest: Option<ValueId>,
+    /// Number of bytes written upward (when count and direction flag are known).
+    byte_len: Option<i64>,
+    /// Whether the destination (`edi`) could alias the caller's outgoing stack.
+    aliases_stack: bool,
 }
 
 /// The string instruction that left the memory `memory`.
@@ -486,8 +832,8 @@ fn string_store(function: &Function, memory: ValueId, sp: VarId) -> Option<Strin
             root: register.root(true).to_owned(),
         })
     };
-    let bytes = || {
-        let start = entry_stack_offset(function, register(X86Implicit::Di)?, sp)?;
+    let dest = register(X86Implicit::Di);
+    let byte_len = (|| {
         let count = match repeat {
             X86Repeat::None => 1,
             _ => match op(register(X86Implicit::C)?)? {
@@ -503,11 +849,14 @@ fn string_store(function: &Function, memory: ValueId, sp: VarId) -> Option<Strin
             _ => false,
         };
         let bytes = count.checked_mul(i64::from(*element_bits / 8))?;
-        is_upward.then_some((start, bytes))
-    };
+        is_upward.then_some(bytes)
+    })();
+    let aliases_stack = dest.is_none_or(|di| may_alias_outgoing_stack(function, di, sp));
     Some(StringStore {
         before: read(&Variable::Memory)?,
-        bytes: bytes(),
+        dest,
+        byte_len,
+        aliases_stack,
     })
 }
 
@@ -622,7 +971,14 @@ pub(in crate::decompile) fn unlocated(
     table
         .calls
         .iter()
-        .filter(|call| incomplete(function, call.convention, &call.args))
+        .filter(|call| {
+            incomplete(
+                function,
+                call.convention,
+                &call.args,
+                call.covered_stack_words,
+            )
+        })
         .filter_map(|call| {
             let address = function.insns.get(call.instruction as usize)?.address;
             Some((
@@ -640,6 +996,7 @@ pub(super) fn incomplete(
     function: &Function,
     convention: Option<CallConvention>,
     args: &[RecoveredArg],
+    covered_stack_words: u8,
 ) -> bool {
     match convention {
         Some(CallConvention::I386(call)) => call.stack_words.is_some_and(|words| {
@@ -654,7 +1011,8 @@ pub(super) fn incomplete(
                     ),
                     _ => 1,
                 })
-                .sum();
+                .sum::<usize>()
+                + usize::from(covered_stack_words);
             shown_words
                 < call.kind.argument_registers().len() + usize::from(words).min(MAX_STACK_WORDS)
         }),
@@ -729,7 +1087,9 @@ fn may_replace_return_address(function: &Function, index: usize, sp: VarId) -> b
             None => of_the_stack(function, *addr, sp),
         },
         Op::Intrinsic { args, .. } if writes_memory(function, id) => {
-            match string_store(function, id, sp).and_then(|store| store.bytes) {
+            match string_store(function, id, sp)
+                .and_then(|store| entry_stack_offset(function, store.dest?, sp).zip(store.byte_len))
+            {
                 Some((start, bytes)) => start < 4 && start.saturating_add(bytes) > 0,
                 // How much any other operation writes is not known here.
                 None => args.iter().any(|&arg| of_the_stack(function, arg, sp)),
@@ -780,18 +1140,19 @@ pub(in crate::decompile) fn import_tail_calls(function: &mut Function) -> u32 {
             continue;
         };
         let address = insn.address;
-        let (
-            Some(import),
-            Terminator::IndirectJump {
-                target,
-                targets,
-                values,
-            },
-        ) = (insn.import, &block.term)
+        let Terminator::IndirectJump {
+            target,
+            targets,
+            values,
+        } = &block.term
         else {
             continue;
         };
         if !targets.is_empty() {
+            continue;
+        }
+        let import = insn.import;
+        if import.is_none() && !is_vtable_tail_target(function, *target) {
             continue;
         }
         let (target, values) = (*target, values.clone());
@@ -833,7 +1194,18 @@ pub(in crate::decompile) fn import_tail_calls(function: &mut Function) -> u32 {
         {
             continue;
         }
-        let call = tail_convention(function, import).ok();
+        let call = match import {
+            Some(import) => tail_convention(function, import).ok(),
+            None => Some(I386Call {
+                kind: I386Kind::Thiscall,
+                callee_pops: 0,
+                stack_words: Some(0),
+                basis: I386Basis::CallerCleanup,
+                reads: None,
+                edx_alone: false,
+                extra_regs: 0,
+            }),
+        };
         let argument = |loc, value, written| Arg {
             loc: ArgLoc::Register(loc),
             value,
@@ -946,6 +1318,23 @@ pub(in crate::decompile) fn import_tail_calls(function: &mut Function) -> u32 {
         function.recount();
     }
     converted
+}
+
+/// Whether `target` is a C++ virtual-method slot load (`*(vtable + off)` where
+/// `vtable = *obj`), as emitted by MSVC virtual tail-call forwarding thunks
+/// (`mov ecx, [ecx+off]; mov eax, [ecx]; mov edx, [eax+voff]; jmp edx`).
+fn is_vtable_tail_target(function: &Function, target: ValueId) -> bool {
+    let Some(Op::Load { addr, .. }) = function.values.get(target as usize).map(|v| &v.op) else {
+        return false;
+    };
+    let (base, disp) = split_base_offset(function, *addr);
+    if disp < 0 || disp % 4 != 0 || disp > 0x2000 {
+        return false;
+    }
+    matches!(
+        function.values.get(base as usize).map(|v| &v.op),
+        Some(Op::Load { .. })
+    )
 }
 
 /// Whether `call` is a tail call of [`import_tail_calls`] whose import takes

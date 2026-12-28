@@ -2952,6 +2952,15 @@ pub struct RecoveredCall {
     /// call through it, `name` naming the dispatcher in a note.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cfg_dispatch: bool,
+    /// Additional 32-bit stack argument words covered by an in-place C++
+    /// constructor initialization (`sub esp, N; mov ecx, esp; call Ctor; call Outer`)
+    /// represented by a single pointer argument in `args`.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub covered_stack_words: u8,
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
 }
 
 impl RecoveredCall {
@@ -5678,7 +5687,9 @@ fn arguments(
         } else {
             &[]
         };
-        return i386::arguments(function, site, words, frame, call, calls_at);
+        let (args, source, covered) = i386::arguments(function, site, words, frame, call, calls_at);
+        stack.covered_stack_words = covered;
+        return (args, source);
     }
     let mips_o32 = convention == CallConvention::MipsO32;
     if mips_o32 && !matches!(site.target, Target::Direct { .. }) {
@@ -6518,6 +6529,9 @@ struct StackEvidence<'a> {
     slot_open: bool,
     /// The answers the other calls of the function have got.
     closed: Option<&'a ClosedReads>,
+    /// Additional 32-bit stack argument words covered by an in-place C++
+    /// constructor initialization on i386 (`calls_i386`).
+    covered_stack_words: u8,
 }
 
 impl StackEvidence<'_> {
@@ -8074,7 +8088,7 @@ fn describe(
             || pair_unmet
             || missing_arguments
             || (!tail && unplaced_sysv_slots != 0)
-            || i386::incomplete(function, site.convention, &args)
+            || i386::incomplete(function, site.convention, &args, stack.covered_stack_words)
             || match arity {
                 Source::Prototype => counted.is_some_and(|prototype| {
                     if prototype.row == STRIPPED_SUMMARY_ROW {
@@ -8203,6 +8217,7 @@ fn describe(
         arg_strings,
         arg_symbols,
         cfg_dispatch: dispatched.is_some(),
+        covered_stack_words: stack.covered_stack_words,
     }
 }
 
