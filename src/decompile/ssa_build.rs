@@ -5653,26 +5653,21 @@ impl<'a> Builder<'a> {
                         result.push((RetLoc::Live(var), var));
                     }
                 }
-                // XMM0 at a return it reaches with a value nothing else
-                // shows (`FloatSites`).
+                // x87 ST(0) at an i386 return selected by `results_i386`, or
+                // XMM0 where ST(0) is not the selected return register. When
+                // MSVC uses SSE2 `xmm0` as scratch before `movss [ebp-4], xmm0;
+                // fld dword ptr [ebp-4]; ret`, ST(0) must take precedence so
+                // scratch `xmm0` does not shadow the real x87 return value.
                 if kind == ReturnKind::X86
                     && self
                         .instructions(block)
                         .last()
                         .is_some_and(|last| self.float_sites.returns.contains(&last.address))
-                    && let Some(var) = lookup("xmm0")
                 {
-                    result.push((RetLoc::Vector(var), var));
-                }
-                // x87 ST(0) at an i386 return selected by `results_i386`.
-                if kind == ReturnKind::X86
-                    && self
-                        .instructions(block)
-                        .last()
-                        .is_some_and(|last| self.float_sites.returns.contains(&last.address))
-                    && let Some(var) = lookup("st0")
-                {
-                    if !result.iter().any(|(_, seen)| *seen == var) {
+                    let fp_ret = lookup("st0").or_else(|| lookup("xmm0"));
+                    if let Some(var) = fp_ret
+                        && !result.iter().any(|(_, seen)| *seen == var)
+                    {
                         result.push((RetLoc::Vector(var), var));
                     }
                 }

@@ -16,6 +16,7 @@ const CDECL: CallConvention = CallConvention::I386(I386Call {
     reads: None,
     edx_alone: false,
     extra_regs: 0,
+    kept_regs: 0,
 });
 
 /// push ebp; mov ebp, esp; and esp, -8

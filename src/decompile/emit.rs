@@ -587,8 +587,10 @@ fn returned_under(
         _ => None,
     });
     let ppc_f1_returnable = |var: VarId, value: ValueId| -> bool {
-        if !(function.var_is(var, "ppc_f1") || function.var_is(var, "st0"))
-            || !integer.is_none_or(|(_, iv)| super::calls::leftover(function, iv, true))
+        let is_st0 = function.var_is(var, "st0");
+        if !(function.var_is(var, "ppc_f1") || is_st0)
+            || (!is_st0
+                && !integer.is_none_or(|(_, iv)| super::calls::leftover(function, iv, true)))
         {
             return false;
         }
@@ -632,7 +634,8 @@ fn returned_under(
     });
     match (integer, float) {
         (Some((_, value)), Some(float)) => {
-            if super::calls::leftover(function, value, true) {
+            let st0_return = matches!(float.0, RetLoc::Vector(v) if function.var_is(v, "st0"));
+            if st0_return || super::calls::leftover(function, value, true) {
                 Some(float)
             } else {
                 integer

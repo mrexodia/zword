@@ -318,7 +318,7 @@ pub(super) fn arguments(
         && slots.iter().any(|s| matches!(s, Slot::Open))
         && let Some(Op::Phi { inputs, .. }) = function.values.get(phi_id as usize).map(|v| &v.op)
         && !inputs.is_empty()
-        && inputs.len() <= 8
+        && inputs.len() <= 32
     {
         for (slot_idx, found) in slots.iter_mut().enumerate() {
             if !matches!(found, Slot::Open) {
@@ -345,12 +345,19 @@ pub(super) fn arguments(
         }
     }
     // Apply in-place C++ constructor initializations for any contiguous run of
-    // still-open outgoing slots that had no explicit store above the ctor call.
+    // outgoing slots not overwritten by a later explicit store (`Slot::Found`).
+    // Earlier calls above the constructor may have marked those slots
+    // `Slot::Blocked` while we kept walking up for earlier pushes, so accept
+    // both `Slot::Open` and `Slot::Blocked`.
     let mut ctor_covered_words: u8 = 0;
-    if !ctor_inits.is_empty() && slots.iter().any(|s| matches!(s, Slot::Open)) {
+    if !ctor_inits.is_empty()
+        && slots
+            .iter()
+            .any(|s| matches!(s, Slot::Open | Slot::Blocked))
+    {
         ctor_inits.sort_unstable_by_key(|&(slot_idx, _)| slot_idx);
         for (i, &(slot_idx, addr_val)) in ctor_inits.iter().enumerate() {
-            if !matches!(slots[slot_idx], Slot::Open) {
+            if !matches!(slots[slot_idx], Slot::Open | Slot::Blocked) {
                 continue;
             }
             let next_ctor = ctor_inits
@@ -358,7 +365,7 @@ pub(super) fn arguments(
                 .map_or(wanted, |&(next_slot, _)| next_slot);
             slots[slot_idx] = Slot::Found(addr_val);
             for slot in &mut slots[slot_idx + 1..next_ctor] {
-                if matches!(slot, Slot::Open) {
+                if matches!(slot, Slot::Open | Slot::Blocked) {
                     *slot = Slot::Covered;
                     ctor_covered_words = ctor_covered_words.saturating_add(1);
                 } else {
@@ -398,32 +405,61 @@ pub(super) fn arguments(
     (args, source, ctor_covered_words)
 }
 
-/// Strip constant `Add`/`Sub` displacements from `id` to recover `(base_id, disp)`.
-/// Allows comparing stack addresses in dynamic-alignment frames (`(esp - c) & ~7 - d`).
-fn split_base_offset(function: &Function, mut id: ValueId) -> (ValueId, i64) {
+/// Strip constant `Add`/`Sub` displacements (and uniform `Op::Phi` joins) from
+/// `id` to recover `(base_id, disp)`. Allows comparing stack addresses in
+/// dynamic-alignment frames (`(esp - c) & ~7 - d`) and loop/switch tail-merges.
+fn split_base_offset(function: &Function, id: ValueId) -> (ValueId, i64) {
+    split_base_offset_inner(function, id, 0)
+}
+
+fn split_base_offset_inner(function: &Function, mut id: ValueId, depth: u8) -> (ValueId, i64) {
     let mut disp: i64 = 0;
     for _ in 0..8 {
         let Some(val) = function.values.get(id as usize) else {
             break;
         };
-        match val.op {
+        match &val.op {
             Op::Bin(crate::ir::BinaryOp::Add, a, b) => {
-                if let Some(Op::Const(c)) = function.values.get(b as usize).map(|v| &v.op) {
+                if let Some(Op::Const(c)) = function.values.get(*b as usize).map(|v| &v.op) {
                     disp = disp.wrapping_add(i64::from(c.get() as u32 as i32));
-                    id = a;
+                    id = *a;
                     continue;
                 }
-                if let Some(Op::Const(c)) = function.values.get(a as usize).map(|v| &v.op) {
+                if let Some(Op::Const(c)) = function.values.get(*a as usize).map(|v| &v.op) {
                     disp = disp.wrapping_add(i64::from(c.get() as u32 as i32));
-                    id = b;
+                    id = *b;
                     continue;
                 }
                 break;
             }
             Op::Bin(crate::ir::BinaryOp::Subtract, a, b) => {
-                if let Some(Op::Const(c)) = function.values.get(b as usize).map(|v| &v.op) {
+                if let Some(Op::Const(c)) = function.values.get(*b as usize).map(|v| &v.op) {
                     disp = disp.wrapping_sub(i64::from(c.get() as u32 as i32));
-                    id = a;
+                    id = *a;
+                    continue;
+                }
+                break;
+            }
+            Op::Phi { inputs, .. } if depth < 3 && !inputs.is_empty() && inputs.len() <= 32 => {
+                let mut agreed: Option<(ValueId, i64)> = None;
+                let mut ok = true;
+                for &(_, input) in inputs {
+                    if input == id {
+                        continue;
+                    }
+                    let pair = split_base_offset_inner(function, input, depth + 1);
+                    match agreed {
+                        None => agreed = Some(pair),
+                        Some(prev) if prev == pair => {}
+                        Some(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && let Some((phi_base, phi_disp)) = agreed {
+                    id = phi_base;
+                    disp = disp.wrapping_add(phi_disp);
                     continue;
                 }
                 break;
@@ -497,14 +533,27 @@ fn may_alias_outgoing_stack(function: &Function, addr: ValueId, sp: VarId) -> bo
     false
 }
 
-/// Walk backward through one predecessor's memory chain looking for a 4/8/16-byte
-/// aligned store at `target_rel` relative to `esp_at_call`.
+/// Walk backward through one predecessor's memory chain (recursing across up
+/// to 4 consecutive uniform `Op::Phi` diamonds, as when multiple by-value
+/// structs are conditionally initialized in `[esp+off]` before a call) looking
+/// for a 4/8/16-byte aligned store at `target_rel` relative to `esp_at_call`.
 fn walk_pred_slot(
     function: &Function,
     pred_mem: ValueId,
     sp: VarId,
     target_rel: i64,
     relative_to_call: &dyn Fn(ValueId) -> Option<i64>,
+) -> Option<ValueId> {
+    walk_pred_slot_depth(function, pred_mem, sp, target_rel, relative_to_call, 0)
+}
+
+fn walk_pred_slot_depth(
+    function: &Function,
+    pred_mem: ValueId,
+    sp: VarId,
+    target_rel: i64,
+    relative_to_call: &dyn Fn(ValueId) -> Option<i64>,
+    phi_depth: u8,
 ) -> Option<ValueId> {
     let mut cur = pred_mem;
     for _ in 0..32 {
@@ -561,6 +610,30 @@ fn walk_pred_slot(
                     return None;
                 }
                 cur = prev_site.mem;
+            }
+            Some(Op::Phi { inputs, .. })
+                if phi_depth < 4 && !inputs.is_empty() && inputs.len() <= 8 =>
+            {
+                let mut agreed: Option<ValueId> = None;
+                for &(_, inner_mem) in inputs {
+                    if inner_mem == cur {
+                        return None;
+                    }
+                    let v = walk_pred_slot_depth(
+                        function,
+                        inner_mem,
+                        sp,
+                        target_rel,
+                        relative_to_call,
+                        phi_depth + 1,
+                    )?;
+                    match agreed {
+                        None => agreed = Some(v),
+                        Some(prev) if prev == v => {}
+                        Some(_) => return None,
+                    }
+                }
+                return agreed;
             }
             _ => return None,
         }
@@ -720,7 +793,7 @@ pub(in crate::decompile) fn materialize_ternary_pushes(function: &mut Function) 
         else {
             continue;
         };
-        if inputs.len() < 2 || inputs.len() > 8 {
+        if inputs.len() < 2 || inputs.len() > 32 {
             continue;
         }
         for (slot_idx, &is_open) in open.iter().enumerate() {
@@ -1045,6 +1118,7 @@ fn tail_convention(function: &Function, import: u32) -> Result<I386Call, String>
             reads: None,
             edx_alone: false,
             extra_regs: 0,
+            kept_regs: 0,
         }),
         Some(words) => Err(format!("it takes {words} words")),
         None => Err("its declaration does not fix their number".to_owned()),
@@ -1204,6 +1278,7 @@ pub(in crate::decompile) fn import_tail_calls(function: &mut Function) -> u32 {
                 reads: None,
                 edx_alone: false,
                 extra_regs: 0,
+                kept_regs: 0,
             }),
         };
         let argument = |loc, value, written| Arg {
@@ -1259,6 +1334,7 @@ pub(in crate::decompile) fn import_tail_calls(function: &mut Function) -> u32 {
             reads: None,
             edx_alone: false,
             extra_regs: 0,
+            kept_regs: 0,
         }));
         let preserved = values
             .iter()
@@ -1320,21 +1396,40 @@ pub(in crate::decompile) fn import_tail_calls(function: &mut Function) -> u32 {
     converted
 }
 
-/// Whether `target` is a C++ virtual-method slot load (`*(vtable + off)` where
-/// `vtable = *obj`), as emitted by MSVC virtual tail-call forwarding thunks
-/// (`mov ecx, [ecx+off]; mov eax, [ecx]; mov edx, [eax+voff]; jmp edx`).
+/// Whether `target` is an indirect tail-call function-pointer load at `esp == 0`:
+/// - a C++ virtual-method slot (`*(vtable + off)` where `vtable = *obj`), or
+/// - a function-pointer table entry (`*(table_va + idx * 4)` or `*(ptr_va)`).
 fn is_vtable_tail_target(function: &Function, target: ValueId) -> bool {
     let Some(Op::Load { addr, .. }) = function.values.get(target as usize).map(|v| &v.op) else {
         return false;
     };
     let (base, disp) = split_base_offset(function, *addr);
-    if disp < 0 || disp % 4 != 0 || disp > 0x2000 {
-        return false;
+    if disp >= 0
+        && disp % 4 == 0
+        && disp <= 0x2000
+        && matches!(
+            function.values.get(base as usize).map(|v| &v.op),
+            Some(Op::Load { .. } | Op::LiveIn(_) | Op::Phi { .. } | Op::CallResult { .. })
+        )
+    {
+        return true;
     }
-    matches!(
-        function.values.get(base as usize).map(|v| &v.op),
-        Some(Op::Load { .. })
-    )
+    // Function-pointer table dispatch: `*(const_va + idx * 4)` or `*(const_va)`.
+    if disp >= 0x1_0000 && disp % 4 == 0 {
+        return match function.values.get(base as usize).map(|v| &v.op) {
+            Some(Op::Const(_)) => true,
+            Some(Op::Bin(crate::ir::BinaryOp::ShiftLeft, _, shift)) => matches!(
+                function.values.get(*shift as usize).map(|v| &v.op),
+                Some(Op::Const(c)) if c.get() == 2
+            ),
+            Some(Op::Bin(crate::ir::BinaryOp::Multiply, _, scale)) => matches!(
+                function.values.get(*scale as usize).map(|v| &v.op),
+                Some(Op::Const(c)) if c.get() == 4
+            ),
+            _ => false,
+        };
+    }
+    false
 }
 
 /// Whether `call` is a tail call of [`import_tail_calls`] whose import takes

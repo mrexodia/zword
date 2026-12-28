@@ -29,6 +29,7 @@ pub(super) fn i386() -> CallConvention {
         reads: None,
         edx_alone: false,
         extra_regs: 0,
+        kept_regs: 0,
     })
 }
 

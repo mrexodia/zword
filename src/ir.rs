@@ -2477,6 +2477,7 @@ impl CallConvention {
                         | "ecx"
                         | "edx"
                         | "mxcsr"
+                        | "x87_cw"
                         | "st0"
                         | "st1"
                         | "st2"
@@ -2487,7 +2488,12 @@ impl CallConvention {
                         | "st7"
                 ) || root.starts_with("xmm")
             }
-            Self::I386(_) => matches!(root, "esp" | "ebx" | "esi" | "edi" | "ebp" | "mxcsr"),
+            Self::I386(call) => {
+                matches!(
+                    root,
+                    "esp" | "ebx" | "esi" | "edi" | "ebp" | "mxcsr" | "x87_cw"
+                ) || call.keeps_register(root)
+            }
             // AAPCS32 6.1.1: r4-r8, r10, r11 and SP are callee-saved, and r9
             // too unless the platform reserves it (then no callee changes
             // it either); 6.1.2.1: d8-d15 (s16-s31) are callee-saved.

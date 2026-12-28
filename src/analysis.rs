@@ -8738,6 +8738,22 @@ fn proves_no_return(
             return None;
         }
         let graph = proof_graph(image, target, Reach::default(), isa, &BTreeMap::new()).ok()?;
+        let pe32_current = isa == InstructionSet::X86_32
+            && image.info.format == "pe"
+            && pe_import_calls::pe32_ends::active();
+        if pe32_current && is_static_cxx_throw_exception(image, &graph, isa) {
+            return Some(NoReturnProof {
+                instructions: graph.instruction_count,
+                call_free: false,
+                grounded: true,
+                landing_pads: false,
+            });
+        }
+        let first_has_no_return = graph
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .all(|r| r.flow != "return");
         let strengths = noreturn_calls_with_strength(image, &graph, isa, depth);
         examine_no_return(
             image,
@@ -8749,11 +8765,97 @@ fn proves_no_return(
             strengths,
             false,
             false,
-            |_| image.unwind_facts().without_handlers.contains(&target),
+            |g| {
+                image.unwind_facts().without_handlers.contains(&target)
+                    || (pe32_current && first_has_no_return && pe32_handler_free(image, g))
+            },
         )
     })();
     image.record_noreturn_proof(target, key, proof);
     proof
+}
+
+/// Whether a PE32 i386 function has no SEH frame installation (`fs:[0]`).
+/// On 32-bit Windows, every function-scoped SEH handler must be linked into
+/// the thread's `fs:[0]` chain either inline or via an SEH prologue helper
+/// (`__SEH_prolog4`, `__EH_prolog3`, etc.) called in the entry block.
+fn pe32_handler_free(image: &Image, graph: &FunctionGraph) -> bool {
+    for block in &graph.blocks {
+        for record in &block.instructions {
+            let Some(insn) = crate::x86_32_abi::decode(record) else {
+                return false;
+            };
+            if insn.segment_prefix() == iced_x86::Register::FS {
+                return false;
+            }
+            if block.start == graph.entry && record.flow == "call" {
+                let callee = insn.near_branch_target();
+                if let Ok(head) = image.read_mapped_bytes(callee, 24)
+                    && head.bytes.contains(&0x64)
+                {
+                    // Callee touches `fs:` in its prologue (e.g. `__SEH_prolog4` / `__EH_prolog3`).
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Whether a PE32 i386 function is a statically-linked MSVC `_CxxThrowException`
+/// helper: it invokes `KERNEL32.dll!RaiseException` with the non-continuable
+/// MSVC C++ exception record (`dwExceptionCode = 0xE06D7363`,
+/// `dwExceptionFlags = 1` (`EXCEPTION_NONCONTINUABLE`)). By Windows contract,
+/// `RaiseException` with `EXCEPTION_NONCONTINUABLE` never returns.
+fn is_static_cxx_throw_exception(
+    image: &Image,
+    graph: &FunctionGraph,
+    isa: InstructionSet,
+) -> bool {
+    const CXX_THROW_TEMPLATE: [u8; 8] = [0x63, 0x73, 0x6d, 0xe0, 0x01, 0x00, 0x00, 0x00];
+    if graph.instruction_count == 0 || graph.instruction_count > 96 {
+        return false;
+    }
+    let Some(imports) = crate::x86_32_abi::pe32_imports(image) else {
+        return false;
+    };
+    let mut calls_raise = false;
+    let mut has_noncontinuable_cxx_record = false;
+    for block in &graph.blocks {
+        for (index, record) in block.instructions.iter().enumerate() {
+            let Some(insn) = crate::x86_32_abi::decode(record) else {
+                continue;
+            };
+            if insn.segment_prefix() == iced_x86::Register::FS {
+                return false;
+            }
+            if record.flow == "indirect_call"
+                && let Some(slot) = pe_import_calls::find_slot(isa, block, index)
+                && let Some(target) = imports.get(&slot.slot_address)
+                && target.library.text.eq_ignore_ascii_case("kernel32.dll")
+                && target
+                    .name
+                    .as_ref()
+                    .is_some_and(|n| n.text == "RaiseException")
+            {
+                calls_raise = true;
+            }
+            if !has_noncontinuable_cxx_record {
+                for op in 0..insn.op_count() {
+                    if insn.op_kind(op) == iced_x86::OpKind::Immediate32 {
+                        let imm = u64::from(insn.immediate32());
+                        if imm >= 0x1_0000
+                            && let Ok(bytes) = image.read_mapped_bytes(imm, 8)
+                            && bytes.bytes.as_slice() == CXX_THROW_TEMPLATE
+                        {
+                            has_noncontinuable_cxx_record = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    calls_raise && has_noncontinuable_cxx_record
 }
 
 #[cfg(test)]

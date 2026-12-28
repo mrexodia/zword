@@ -287,6 +287,9 @@ struct Step {
     call: bool,
     /// What the callee of a call or of a jump out of the function leaves.
     callee: Option<Leaves>,
+    /// Number of x87 stack entries consumed by this direct callee (e.g.
+    /// `_ftol2`/`_ftol2_sse` = 1, `__CIfmod`/`__CIpow` = 2).
+    consumes_st0: u8,
 }
 
 /// One way out of the function.
@@ -322,14 +325,26 @@ impl Results {
         graph: &FunctionGraph,
         callee: &mut dyn FnMut(&InstructionRecord, &Instruction) -> Option<Leaves>,
     ) -> Self {
-        Body::new(graph, callee).map_or_else(Self::default, |mut body| Self::read(&mut body))
+        Body::new(graph, &mut |r, i| (callee(r, i), 0))
+            .map_or_else(Self::default, |mut body| Self::read(&mut body))
     }
 
     /// [`Self::of`] for a callee, with the XMM registers in which the function
     /// takes a value ([`Body::taken`]).
+    #[cfg(test)]
     pub(crate) fn of_callee(
         graph: &FunctionGraph,
         callee: &mut dyn FnMut(&InstructionRecord, &Instruction) -> Option<Leaves>,
+    ) -> (Self, u8) {
+        Self::of_callee_with_st0(graph, &mut |r, i| (callee(r, i), 0))
+    }
+
+    /// [`Self::of_callee`] where `callee` also reports `consumes_st0` for
+    /// direct callees (e.g. `_ftol2_sse` = 1, `__CIfmod` = 2) before `graph`
+    /// has its own summary warning string written.
+    pub(crate) fn of_callee_with_st0(
+        graph: &FunctionGraph,
+        callee: &mut dyn FnMut(&InstructionRecord, &Instruction) -> (Option<Leaves>, u8),
     ) -> (Self, u8) {
         let Some(mut body) = Body::new(graph, callee) else {
             return Default::default();
@@ -362,13 +377,18 @@ impl Results {
 impl Body {
     fn new(
         graph: &FunctionGraph,
-        callee: &mut dyn FnMut(&InstructionRecord, &Instruction) -> Option<Leaves>,
+        callee: &mut dyn FnMut(&InstructionRecord, &Instruction) -> (Option<Leaves>, u8),
     ) -> Option<Self> {
         let index: HashMap<u64, usize> = graph
             .blocks
             .iter()
             .enumerate()
             .map(|(position, block)| (block.start, position))
+            .collect();
+        let st0_consumers: HashMap<u64, u8> = crate::x86_32_abi::callee_summaries(graph)
+            .into_iter()
+            .filter(|(_, summary)| summary.consumes_st0 > 0)
+            .map(|(target, summary)| (target, summary.consumes_st0))
             .collect();
         let entry = *index.get(&graph.entry)?;
         let mut body = Self {
@@ -409,14 +429,28 @@ impl Body {
                         jump,
                     });
                 }
+                let (callee_leaves, cb_consumes) = instruction
+                    .as_ref()
+                    .filter(|_| call || jump)
+                    .map(|instruction| callee(record, instruction))
+                    .unwrap_or((None, 0));
+                let consumes_st0 = if cb_consumes > 0 {
+                    cb_consumes
+                } else if call {
+                    instruction
+                        .as_ref()
+                        .filter(|i| i.op0_kind() == OpKind::NearBranch32)
+                        .and_then(|i| st0_consumers.get(&i.near_branch_target()).copied())
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
                 body.steps.push(Step {
                     address: record.address,
                     instruction,
                     call,
-                    callee: instruction
-                        .as_ref()
-                        .filter(|_| call || jump)
-                        .and_then(|instruction| callee(record, instruction)),
+                    callee: callee_leaves,
+                    consumes_st0,
                 });
             }
             body.starts.push(body.steps.len());
@@ -791,6 +825,17 @@ impl Body {
                         }
                     }
                     Definition::Call(step) => match of_callee(self.steps[step].callee) {
+                        Some(_)
+                            if register == Second::Edx
+                                && self.steps[step].call
+                                && self.eax_overwritten_before(step, exit) =>
+                        {
+                            // A 64-bit helper (e.g. `__aullshr`) returned EDX:EAX,
+                            // and the caller subsequently transformed/overwrote EAX
+                            // without touching EDX: EDX is dead leftover, not a
+                            // handed-on 64-bit return pair.
+                            otherwise = true;
+                        }
                         Some(sure) => calls.push((step, sure)),
                         None => unknown = true,
                     },
@@ -848,6 +893,59 @@ impl Body {
         }
     }
 
+    /// Whether every path from `call_step + 1` to `exit` writes EAX without
+    /// writing EDX (so EDX left by a 64-bit helper call is dead leftover rather
+    /// than the high half of a returned 64-bit pair).
+    fn eax_overwritten_before(&mut self, call_step: usize, exit: Exit) -> bool {
+        let Some(start_block) = self
+            .starts
+            .windows(2)
+            .position(|w| call_step >= w[0] && call_step < w[1])
+        else {
+            return false;
+        };
+        let writes_eax_only = |factory: &mut InstructionInfoFactory, step: &Step| -> Option<bool> {
+            let insn = step.instruction?;
+            if step.call {
+                return None;
+            }
+            let info = factory.info(&insn);
+            let mut writes_eax = false;
+            let mut touches_edx = false;
+            for reg in info.used_registers() {
+                let full = reg.register().full_register32();
+                if full == Register::EDX {
+                    touches_edx = true;
+                }
+                if full == Register::EAX
+                    && matches!(
+                        reg.access(),
+                        OpAccess::Write
+                            | OpAccess::CondWrite
+                            | OpAccess::ReadWrite
+                            | OpAccess::ReadCondWrite
+                    )
+                {
+                    writes_eax = true;
+                }
+            }
+            if touches_edx { None } else { Some(writes_eax) }
+        };
+        // Fast path: exit in the same block as the call.
+        if start_block == exit.block && call_step < exit.step {
+            let mut wrote = false;
+            for at in (call_step + 1)..exit.step {
+                match writes_eax_only(&mut self.factory, &self.steps[at]) {
+                    Some(true) => wrote = true,
+                    Some(false) => {}
+                    None => return false,
+                }
+            }
+            return wrote;
+        }
+        false
+    }
+
     /// Reads the height of the x87 stack at the exits, from its height at
     /// entry.
     fn st0(&mut self, results: &mut Results) {
@@ -886,6 +984,13 @@ impl Body {
                     top = None;
                 }
                 let exit = self.exits.iter().find(|exit| exit.step == at);
+                if step.consumes_st0 > 0 {
+                    height -= i32::from(step.consumes_st0);
+                    if height < 0 {
+                        return;
+                    }
+                    top = None;
+                }
                 if step.callee == Some(Leaves::St0) {
                     height += 1;
                     top = Some(at);
