@@ -337,6 +337,17 @@ impl Takes {
 
     /// A call the lifter has modeled, by the convention it gave the call.
     pub(super) fn modeled(call: &I386Call, import: Option<&ImportEvidence>) -> Self {
+        let step = match call.kind {
+            I386Kind::StackProbe => CallStep::Unknown,
+            _ => CallStep::Pops(call.callee_pops.into()),
+        };
+        if call.extra_regs != 0 {
+            return Self {
+                registers: 0,
+                words: 0,
+                step,
+            };
+        }
         Self {
             registers: match (import, call.kind) {
                 (Some(import), _) => import.registers,
@@ -346,10 +357,7 @@ impl Takes {
                 (None, I386Kind::Cdecl | I386Kind::Stdcall | I386Kind::StackProbe) => 0,
             },
             words: call.words_read(import),
-            step: match call.kind {
-                I386Kind::StackProbe => CallStep::Unknown,
-                _ => CallStep::Pops(call.callee_pops.into()),
-            },
+            step,
         }
     }
 

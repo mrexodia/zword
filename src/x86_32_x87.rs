@@ -353,43 +353,68 @@ fn x87_stack_shape(instruction: &Instruction) -> Option<(u8, i8)> {
     })
 }
 
-/// Look ahead from `after_call` within the same block (and single-successor
-/// chains without other predecessors) to see whether the first x87 instruction
-/// consumes an existing `st(0)` (meaning the call produced a float in `st(0)`).
-fn call_result_used_as_st0(
+/// Simulate forward x87 stack depth from `after_call` along single-successor
+/// chains starting at `cur` vs `cur + 1`. If starting at `cur` underflows an
+/// x87 instruction (e.g. `call get_float; fld [ebp-8]; fcomip st, st(1)`) while
+/// starting at `cur + 1` stays valid, the call necessarily returned in `st(0)`.
+fn call_produces_st0(
     graph: &FunctionGraph,
     decoded: &[Vec<Option<Instruction>>],
     starts: &HashMap<u64, usize>,
     block_idx: usize,
     after_call: usize,
+    cur: u8,
 ) -> bool {
+    if cur >= 8 {
+        return false;
+    }
     let mut b_idx = block_idx;
     let mut start_i = after_call;
     let mut steps = 0usize;
+    let mut d0 = i16::from(cur);
+    let mut d1 = i16::from(cur + 1);
+    let mut d0_underflowed = false;
+    let mut seen_x87 = 0usize;
     loop {
         steps += 1;
-        if steps > 8 {
-            return false;
+        if steps > 12 {
+            return d0_underflowed;
         }
         let block = &graph.blocks[b_idx];
         for insn in decoded[b_idx][start_i..].iter().flatten() {
             if matches!(
                 insn.flow_control(),
-                FlowControl::Call | FlowControl::IndirectCall
+                FlowControl::Call | FlowControl::IndirectCall | FlowControl::Return
             ) {
-                return false;
+                return d0_underflowed;
             }
             if is_x87_mnemonic(insn.mnemonic()) {
-                if let Some((min, delta)) = x87_stack_shape(insn) {
-                    // Control-word / status-word / wait / nop don't touch st(0).
-                    if min == 0 && delta == 0 {
-                        continue;
-                    }
-                    // If the first real x87 instruction requires `st(0)` to
-                    // already exist (`min >= 1`), the call produced `st(0)`!
-                    return min >= 1;
+                let Some((min, delta)) = x87_stack_shape(insn) else {
+                    return d0_underflowed;
+                };
+                if min == 0 && delta == 0 {
+                    continue;
                 }
-                return false;
+                seen_x87 += 1;
+                if seen_x87 > 32 {
+                    return d0_underflowed;
+                }
+                if d1 < i16::from(min) || !(0..=8).contains(&(d1 + i16::from(delta))) {
+                    return false;
+                }
+                d1 += i16::from(delta);
+                if !d0_underflowed {
+                    if d0 < i16::from(min) || !(0..=8).contains(&(d0 + i16::from(delta))) {
+                        d0_underflowed = true;
+                    } else {
+                        d0 += i16::from(delta);
+                    }
+                }
+                // Once `d0` underflowed and `d1` stayed valid through the
+                // consuming instruction, we have proven the call produced st(0).
+                if d0_underflowed && d1 == 0 {
+                    return true;
+                }
             }
         }
         if block.successors.len() == 1
@@ -399,7 +424,7 @@ fn call_result_used_as_st0(
             b_idx = next;
             start_i = 0;
         } else {
-            return false;
+            return d0_underflowed;
         }
     }
 }
@@ -936,9 +961,7 @@ pub(crate) fn lift_function(graph: &FunctionGraph, blocks: &mut [IrBlock]) -> (u
                 let direct_target =
                     (insn.op0_kind() == OpKind::NearBranch32).then(|| insn.near_branch_target());
                 let known_st0 = direct_target.is_some_and(|t| st0_callees.contains(&t));
-                if known_st0
-                    || (cur == 0 && call_result_used_as_st0(graph, &decoded, &starts, b_idx, i + 1))
-                {
+                if known_st0 || call_produces_st0(graph, &decoded, &starts, b_idx, i + 1, cur) {
                     cur = (cur + 1).min(8);
                 } else if cur >= 1 && direct_target.is_some_and(|t| ftol_callees.contains(&t)) {
                     // `_ftol` / `_ftol2` / `_ftol2_sse` consumes `st(0)`.
@@ -1010,9 +1033,7 @@ pub(crate) fn lift_function(graph: &FunctionGraph, blocks: &mut [IrBlock]) -> (u
                 let direct_target =
                     (insn.op0_kind() == OpKind::NearBranch32).then(|| insn.near_branch_target());
                 let known_st0 = direct_target.is_some_and(|t| st0_callees.contains(&t));
-                if known_st0
-                    || (cur == 0 && call_result_used_as_st0(graph, &decoded, &starts, b_idx, i + 1))
-                {
+                if known_st0 || call_produces_st0(graph, &decoded, &starts, b_idx, i + 1, cur) {
                     cur = (cur + 1).min(8);
                 } else if cur >= 1 && direct_target.is_some_and(|t| ftol_callees.contains(&t)) {
                     // `_ftol` / `_ftol2` / `_ftol2_sse` consumes `st(0)`.
@@ -1102,6 +1123,78 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    #[test]
+    fn x87_call_produces_st0_across_following_fld_and_fcomip() {
+        // call 0x402000; fld dword ptr [ebp-4]; fcomip st, st(1); fstp st(0); ret
+        let code: &[u8] = &[
+            0xe8, 0xfb, 0x0f, 0x00, 0x00, // call 0x402000
+            0xd9, 0x45, 0xfc, // fld dword ptr [ebp-4]
+            0xdf, 0xf1, // fcomip st, st(1)
+            0xdd, 0xd8, // fstp st(0)
+            0xc3, // ret
+        ];
+        let mut decoder = Decoder::with_ip(32, code, 0x401000, DecoderOptions::NONE);
+        let mut records = Vec::new();
+        while decoder.can_decode() {
+            let pos = decoder.position();
+            let insn = decoder.decode();
+            records.push(InstructionRecord {
+                address: insn.ip(),
+                size: insn.len() as u32,
+                bytes: crate::analysis::RecordBytes::new(&code[pos..pos + insn.len()]),
+                text: String::new(),
+                flow: crate::analysis::Flow::default(),
+                successors: crate::analysis::Successors::new(),
+                thumb_it: None,
+                jump_table: None,
+                go_call: None,
+                pe_import: None,
+                xbe_kernel_import: None,
+            });
+        }
+        let instruction_count = records.len();
+        let graph = FunctionGraph {
+            schema_version: 1,
+            stage: "reachable_disassembly".to_owned(),
+            format: "pe".to_owned(),
+            architecture: "i386".to_owned(),
+            arm_mode: None,
+            entry: 0x401000,
+            limits: crate::analysis::Limits {
+                max_instructions: 512,
+                max_blocks: 64,
+            },
+            status: crate::analysis::AnalysisStatus::Complete,
+            boundary_confidence: crate::analysis::BoundaryConfidence::Verified,
+            instruction_count,
+            blocks: vec![crate::analysis::Block {
+                start: 0x401000,
+                instructions: records,
+                successors: Default::default(),
+            }],
+            exception_cleanup: None,
+            call_targets: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let mut blocks = vec![crate::ir::IrBlock {
+            start: 0x401000,
+            instructions: graph.blocks[0]
+                .instructions
+                .iter()
+                .map(|r| crate::ir::lift_i386_record(r, crate::ir::I386_ABI_IR_SCHEMA_VERSION))
+                .collect(),
+            successors: Vec::new(),
+        }];
+        let (_, from_opaque) = lift_function(&graph, &mut blocks);
+        assert_eq!(
+            from_opaque, 3,
+            "fld, fcomip, and fstp should all lift exact"
+        );
+        assert_eq!(blocks[0].instructions[1].status, LiftStatus::Exact);
+        assert_eq!(blocks[0].instructions[2].status, LiftStatus::Exact);
+        assert_eq!(blocks[0].instructions[3].status, LiftStatus::Exact);
     }
 
     #[test]

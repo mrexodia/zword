@@ -162,6 +162,56 @@ pub(super) fn lift(instruction: &Instruction) -> Option<Vec<Effect>> {
             };
             write_whole(register, lane_shift(register, lane_bits, op, count))
         }
+        Psllq | Psrlq
+            if instruction.op_count() == 2
+                && matches!(instruction.op1_kind(), OpKind::Register | OpKind::Memory) =>
+        {
+            let register = xmm_register(instruction, 0)?;
+            let count = match instruction.op1_kind() {
+                OpKind::Register => read(Location::Register {
+                    slice: xmm_slice(xmm_register(instruction, 1)?, 0, 64),
+                }),
+                OpKind::Memory => read(memory(instruction, 64)?),
+                _ => return None,
+            };
+            let op = if instruction.mnemonic() == Psllq {
+                BinaryOp::ShiftLeft
+            } else {
+                BinaryOp::ShiftRight
+            };
+            let lo = binary(
+                op,
+                read(Location::Register {
+                    slice: xmm_slice(register, 0, 64),
+                }),
+                count.clone(),
+                64,
+            );
+            let hi = binary(
+                op,
+                read(Location::Register {
+                    slice: xmm_slice(register, 64, 64),
+                }),
+                count,
+                64,
+            );
+            let lo_wide = Value::Extend {
+                value: Box::new(lo),
+                bits: XMM_BITS,
+                signed: false,
+            };
+            let hi_wide = binary(
+                BinaryOp::ShiftLeft,
+                Value::Extend {
+                    value: Box::new(hi),
+                    bits: XMM_BITS,
+                    signed: false,
+                },
+                constant(64),
+                XMM_BITS,
+            );
+            write_whole(register, binary(BinaryOp::Or, lo_wide, hi_wide, XMM_BITS))
+        }
         Pandn | Andnps | Andnpd => {
             let destination = xmm_register(instruction, 0)?;
             let source = xmm_source(instruction, 1)?;

@@ -1132,6 +1132,21 @@ fn effect_access(
             access.reads.insert(Variable::Memory);
             access.writes = Writes::One(Variable::Memory);
         }
+        Effect::StoreBatch { stores } => {
+            if stores.is_empty() {
+                return Err(SsaIssue::SourceSchema);
+            }
+            for (address, _, value) in stores {
+                address_reads(address, &mut access.reads);
+                value_reads(
+                    std::slice::from_ref(value),
+                    &mut access.reads,
+                    remaining_nodes,
+                )?;
+            }
+            access.reads.insert(Variable::Memory);
+            access.writes = Writes::One(Variable::Memory);
+        }
         Effect::DiscardLoad { address, .. } => {
             address_reads(address, &mut access.reads);
             access.reads.insert(Variable::Memory);
@@ -1509,7 +1524,9 @@ fn effect_access(
                     convention
                         .input_registers()
                         .iter()
-                        .map(|root| register(root)),
+                        .copied()
+                        .chain(convention.extra_input_registers())
+                        .map(register),
                 );
             }
             if *convention == CallConvention::GoInternalArm64 && link_address.is_some() {
@@ -1768,6 +1785,14 @@ fn x86_core_access(
             }
             X86SystemOp::Rdtsc => {
                 access.writes = writes_from(["rax", "rdx"].map(register).to_vec());
+            }
+            X86SystemOp::Cpuid32 => {
+                access.reads.insert(register("eax"));
+                access.reads.insert(register("ecx"));
+                access.writes = writes_from(["eax", "ebx", "ecx", "edx"].map(register).to_vec());
+            }
+            X86SystemOp::Rdtsc32 => {
+                access.writes = writes_from(["eax", "edx"].map(register).to_vec());
             }
             X86SystemOp::Syscall => {
                 // The system call number and every register or stack slot

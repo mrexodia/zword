@@ -1509,6 +1509,13 @@ impl Machine {
                     self.stage_store(staged, index, at, 32, value)?;
                 }
             }
+            Effect::StoreBatch { stores } => {
+                for (address, bits, value) in stores {
+                    let at = self.address(address)?;
+                    let val = self.value(value)?;
+                    self.stage_store(staged, index, at, *bits, val)?;
+                }
+            }
             Effect::DiscardLoad { address, .. } => {
                 self.address(address)?;
             }
@@ -1797,8 +1804,7 @@ impl Machine {
                     && crate::ir::mips_o32_delay_call(instruction);
                 let scalar_result = super::ssa_build::integer_return_register(*convention);
                 let carried_result = scalar_result.iter().filter(|root| {
-                    *convention != CallConvention::MipsO32
-                        && !convention.input_registers().contains(root)
+                    *convention != CallConvention::MipsO32 && !convention.has_input_register(root)
                 });
                 // The Microsoft x64 convention passes floating-point
                 // arguments in XMM0 to XMM3 (semantic row 73 shows them).
@@ -1807,12 +1813,14 @@ impl Machine {
                 } else {
                     &[]
                 };
+                let extra_inputs: Vec<&'static str> = convention.extra_input_registers().collect();
                 let args = if *convention == CallConvention::MipsO32 && !after_slot {
                     Vec::new()
                 } else {
                     convention
                         .input_registers()
                         .iter()
+                        .chain(extra_inputs.iter())
                         .chain(carried_result)
                         .chain(float_arguments)
                         .map(|root| {
@@ -1920,6 +1928,17 @@ impl Machine {
                         &["rax", "rbx", "rcx", "rdx"]
                     } else {
                         &["rax", "rdx"]
+                    };
+                    for root in roots {
+                        staged.mark(Key::Register((*root).to_owned()), index);
+                        staged.registers.push(((*root).to_owned(), None));
+                    }
+                }
+                X86SystemOp::Cpuid32 | X86SystemOp::Rdtsc32 => {
+                    let roots: &[&str] = if *op == X86SystemOp::Cpuid32 {
+                        &["eax", "ebx", "ecx", "edx"]
+                    } else {
+                        &["eax", "edx"]
                     };
                     for root in roots {
                         staged.mark(Key::Register((*root).to_owned()), index);

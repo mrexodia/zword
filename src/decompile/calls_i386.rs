@@ -76,7 +76,13 @@ pub(super) fn arguments(
         _ => Confidence::High,
     };
     let mut args = Vec::new();
-    for root in call.kind.argument_registers() {
+    for root in call
+        .kind
+        .argument_registers()
+        .iter()
+        .copied()
+        .chain(call.extra_register_names())
+    {
         let Some(var) = register(function, root) else {
             return (args, source);
         };
@@ -397,7 +403,11 @@ fn may_alias_outgoing_stack(function: &Function, addr: ValueId, sp: VarId) -> bo
             return true;
         };
         match &val.op {
-            Op::Const(_) | Op::Load { .. } | Op::Result { .. } | Op::Call { .. } => {}
+            Op::Const(_)
+            | Op::Load { .. }
+            | Op::Result { .. }
+            | Op::Call { .. }
+            | Op::CallResult { .. } => {}
             Op::LiveIn(var) => {
                 if *var == sp || function.var_is(*var, "ebp") || function.var_is(*var, "esp") {
                     return true;
@@ -676,6 +686,7 @@ fn tail_convention(function: &Function, import: u32) -> Result<I386Call, String>
             basis: evidence.basis,
             reads: None,
             edx_alone: false,
+            extra_regs: 0,
         }),
         Some(words) => Err(format!("it takes {words} words")),
         None => Err("its declaration does not fix their number".to_owned()),
@@ -875,6 +886,7 @@ pub(in crate::decompile) fn import_tail_calls(function: &mut Function) -> u32 {
             basis: I386Basis::ImportPrototype,
             reads: None,
             edx_alone: false,
+            extra_regs: 0,
         }));
         let preserved = values
             .iter()

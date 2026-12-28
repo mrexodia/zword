@@ -1297,6 +1297,7 @@ impl Prototype {
         self.params().try_fold(0u32, |total, param| {
             let bytes = match param.ty.param_kind(DataModel::Ilp32) {
                 ParamKind::Integer { bytes } | ParamKind::Float { bytes } => u32::from(bytes),
+                ParamKind::Aggregate(_) => ilp32_known_aggregate_bytes(param.ty.resolved())?,
                 _ => return None,
             };
             total.checked_add(bytes.div_ceil(4) * 4)
@@ -1335,6 +1336,25 @@ impl Prototype {
 // ---------------------------------------------------------------------------
 // Lookup
 // ---------------------------------------------------------------------------
+
+/// Known ILP32 by-value sizes for standard Win32/POSIX structs and unions
+/// that appear by value in `__stdcall` / `__cdecl` APIs (e.g. `SetFilePointerEx`
+/// taking `LARGE_INTEGER`, `inet_ntoa` taking `struct in_addr`).
+fn ilp32_known_aggregate_bytes(ty: TypeRef) -> Option<u32> {
+    let name = match ty.kind() {
+        TypeKind::Struct(name) | TypeKind::Union(name) => name,
+        _ => return None,
+    };
+    Some(match name {
+        "in_addr" | "IN_ADDR" | "COORD" | "_COORD" => 4,
+        "LARGE_INTEGER" | "_LARGE_INTEGER" | "ULARGE_INTEGER" | "_ULARGE_INTEGER" | "POINT"
+        | "tagPOINT" | "SIZE" | "tagSIZE" | "FILETIME" | "_FILETIME" | "POINTL" | "_POINTL"
+        | "SIZEL" | "CURRENCY" | "CY" | "tagCY" => 8,
+        "RECT" | "tagRECT" | "GUID" | "_GUID" | "IID" | "CLSID" | "UUID" | "VARIANT"
+        | "tagVARIANT" | "DECIMAL" | "tagDEC" | "in6_addr" | "IN6_ADDR" => 16,
+        _ => return None,
+    })
+}
 
 /// How the library half of a query matched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

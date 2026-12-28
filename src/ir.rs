@@ -2186,6 +2186,19 @@ impl CallConvention {
         }
     }
 
+    pub(crate) fn extra_input_registers(self) -> impl Iterator<Item = &'static str> {
+        let mask = match self {
+            Self::I386(call) => call.extra_regs,
+            _ => 0,
+        };
+        crate::x86_32_abi::extra_register_names(mask)
+    }
+
+    pub(crate) fn has_input_register(self, root: &str) -> bool {
+        self.input_registers().contains(&root)
+            || self.extra_input_registers().any(|extra| extra == root)
+    }
+
     pub(crate) fn preserves_register(self, root: &str) -> bool {
         match self {
             Self::M68kGcc => matches!(
@@ -2815,6 +2828,10 @@ pub enum X86SystemOp {
     /// RDTSC loads the time-stamp counter into EDX:EAX, clearing the upper
     /// half of both roots. It changes no flags or memory.
     Rdtsc,
+    /// 32-bit x86 CPUID (`eax`/`ecx` inputs, `eax`/`ebx`/`ecx`/`edx` outputs).
+    Cpuid32,
+    /// 32-bit x86 RDTSC (`eax`/`edx` outputs).
+    Rdtsc32,
     /// HLT stops instruction execution until an interrupt. It is privileged
     /// and raises #GP outside ring 0.
     Halt,
@@ -3591,6 +3608,12 @@ pub enum Effect {
     StoreWords32 {
         address: EffectiveAddress,
         values: Vec<Value>,
+    },
+    /// Store one or more disjoint memory locations from pre-instruction values
+    /// (such as composed MSVC frame helpers `__SEH_prolog4` / `__EH_prolog3`).
+    /// Models a successful store sequence without implying inter-thread atomicity.
+    StoreBatch {
+        stores: Vec<(EffectiveAddress, u16, Value)>,
     },
     /// Evaluate a memory load whose result is architecturally discarded.
     DiscardLoad {
@@ -6580,6 +6603,9 @@ fn lift_sequential(instruction: &Instruction, schema_version: u32) -> (LiftStatu
         | Mnemonic::Psubq
         | Mnemonic::Pmullw
         | Mnemonic::Pmulld
+        | Mnemonic::Pcmpeqb
+        | Mnemonic::Pcmpeqw
+        | Mnemonic::Pcmpeqd
             if schema_version >= PACKED_INTEGER_IR_SCHEMA_VERSION =>
         {
             x86_simd::lift_integer_arithmetic(instruction)

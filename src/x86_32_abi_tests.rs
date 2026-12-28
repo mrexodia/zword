@@ -750,6 +750,7 @@ fn plain_cdecl_caller_cleanup_keeps_its_own_basis_and_complete_text() {
                 stack_words: Some(1),
                 reads: None,
                 edx_alone: false,
+                extra_regs: 0,
             }),
             ..
         }]
@@ -838,6 +839,7 @@ fn calls_are_modeled_from_callee_evidence_and_checked_against_the_returns() {
             basis: I386Basis::CalleeCode,
             reads: None,
             edx_alone: false,
+            extra_regs: 0,
         }
     );
     assert_eq!(*pop, stack_pop(8));
@@ -893,6 +895,7 @@ fn an_indirect_call_the_caller_cleans_up_after_is_cdecl() {
                     basis: I386Basis::CallerCleanup,
                     reads: None,
                     edx_alone: false,
+                    extra_regs: 0,
                 }),
                 ..
             }]
@@ -923,6 +926,48 @@ fn an_indirect_call_the_caller_cleans_up_after_is_cdecl() {
 }
 
 #[test]
+fn known_win32_by_value_aggregates_and_directx_imports_resolve() {
+    use crate::pe_metadata::{PeImportTable, PeImportTarget, PeString};
+    let make = |dll: &str, name: Option<&str>, ordinal: Option<u16>| PeImportTarget {
+        slot_address: 0x405000,
+        iat_file_offset: 0,
+        descriptor_file_offset: 0,
+        lookup_file_offset: 0,
+        library: PeString {
+            text: dll.to_owned(),
+            file_offset: 0,
+        },
+        name: name.map(|n| PeString {
+            text: n.to_owned(),
+            file_offset: 0,
+        }),
+        ordinal,
+        table: PeImportTable::Ordinary,
+    };
+    let sfp = import_evidence(&make("KERNEL32.dll", Some("SetFilePointerEx"), None)).unwrap();
+    assert_eq!(
+        (sfp.kind, sfp.pops, sfp.words),
+        (I386Kind::Stdcall, 20, Some(5))
+    );
+    let ntoa = import_evidence(&make("WS2_32.dll", None, Some(12))).unwrap();
+    assert_eq!(
+        (ntoa.kind, ntoa.pops, ntoa.words),
+        (I386Kind::Stdcall, 4, Some(1))
+    );
+    let xinp = import_evidence(&make("XINPUT1_3.dll", None, Some(2))).unwrap();
+    assert_eq!(
+        (xinp.kind, xinp.pops, xinp.words),
+        (I386Kind::Stdcall, 8, Some(2))
+    );
+    let d3dx =
+        import_evidence(&make("d3dx9_43.dll", Some("D3DXSaveSurfaceToFileW"), None)).unwrap();
+    assert_eq!(
+        (d3dx.kind, d3dx.pops, d3dx.words),
+        (I386Kind::Stdcall, 20, Some(5))
+    );
+}
+
+#[test]
 fn the_header_names_each_convention_with_its_basis() {
     let call = |kind, basis| {
         Some(CallConvention::I386(I386Call {
@@ -932,6 +977,7 @@ fn the_header_names_each_convention_with_its_basis() {
             basis,
             reads: None,
             edx_alone: false,
+            extra_regs: 0,
         }))
     };
     let text = header_conventions(

@@ -202,6 +202,33 @@ fn lift(
         Mnemonic::And => lift_binary(operands, BinaryOp::And, FlagRule::X86Logic, true),
         Mnemonic::Or => lift_binary(operands, BinaryOp::Or, FlagRule::X86Logic, true),
         Mnemonic::Xor => lift_binary(operands, BinaryOp::Xor, FlagRule::X86Logic, true),
+        Mnemonic::Rdtsc if outputs_025 => Some(vec![Effect::X86System {
+            op: super::X86SystemOp::Rdtsc32,
+        }]),
+        Mnemonic::Stmxcsr if outputs_025 => operands.location(0).map(|dst| {
+            vec![write(
+                dst,
+                read(Location::Register {
+                    slice: RegisterSlice {
+                        root: "mxcsr".into(),
+                        low_bit: 0,
+                        bits: 32,
+                    },
+                }),
+            )]
+        }),
+        Mnemonic::Ldmxcsr if outputs_025 => operands.value(0, 32).map(|val| {
+            vec![write(
+                Location::Register {
+                    slice: RegisterSlice {
+                        root: "mxcsr".into(),
+                        low_bit: 0,
+                        bits: 32,
+                    },
+                },
+                val,
+            )]
+        }),
         _ if schema_version >= I386_INTEGER_IR_SCHEMA_VERSION => {
             lift_integer(operands).or_else(|| {
                 outputs_025

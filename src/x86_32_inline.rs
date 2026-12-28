@@ -523,16 +523,23 @@ impl Composer<'_> {
             last.push((address, bits, value));
         }
         let mut effects = Vec::new();
+        let mut batch: Vec<(EffectiveAddress, u16, Value)> = Vec::with_capacity(last.len());
         for (address, bits, value) in last {
             let address = match &address {
                 Address::Stack(at) => stack_address(*at),
                 Address::Fixed(segment, at) => fixed_address(segment, *at),
             };
+            batch.push((address, bits, value));
+        }
+        if batch.len() == 1 {
+            let (address, bits, value) = batch.pop().unwrap();
             effects.push(Effect::Write {
                 destination: Location::Memory { address, bits },
                 value,
                 zero_extend_upper: false,
             });
+        } else if !batch.is_empty() {
+            effects.push(Effect::StoreBatch { stores: batch });
         }
         let esp = match self.registers.get("esp") {
             Some(Sym::Stack(offset)) => *offset,

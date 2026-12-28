@@ -814,6 +814,13 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                     at = at.wrapping_add(u64::from(register_bits / 8));
                 }
             }
+            Effect::StoreBatch { stores } => {
+                for (address, bits, value) in stores {
+                    let at = self.address(address)?;
+                    let val = self.value(value)?;
+                    self.store(at, *bits, val)?;
+                }
+            }
             Effect::DiscardLoad { address, bits } => {
                 let address = self.address(address)?;
                 self.load(address, *bits)?;
@@ -1183,7 +1190,10 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                     | X86SystemOp::UndefinedOpcode
                     | X86SystemOp::Halt
                     | X86SystemOp::FastFail => Stop::Trap(format!("{op:?}")),
-                    X86SystemOp::Cpuid | X86SystemOp::Rdtsc => Stop::Unmodeled(format!(
+                    X86SystemOp::Cpuid
+                    | X86SystemOp::Rdtsc
+                    | X86SystemOp::Cpuid32
+                    | X86SystemOp::Rdtsc32 => Stop::Unmodeled(format!(
                         "{op:?}: the processor's identity and clock do not exist in the emulator"
                     )),
                 });

@@ -2940,6 +2940,25 @@ impl<S: Sink> Lower<'_, S> {
                 }
                 Ok(())
             }
+            Effect::StoreBatch { stores } => {
+                if stores.is_empty() {
+                    return Err(Stop::Malformed);
+                }
+                let mut staged = Vec::with_capacity(stores.len());
+                for (address, bits, value) in stores {
+                    if *bits == 0 || *bits % 8 != 0 {
+                        return Err(Stop::Malformed);
+                    }
+                    let addr = self.address(address)?;
+                    let val = self.value(value, 0)?;
+                    let val = self.fit(val, *bits)?;
+                    staged.push((addr, val));
+                }
+                for (addr, val) in staged {
+                    self.store(addr, val)?;
+                }
+                Ok(())
+            }
             Effect::DiscardLoad { address, bits } => self.load(address, *bits).map(|_| ()),
             Effect::Flags {
                 op,
@@ -3620,6 +3639,17 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             reads.insert(Variable::Memory);
             writes.push(Variable::Memory);
         }
+        Effect::StoreBatch { stores } => {
+            if stores.is_empty() {
+                return Err(Stop::Malformed);
+            }
+            for (address, _, value) in stores {
+                address_reads(address, &mut reads);
+                value_reads([value], &mut reads)?;
+            }
+            reads.insert(Variable::Memory);
+            writes.push(Variable::Memory);
+        }
         Effect::X86Divide {
             divisor,
             bits,
@@ -4092,6 +4122,12 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
                 writes.extend(["rax", "rbx", "rcx", "rdx"].map(register));
             }
             X86SystemOp::Rdtsc => writes.extend(["rax", "rdx"].map(register)),
+            X86SystemOp::Cpuid32 => {
+                reads.insert(register("eax"));
+                reads.insert(register("ecx"));
+                writes.extend(["eax", "ebx", "ecx", "edx"].map(register));
+            }
+            X86SystemOp::Rdtsc32 => writes.extend(["eax", "edx"].map(register)),
             X86SystemOp::Syscall => {
                 reads.extend(["rax", "rdi", "rsi", "rdx", "r10", "r8", "r9", "rsp"].map(register));
                 reads.insert(Variable::Memory);
@@ -4790,7 +4826,12 @@ impl Sink for Recorder<'_> {
             // variable is known.
             self.go_call = true;
         } else {
-            for root in convention.input_registers() {
+            for root in convention
+                .input_registers()
+                .iter()
+                .copied()
+                .chain(convention.extra_input_registers())
+            {
                 let var = self.register(root)?;
                 if convention == CallConvention::MipsO32 {
                     self.read_after_slot(var)?;
@@ -4804,9 +4845,7 @@ impl Sink for Recorder<'_> {
                 let var = self.register(root)?;
                 // The value the return register holds at the call is
                 // recorded with the call, so it is live there.
-                if convention != CallConvention::MipsO32
-                    && !convention.input_registers().contains(&root)
-                {
+                if convention != CallConvention::MipsO32 && !convention.has_input_register(root) {
                     self.read(var)?;
                 }
             }
@@ -7467,7 +7506,7 @@ impl Sink for Builder<'_> {
         let carried = integer_return_register(convention).filter(|root| {
             self.options.call_results
                 && convention != CallConvention::MipsO32
-                && !convention.input_registers().contains(root)
+                && !convention.has_input_register(root)
         });
         // The XMM registers that hold a floating-point argument nothing
         // else shows, at a Microsoft x64 call (`FloatSites`).
@@ -7520,14 +7559,17 @@ impl Sink for Builder<'_> {
             .then(|| super::calls::called_through(target, || self.in_front(site)))
             .flatten();
         // At most one argument per register looked at.
+        let extra_inputs: Vec<&'static str> = convention.extra_input_registers().collect();
         let mut args = Vec::with_capacity(
             convention.input_registers().len()
+                + extra_inputs.len()
                 + usize::from(carried.is_some())
                 + float_arguments.count_ones() as usize,
         );
         for root in convention
             .input_registers()
             .iter()
+            .chain(extra_inputs.iter())
             .chain(carried.iter())
             .chain(float)
         {
