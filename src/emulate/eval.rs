@@ -11,9 +11,9 @@ use std::collections::HashMap;
 use crate::ir::{
     Aarch64Condition, Aarch64FloatFixedOp, Aarch64FloatOp, Aarch64PacOp, Aarch64RoundingMode,
     Aarch64SystemOp, BinaryOp, ControlTarget, Effect, EffectiveAddress, FlagRule, Location,
-    PackedBinaryOp, RegisterName, RegisterSlice, SelectCondition, Value, X86BitCountOp,
-    X86BitUpdate, X86Flag, X86FloatOp, X86Implicit, X86Repeat, X86StringOp, X86SystemOp,
-    register_root_bits,
+    MipsPredicate, PackedBinaryOp, PowerFloatOp, RegisterName, RegisterSlice, SelectCondition,
+    Value, X86BitCountOp, X86BitUpdate, X86Flag, X86FloatOp, X86Implicit, X86Repeat, X86StringOp,
+    X86SystemOp, X87FloatOp, X87OperandKind, register_root_bits,
 };
 
 use super::memory::{Access, Memory, MemoryError};
@@ -666,10 +666,30 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
         Ok(result & mask(bits))
     }
 
-    fn condition(&self, condition: &SelectCondition) -> Result<bool, Stop> {
+    fn condition(&mut self, condition: &SelectCondition) -> Result<bool, Stop> {
         match condition {
             SelectCondition::X86 { code } => x86_condition(&self.machine.flags, code),
             SelectCondition::Aarch64 { code } => aarch64_condition(&self.machine.nzcv, *code),
+            SelectCondition::Compare {
+                predicate,
+                operands,
+            } => {
+                let bits = Self::width(&operands[0])?;
+                let left = self.value(&operands[0])? & mask(bits);
+                let right = self.value(&operands[1])? & mask(bits);
+                let sleft = signed(left, bits);
+                let sright = signed(right, bits);
+                Ok(match predicate {
+                    MipsPredicate::Eq => left == right,
+                    MipsPredicate::Ne => left != right,
+                    MipsPredicate::Lt => sleft < sright,
+                    MipsPredicate::Le => sleft <= sright,
+                    MipsPredicate::Gt => sleft > sright,
+                    MipsPredicate::Ge => sleft >= sright,
+                    MipsPredicate::Ltu => left < right,
+                    MipsPredicate::Geu => left >= right,
+                })
+            }
             other => Err(Stop::Unmodeled(format!("condition {other:?}"))),
         }
     }
@@ -1346,6 +1366,41 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 *integer_bits,
                 *fractional_bits,
             )?,
+            Effect::X87Float {
+                op,
+                operands,
+                destination,
+                writes_flags,
+                rhs_kind,
+            } => self.x87_float(
+                *op,
+                operands,
+                destination.as_ref(),
+                *writes_flags,
+                *rhs_kind,
+            )?,
+            Effect::PowerFloat {
+                op,
+                single,
+                operands,
+                destination,
+                cr_field,
+                byte_swap_dest,
+            } => self.power_float(
+                *op,
+                *single,
+                operands,
+                destination.as_ref(),
+                *cr_field,
+                *byte_swap_dest,
+            )?,
+            Effect::PowerVector {
+                op,
+                operands,
+                destination,
+                writes_memory,
+                cr6,
+            } => self.power_vector(op, operands, destination.as_ref(), *writes_memory, *cr6)?,
             other => {
                 return Err(Stop::Unmodeled(format!(
                     "effect {} is not evaluated by the emulator",
@@ -2766,5 +2821,769 @@ fn effect_name(effect: &Effect) -> String {
         .to_owned()
 }
 
+impl Exec<'_, '_, '_> {
+    fn x87_float(
+        &mut self,
+        op: X87FloatOp,
+        operands: &[Value],
+        destination: Option<&Location>,
+        writes_flags: bool,
+        rhs_kind: X87OperandKind,
+    ) -> Result<(), Stop> {
+        self.notes.float = true;
+        let eval_raw = |this: &mut Self, idx: usize| -> Result<(u128, u16), Stop> {
+            let val = operands
+                .get(idx)
+                .ok_or_else(|| Stop::Unmodeled("missing x87 operand".to_owned()))?;
+            let bits = Self::width(val)?;
+            let raw = this.value(val)? & mask(bits);
+            Ok((raw, bits))
+        };
+        let eval_f64 = |this: &mut Self, idx: usize| -> Result<f64, Stop> {
+            let (raw, bits) = eval_raw(this, idx)?;
+            Ok(if bits < 64 {
+                match rhs_kind {
+                    X87OperandKind::F32 => f64::from(f32::from_bits(raw as u32)),
+                    X87OperandKind::SignedInt => signed(raw, bits) as f64,
+                    X87OperandKind::F64 => f64::from_bits(raw as u64),
+                }
+            } else {
+                f64::from_bits(raw as u64)
+            })
+        };
+        let dest_bits = |destination: Option<&Location>| -> u16 {
+            match destination {
+                Some(Location::Register { slice }) => u16::from(slice.bits),
+                Some(Location::Memory { bits, .. }) => *bits,
+                None => 64,
+            }
+        };
+        let result: Option<u128> = match op {
+            X87FloatOp::FromF32 => {
+                let (raw, _) = eval_raw(self, 0)?;
+                Some(u128::from(f64::from(f32::from_bits(raw as u32)).to_bits()))
+            }
+            X87FloatOp::ToF32 => {
+                let a = eval_f64(self, 0)?;
+                Some(u128::from((a as f32).to_bits()))
+            }
+            X87FloatOp::FromF80 => {
+                let (raw, _) = eval_raw(self, 0)?;
+                Some(u128::from(f80_to_f64(raw).to_bits()))
+            }
+            X87FloatOp::ToF80 => {
+                let a = eval_f64(self, 0)?;
+                Some(f64_to_f80(a))
+            }
+            X87FloatOp::FromSignedInt => {
+                let (raw, bits) = eval_raw(self, 0)?;
+                Some(u128::from((signed(raw, bits) as f64).to_bits()))
+            }
+            X87FloatOp::ToSignedInt | X87FloatOp::ToSignedIntTrunc => {
+                let a = eval_f64(self, 0)?;
+                let rounded = if op == X87FloatOp::ToSignedIntTrunc {
+                    a.trunc()
+                } else {
+                    a.round_ties_even()
+                };
+                let bits = dest_bits(destination);
+                let out = match bits {
+                    16 => {
+                        if rounded.is_nan()
+                            || rounded < f64::from(i16::MIN)
+                            || rounded > f64::from(i16::MAX)
+                        {
+                            0x8000u128
+                        } else {
+                            u128::from((rounded as i16) as u16)
+                        }
+                    }
+                    32 => {
+                        if rounded.is_nan()
+                            || rounded < f64::from(i32::MIN)
+                            || rounded > f64::from(i32::MAX)
+                        {
+                            0x8000_0000u128
+                        } else {
+                            u128::from((rounded as i32) as u32)
+                        }
+                    }
+                    64 => {
+                        if rounded.is_nan()
+                            || rounded < (i64::MIN as f64)
+                            || rounded >= 9_223_372_036_854_775_808.0
+                        {
+                            0x8000_0000_0000_0000u128
+                        } else {
+                            u128::from((rounded as i64) as u64)
+                        }
+                    }
+                    _ => return Err(Stop::Unmodeled(format!("x87 integer width {bits}"))),
+                };
+                Some(out)
+            }
+            X87FloatOp::Add => Some(u128::from(
+                (eval_f64(self, 0)? + eval_f64(self, 1)?).to_bits(),
+            )),
+            X87FloatOp::Subtract => Some(u128::from(
+                (eval_f64(self, 0)? - eval_f64(self, 1)?).to_bits(),
+            )),
+            X87FloatOp::Multiply => Some(u128::from(
+                (eval_f64(self, 0)? * eval_f64(self, 1)?).to_bits(),
+            )),
+            X87FloatOp::Divide => Some(u128::from(
+                (eval_f64(self, 0)? / eval_f64(self, 1)?).to_bits(),
+            )),
+            X87FloatOp::Abs => Some(u128::from(eval_f64(self, 0)?.abs().to_bits())),
+            X87FloatOp::Negate => Some(u128::from((-eval_f64(self, 0)?).to_bits())),
+            X87FloatOp::Sqrt => Some(u128::from(eval_f64(self, 0)?.sqrt().to_bits())),
+            X87FloatOp::RoundInt => {
+                Some(u128::from(eval_f64(self, 0)?.round_ties_even().to_bits()))
+            }
+            X87FloatOp::Scale => {
+                let a = eval_f64(self, 0)?;
+                let b = eval_f64(self, 1)?;
+                Some(u128::from((a * 2.0f64.powf(b.trunc())).to_bits()))
+            }
+            X87FloatOp::Sin => Some(u128::from(eval_f64(self, 0)?.sin().to_bits())),
+            X87FloatOp::Cos => Some(u128::from(eval_f64(self, 0)?.cos().to_bits())),
+            X87FloatOp::Tan => Some(u128::from(eval_f64(self, 0)?.tan().to_bits())),
+            X87FloatOp::Atan2 => {
+                let y = eval_f64(self, 0)?;
+                let x = eval_f64(self, 1)?;
+                Some(u128::from(y.atan2(x).to_bits()))
+            }
+            X87FloatOp::Log2Mul => {
+                let y = eval_f64(self, 0)?;
+                let x = eval_f64(self, 1)?;
+                Some(u128::from((y * x.log2()).to_bits()))
+            }
+            X87FloatOp::Log2Plus1Mul => {
+                let y = eval_f64(self, 0)?;
+                let x = eval_f64(self, 1)?;
+                Some(u128::from((y * (x + 1.0).log2()).to_bits()))
+            }
+            X87FloatOp::Exp2Minus1 => {
+                let x = eval_f64(self, 0)?;
+                Some(u128::from((x.exp2() - 1.0).to_bits()))
+            }
+            X87FloatOp::Rem => {
+                let a = eval_f64(self, 0)?;
+                let b = eval_f64(self, 1)?;
+                Some(u128::from((a % b).to_bits()))
+            }
+            X87FloatOp::RemNearest => {
+                let a = eval_f64(self, 0)?;
+                let b = eval_f64(self, 1)?;
+                let q = (a / b).round_ties_even();
+                Some(u128::from((a - q * b).to_bits()))
+            }
+            X87FloatOp::CompareFlags => {
+                let a = eval_f64(self, 0)?;
+                let b = eval_f64(self, 1)?;
+                let (cf, pf, zf) = if a.is_nan() || b.is_nan() {
+                    (true, true, true)
+                } else if a < b {
+                    (true, false, false)
+                } else if a == b {
+                    (false, false, true)
+                } else {
+                    (false, false, false)
+                };
+                if writes_flags {
+                    self.pending.push(Pending::Flags(X86Flags {
+                        cf: Some(cf),
+                        pf: Some(pf),
+                        af: Some(false),
+                        zf: Some(zf),
+                        sf: Some(false),
+                        of: Some(false),
+                        df: self.machine.flags.df,
+                    }));
+                }
+                None
+            }
+            X87FloatOp::CompareStatus => {
+                let a = eval_f64(self, 0)?;
+                let b = eval_f64(self, 1)?;
+                let (c3, c2, c0) = if a.is_nan() || b.is_nan() {
+                    (true, true, true)
+                } else if a < b {
+                    (false, false, true)
+                } else if a == b {
+                    (true, false, false)
+                } else {
+                    (false, false, false)
+                };
+                let mut sw = self.machine.register("x87_sw") & !0x4700u128;
+                if c0 {
+                    sw |= 1 << 8;
+                }
+                if c2 {
+                    sw |= 1 << 10;
+                }
+                if c3 {
+                    sw |= 1 << 14;
+                }
+                Some(sw)
+            }
+            X87FloatOp::ExamineStatus => {
+                let a = eval_f64(self, 0)?;
+                let neg = a.is_sign_negative();
+                let (c3, c2, c0) = match a.classify() {
+                    std::num::FpCategory::Nan => (false, false, true),
+                    std::num::FpCategory::Normal => (false, true, false),
+                    std::num::FpCategory::Infinite => (false, true, true),
+                    std::num::FpCategory::Zero => (true, false, false),
+                    std::num::FpCategory::Subnormal => (true, true, false),
+                };
+                let mut sw = self.machine.register("x87_sw") & !0x4700u128;
+                if c0 {
+                    sw |= 1 << 8;
+                }
+                if neg {
+                    sw |= 1 << 9;
+                }
+                if c2 {
+                    sw |= 1 << 10;
+                }
+                if c3 {
+                    sw |= 1 << 14;
+                }
+                Some(sw)
+            }
+        };
+        if let (Some(dest), Some(val)) = (destination, result) {
+            self.write_location(dest, val, false)?;
+        }
+        Ok(())
+    }
+
+    fn power_float(
+        &mut self,
+        op: PowerFloatOp,
+        single: bool,
+        operands: &[Value],
+        destination: Option<&Location>,
+        cr_field: Option<u8>,
+        byte_swap_dest: bool,
+    ) -> Result<(), Stop> {
+        self.notes.float = true;
+        if matches!(
+            op,
+            PowerFloatOp::Reciprocal
+                | PowerFloatOp::ReciprocalSqrt
+                | PowerFloatOp::MoveFromFpscr
+                | PowerFloatOp::MoveToFpscr
+        ) {
+            return Err(Stop::Unmodeled(format!(
+                "PowerPC float {op:?} is hardware-dependent"
+            )));
+        }
+        let raw_arg = |this: &mut Self, idx: usize| -> Result<u128, Stop> {
+            let val = operands
+                .get(idx)
+                .ok_or_else(|| Stop::Unmodeled("missing PowerPC float operand".to_owned()))?;
+            let bits = Self::width(val)?;
+            Ok(this.value(val)? & mask(bits))
+        };
+        let f64_arg = |this: &mut Self, idx: usize| -> Result<f64, Stop> {
+            Ok(f64::from_bits(raw_arg(this, idx)? as u64))
+        };
+        let finish_fp = |v: f64| -> u128 {
+            let out = if single { f64::from(v as f32) } else { v };
+            u128::from(out.to_bits())
+        };
+        let result: Option<u128> = match op {
+            PowerFloatOp::Add => Some(finish_fp(f64_arg(self, 0)? + f64_arg(self, 1)?)),
+            PowerFloatOp::Subtract => Some(finish_fp(f64_arg(self, 0)? - f64_arg(self, 1)?)),
+            PowerFloatOp::Multiply => Some(finish_fp(f64_arg(self, 0)? * f64_arg(self, 1)?)),
+            PowerFloatOp::Divide => Some(finish_fp(f64_arg(self, 0)? / f64_arg(self, 1)?)),
+            PowerFloatOp::MultiplyAdd => Some(finish_fp(
+                f64_arg(self, 0)?.mul_add(f64_arg(self, 1)?, f64_arg(self, 2)?),
+            )),
+            PowerFloatOp::MultiplySubtract => Some(finish_fp(
+                f64_arg(self, 0)?.mul_add(f64_arg(self, 1)?, -f64_arg(self, 2)?),
+            )),
+            PowerFloatOp::NegatedMultiplyAdd => Some(finish_fp(
+                -f64_arg(self, 0)?.mul_add(f64_arg(self, 1)?, f64_arg(self, 2)?),
+            )),
+            PowerFloatOp::NegatedMultiplySubtract => Some(finish_fp(
+                -f64_arg(self, 0)?.mul_add(f64_arg(self, 1)?, -f64_arg(self, 2)?),
+            )),
+            PowerFloatOp::SquareRoot => Some(finish_fp(f64_arg(self, 0)?.sqrt())),
+            PowerFloatOp::Select => {
+                let a = f64_arg(self, 0)?;
+                let c = f64_arg(self, 1)?;
+                let b = f64_arg(self, 2)?;
+                Some(u128::from((if a >= 0.0 { c } else { b }).to_bits()))
+            }
+            PowerFloatOp::RoundToSingle => {
+                let a = f64_arg(self, 0)?;
+                Some(u128::from(f64::from(a as f32).to_bits()))
+            }
+            PowerFloatOp::SingleToDouble => {
+                let raw = raw_arg(self, 0)? as u32;
+                Some(u128::from(f64::from(f32::from_bits(raw)).to_bits()))
+            }
+            PowerFloatOp::DoubleToSingle => {
+                let a = f64_arg(self, 0)?;
+                let mut bits = (a as f32).to_bits();
+                if byte_swap_dest {
+                    bits = bits.swap_bytes();
+                }
+                Some(u128::from(bits))
+            }
+            PowerFloatOp::FromSignedInt64 => {
+                let a = (raw_arg(self, 0)? as u64) as i64;
+                Some(finish_fp(a as f64))
+            }
+            PowerFloatOp::FromUnsignedInt64 => {
+                let a = raw_arg(self, 0)? as u64;
+                Some(finish_fp(a as f64))
+            }
+            PowerFloatOp::ToSignedInt32 => {
+                let a = f64_arg(self, 0)?.trunc();
+                let i = if a.is_nan() || a <= f64::from(i32::MIN) {
+                    i32::MIN
+                } else if a >= f64::from(i32::MAX) {
+                    i32::MAX
+                } else {
+                    a as i32
+                };
+                // Cell PPU [HW]: sign-extend 32-bit signed result into bits 0..31.
+                Some(u128::from(i64::from(i) as u64))
+            }
+            PowerFloatOp::ToUnsignedInt32 => {
+                let a = f64_arg(self, 0)?.trunc();
+                let u = if a.is_nan() || a <= 0.0 {
+                    0u32
+                } else if a >= f64::from(u32::MAX) {
+                    u32::MAX
+                } else {
+                    a as u32
+                };
+                Some(u128::from(u))
+            }
+            PowerFloatOp::ToSignedInt64 => {
+                let a = f64_arg(self, 0)?.trunc();
+                let i = if a.is_nan() || a <= (i64::MIN as f64) {
+                    i64::MIN
+                } else if a >= 9_223_372_036_854_775_808.0 {
+                    i64::MAX
+                } else {
+                    a as i64
+                };
+                Some(u128::from(i as u64))
+            }
+            PowerFloatOp::ToUnsignedInt64 => {
+                let a = f64_arg(self, 0)?.trunc();
+                let u = if a.is_nan() || a <= 0.0 {
+                    0u64
+                } else if a >= 18_446_744_073_709_551_616.0 {
+                    u64::MAX
+                } else {
+                    a as u64
+                };
+                Some(u128::from(u))
+            }
+            PowerFloatOp::CompareUnordered | PowerFloatOp::CompareOrdered => {
+                let a = f64_arg(self, 0)?;
+                let b = f64_arg(self, 1)?;
+                let (lt, gt, eq, un) = if a.is_nan() || b.is_nan() {
+                    (false, false, false, true)
+                } else if a < b {
+                    (true, false, false, false)
+                } else if a > b {
+                    (false, true, false, false)
+                } else {
+                    (false, false, true, false)
+                };
+                if let Some(field) = cr_field {
+                    let base = usize::from((field & 7) * 4);
+                    for (bit, flag) in [lt, gt, eq, un].into_iter().enumerate() {
+                        self.write_root(crate::power_ir::CR_BITS[base + bit], u128::from(flag));
+                    }
+                }
+                None
+            }
+            PowerFloatOp::Reciprocal
+            | PowerFloatOp::ReciprocalSqrt
+            | PowerFloatOp::MoveFromFpscr
+            | PowerFloatOp::MoveToFpscr => unreachable!("handled above"),
+        };
+        if let (Some(dest), Some(val)) = (destination, result) {
+            self.write_location(dest, val, false)?;
+        }
+        Ok(())
+    }
+
+    fn power_vector(
+        &mut self,
+        op: &str,
+        operands: &[Value],
+        destination: Option<&RegisterSlice>,
+        writes_memory: bool,
+        cr6: bool,
+    ) -> Result<(), Stop> {
+        let arg = |this: &mut Self, idx: usize| -> Result<u128, Stop> {
+            let val = operands
+                .get(idx)
+                .ok_or_else(|| Stop::Unmodeled(format!("missing VMX operand for {op}")))?;
+            let bits = Self::width(val)?;
+            Ok(this.value(val)? & mask(bits))
+        };
+        let get_f32 = |v: u128, lane: usize| -> f32 {
+            // Big-endian VMX lane 0 is MSB (bits 96..128), lane 3 is LSB (bits 0..32).
+            let shift = (3 - lane) * 32;
+            f32::from_bits(((v >> shift) & 0xffff_ffff) as u32)
+        };
+        let set_u32 = |out: &mut u128, lane: usize, word: u32| {
+            let shift = (3 - lane) * 32;
+            *out |= u128::from(word) << shift;
+        };
+        let get_byte = |v: u128, idx: usize| -> u8 { ((v >> ((15 - idx) * 8)) & 0xff) as u8 };
+        let set_byte = |out: &mut u128, idx: usize, byte: u8| {
+            *out |= u128::from(byte) << ((15 - idx) * 8);
+        };
+
+        if writes_memory {
+            let addr = arg(self, 0)? as u64;
+            match op {
+                "stvx" | "stvxl" => {
+                    let v = arg(self, 1)?;
+                    let aligned = addr & !15u64;
+                    self.store(aligned, 128, v.swap_bytes())?;
+                    return Ok(());
+                }
+                "stvebx" => {
+                    let v = arg(self, 1)?;
+                    let b = get_byte(v, (addr & 15) as usize);
+                    self.store(addr, 8, u128::from(b))?;
+                    return Ok(());
+                }
+                "stvehx" => {
+                    let v = arg(self, 1)?;
+                    let aligned = addr & !1u64;
+                    let idx = ((aligned & 15) / 2) as usize;
+                    let h = ((v >> ((7 - idx) * 16)) & 0xffff) as u16;
+                    self.store(aligned, 16, u128::from(h.swap_bytes()))?;
+                    return Ok(());
+                }
+                "stvewx" => {
+                    let v = arg(self, 1)?;
+                    let aligned = addr & !3u64;
+                    let idx = ((aligned & 15) / 4) as usize;
+                    let w = ((v >> ((3 - idx) * 32)) & 0xffff_ffff) as u32;
+                    self.store(aligned, 32, u128::from(w.swap_bytes()))?;
+                    return Ok(());
+                }
+                _ => {
+                    return Err(Stop::Unmodeled(format!(
+                        "PowerPC vector memory op {op} is not evaluated"
+                    )));
+                }
+            }
+        }
+
+        let out: u128 = match op {
+            "vnot" => !arg(self, 0)?,
+            "vnor" => !(arg(self, 0)? | arg(self, 1)?),
+            "vandc" => arg(self, 0)? & !arg(self, 1)?,
+            "vorc" => arg(self, 0)? | !arg(self, 1)?,
+            "vnand" => !(arg(self, 0)? & arg(self, 1)?),
+            "veqv" => !(arg(self, 0)? ^ arg(self, 1)?),
+            "vsel" => {
+                let a = arg(self, 0)?;
+                let b = arg(self, 1)?;
+                let c = arg(self, 2)?;
+                (a & !c) | (b & c)
+            }
+            "vaddfp" | "vsubfp" | "vmaxfp" | "vminfp" | "vcmpeqfp" | "vcmpgefp" | "vcmpgtfp" => {
+                self.notes.float = true;
+                let a = arg(self, 0)?;
+                let b = arg(self, 1)?;
+                let mut res = 0u128;
+                for lane in 0..4 {
+                    let x = get_f32(a, lane);
+                    let y = get_f32(b, lane);
+                    let word = match op {
+                        "vaddfp" => (x + y).to_bits(),
+                        "vsubfp" => (x - y).to_bits(),
+                        "vmaxfp" => {
+                            if x.is_nan() || y.is_nan() {
+                                f32::NAN.to_bits()
+                            } else if x >= y {
+                                x.to_bits()
+                            } else {
+                                y.to_bits()
+                            }
+                        }
+                        "vminfp" => {
+                            if x.is_nan() || y.is_nan() {
+                                f32::NAN.to_bits()
+                            } else if x <= y {
+                                x.to_bits()
+                            } else {
+                                y.to_bits()
+                            }
+                        }
+                        "vcmpeqfp" => {
+                            if x == y {
+                                u32::MAX
+                            } else {
+                                0
+                            }
+                        }
+                        "vcmpgefp" => {
+                            if x >= y {
+                                u32::MAX
+                            } else {
+                                0
+                            }
+                        }
+                        "vcmpgtfp" => {
+                            if x > y {
+                                u32::MAX
+                            } else {
+                                0
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+                    set_u32(&mut res, lane, word);
+                }
+                res
+            }
+            "vmaddfp" | "vnmsubfp" => {
+                self.notes.float = true;
+                let a = arg(self, 0)?;
+                let c = arg(self, 1)?;
+                let b = arg(self, 2)?;
+                let mut res = 0u128;
+                for lane in 0..4 {
+                    let x = get_f32(a, lane);
+                    let z = get_f32(c, lane);
+                    let y = get_f32(b, lane);
+                    let r = if op == "vmaddfp" {
+                        x.mul_add(z, y)
+                    } else {
+                        -(x.mul_add(z, -y))
+                    };
+                    set_u32(&mut res, lane, r.to_bits());
+                }
+                res
+            }
+            "vrfin" | "vrfiz" | "vrfip" | "vrfim" => {
+                self.notes.float = true;
+                let b = arg(self, 0)?;
+                let mut res = 0u128;
+                for lane in 0..4 {
+                    let x = get_f32(b, lane);
+                    let r = match op {
+                        "vrfin" => x.round_ties_even(),
+                        "vrfiz" => x.trunc(),
+                        "vrfip" => x.ceil(),
+                        "vrfim" => x.floor(),
+                        _ => unreachable!(),
+                    };
+                    set_u32(&mut res, lane, r.to_bits());
+                }
+                res
+            }
+            "vperm" => {
+                let a = arg(self, 0)?;
+                let b = arg(self, 1)?;
+                let c = arg(self, 2)?;
+                let mut res = 0u128;
+                for i in 0..16 {
+                    let sel = (get_byte(c, i) & 31) as usize;
+                    let byte = if sel < 16 {
+                        get_byte(a, sel)
+                    } else {
+                        get_byte(b, sel - 16)
+                    };
+                    set_byte(&mut res, i, byte);
+                }
+                res
+            }
+            "vspltw" => {
+                let b = arg(self, 0)?;
+                let uimm = (arg(self, 1)? & 3) as usize;
+                let word = ((b >> ((3 - uimm) * 32)) & 0xffff_ffff) as u32;
+                let mut res = 0u128;
+                for lane in 0..4 {
+                    set_u32(&mut res, lane, word);
+                }
+                res
+            }
+            "vspltisb" | "vspltish" | "vspltisw" => {
+                let simm = signed(arg(self, 0)? & 31, 5);
+                let mut res = 0u128;
+                match op {
+                    "vspltisb" => {
+                        let byte = simm as i8 as u8;
+                        for i in 0..16 {
+                            set_byte(&mut res, i, byte);
+                        }
+                    }
+                    "vspltish" => {
+                        let half = simm as i16 as u16;
+                        for i in 0..8 {
+                            res |= u128::from(half) << ((7 - i) * 16);
+                        }
+                    }
+                    _ => {
+                        let word = simm as i32 as u32;
+                        for i in 0..4 {
+                            set_u32(&mut res, i, word);
+                        }
+                    }
+                }
+                res
+            }
+            "vsldoi" => {
+                let a = arg(self, 0)?;
+                let b = arg(self, 1)?;
+                let shb = (arg(self, 2)? & 15) as usize;
+                let mut res = 0u128;
+                for i in 0..16 {
+                    let src = i + shb;
+                    let byte = if src < 16 {
+                        get_byte(a, src)
+                    } else {
+                        get_byte(b, src - 16)
+                    };
+                    set_byte(&mut res, i, byte);
+                }
+                res
+            }
+            "vmrghw" | "vmrglw" => {
+                let a = arg(self, 0)?;
+                let b = arg(self, 1)?;
+                let base = if op == "vmrghw" { 0 } else { 2 };
+                let mut res = 0u128;
+                let w = |v: u128, lane: usize| ((v >> ((3 - lane) * 32)) & 0xffff_ffff) as u32;
+                set_u32(&mut res, 0, w(a, base));
+                set_u32(&mut res, 1, w(b, base));
+                set_u32(&mut res, 2, w(a, base + 1));
+                set_u32(&mut res, 3, w(b, base + 1));
+                res
+            }
+            "lvx" | "lvxl" => arg(self, 0)?.swap_bytes(),
+            "lvebx" => {
+                let byte = (arg(self, 0)? & 0xff) as u8;
+                let mut res = 0u128;
+                for i in 0..16 {
+                    set_byte(&mut res, i, byte);
+                }
+                res
+            }
+            "lvehx" => {
+                let half = (arg(self, 0)? & 0xffff) as u16;
+                let mut res = 0u128;
+                for i in 0..8 {
+                    res |= u128::from(half) << ((7 - i) * 16);
+                }
+                res
+            }
+            "lvewx" => {
+                let word = (arg(self, 0)? & 0xffff_ffff) as u32;
+                let mut res = 0u128;
+                for i in 0..4 {
+                    set_u32(&mut res, i, word);
+                }
+                res
+            }
+            "lvsl" | "lvsr" => {
+                let sh = (arg(self, 0)? & 15) as u8;
+                let mut res = 0u128;
+                for i in 0..16u8 {
+                    let byte = if op == "lvsl" {
+                        sh + i
+                    } else {
+                        16u8.wrapping_sub(sh).wrapping_add(i)
+                    };
+                    set_byte(&mut res, usize::from(i), byte);
+                }
+                res
+            }
+            _ => {
+                return Err(Stop::Unmodeled(format!(
+                    "PowerPC vector op {op} is not evaluated"
+                )));
+            }
+        };
+        if let Some(slice) = destination {
+            self.write_slice(slice, out);
+        }
+        if cr6 {
+            let all_ones = out == u128::MAX;
+            let all_zeros = out == 0;
+            self.write_root(crate::power_ir::CR_BITS[24], u128::from(all_ones));
+            self.write_root(crate::power_ir::CR_BITS[25], 0);
+            self.write_root(crate::power_ir::CR_BITS[26], u128::from(all_zeros));
+            self.write_root(crate::power_ir::CR_BITS[27], 0);
+        }
+        Ok(())
+    }
+}
+
+/// Convert an IEEE-754 80-bit extended float (x87 `tword`) to `f64`.
+fn f80_to_f64(bits: u128) -> f64 {
+    let sign = ((bits >> 79) & 1) != 0;
+    let exp = ((bits >> 64) & 0x7fff) as i32;
+    let sig = (bits & 0xffff_ffff_ffff_ffff) as u64;
+    let s = if sign { -1.0f64 } else { 1.0f64 };
+    if exp == 0 {
+        if sig == 0 {
+            return if sign { -0.0 } else { 0.0 };
+        }
+        return s * (sig as f64) * 2.0f64.powi(-16382 - 63);
+    }
+    if exp == 0x7fff {
+        return if (sig & 0x7fff_ffff_ffff_ffff) == 0 {
+            if sign {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            }
+        } else {
+            f64::NAN
+        };
+    }
+    s * (sig as f64) * 2.0f64.powi((exp - 16383) - 63)
+}
+
+/// Convert an `f64` to IEEE-754 80-bit extended float (x87 `tword`).
+fn f64_to_f80(val: f64) -> u128 {
+    let b = val.to_bits();
+    let sign = u128::from(b >> 63) << 79;
+    let exp64 = ((b >> 52) & 0x7ff) as i32;
+    let frac64 = b & 0x000f_ffff_ffff_ffff;
+    if exp64 == 0 {
+        if frac64 == 0 {
+            return sign;
+        }
+        let lz = frac64.leading_zeros() as i32 - 11;
+        let exp80 = (16383 - 1022 - lz) as u128;
+        let sig80 = u128::from(frac64) << (11 + lz);
+        return sign | (exp80 << 64) | sig80;
+    }
+    if exp64 == 0x7ff {
+        let sig80 = if frac64 == 0 {
+            1u128 << 63
+        } else {
+            (1u128 << 63) | (u128::from(frac64) << 11)
+        };
+        return sign | (0x7fffu128 << 64) | sig80;
+    }
+    let exp80 = (exp64 - 1023 + 16383) as u128;
+    let sig80 = (1u128 << 63) | (u128::from(frac64) << 11);
+    sign | (exp80 << 64) | sig80
+}
+
+#[cfg(test)]
+mod float_tests;
 #[cfg(test)]
 mod width_tests;

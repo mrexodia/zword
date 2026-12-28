@@ -2297,12 +2297,11 @@ impl Lifter {
 
     /// 32-bit and 64-bit floating-point loads and stores (`lfs[u]`, `lfd[u]`,
     /// `stfs[u]`, `stfd[u]`). Single-precision loads widen IEEE-754 f32 to f64
-    /// in `ppc_fN`; single-precision stores narrow/store the 32-bit float word.
+    /// in `ppc_fN`; single-precision stores narrow IEEE-754 f64 to f32.
     fn float_memory(&self, word: u32, instruction: &Insn) -> Lifted {
         let (displacement, base) = mem(instruction)?;
         let t = usize::from(rt(word));
         let fpr = reg(FPRS[t], 0, 64);
-        let fpr_slice = slice(FPRS[t], 0, 64);
         let address = self.address(base, displacement);
         let mut effects = match instruction.mnemonic {
             "lfd" | "lfdu" => vec![write_loc(fpr, self.load(address, 64, false))],
@@ -2311,10 +2310,18 @@ impl Lifter {
                 op: PowerFloatOp::SingleToDouble,
                 single: true,
                 operands: vec![self.load(address, 32, false)],
-                destination: Some(fpr_slice),
+                destination: Some(fpr),
                 cr_field: None,
+                byte_swap_dest: false,
             }],
-            "stfs" | "stfsu" => vec![self.store(address, 32, read_loc(reg(FPRS[t], 0, 32)), false)],
+            "stfs" | "stfsu" => vec![Effect::PowerFloat {
+                op: PowerFloatOp::DoubleToSingle,
+                single: true,
+                operands: vec![read_loc(fpr)],
+                destination: Some(Location::Memory { address, bits: 32 }),
+                cr_field: None,
+                byte_swap_dest: !self.variant.little_endian(),
+            }],
             _ => return None,
         };
         if instruction.mnemonic.ends_with('u') {
@@ -2335,7 +2342,6 @@ impl Lifter {
         let b = rb(word);
         let c = ((word >> 6) & 31) as u8;
         let f = |r: u8| read_loc(reg(FPRS[usize::from(r)], 0, 64));
-        let dst = slice(FPRS[usize::from(t)], 0, 64);
         let dst_loc = reg(FPRS[usize::from(t)], 0, 64);
         let rc = instruction.rc;
 
@@ -2366,6 +2372,14 @@ impl Lifter {
         }
 
         let cr1 = rc.then_some(1u8);
+        let reg_float = |op: PowerFloatOp, single: bool, operands: Vec<Value>| Effect::PowerFloat {
+            op,
+            single,
+            operands,
+            destination: Some(dst_loc.clone()),
+            cr_field: cr1,
+            byte_swap_dest: false,
+        };
         match m {
             "fcmpu" | "fcmpo" => {
                 let bf = ((word >> 23) & 7) as u8;
@@ -2380,127 +2394,90 @@ impl Lifter {
                     operands: vec![f(a), f(b)],
                     destination: None,
                     cr_field: Some(bf),
+                    byte_swap_dest: false,
                 }])
             }
-            "fadd" | "fadds" => exact(vec![Effect::PowerFloat {
-                op: PowerFloatOp::Add,
+            "fadd" | "fadds" => exact(vec![reg_float(PowerFloatOp::Add, single, vec![f(a), f(b)])]),
+            "fsub" | "fsubs" => exact(vec![reg_float(
+                PowerFloatOp::Subtract,
                 single,
-                operands: vec![f(a), f(b)],
-                destination: Some(dst),
-                cr_field: cr1,
-            }]),
-            "fsub" | "fsubs" => exact(vec![Effect::PowerFloat {
-                op: PowerFloatOp::Subtract,
+                vec![f(a), f(b)],
+            )]),
+            "fmul" | "fmuls" => exact(vec![reg_float(
+                PowerFloatOp::Multiply,
                 single,
-                operands: vec![f(a), f(b)],
-                destination: Some(dst),
-                cr_field: cr1,
-            }]),
-            "fmul" | "fmuls" => exact(vec![Effect::PowerFloat {
-                op: PowerFloatOp::Multiply,
+                vec![f(a), f(c)],
+            )]),
+            "fdiv" | "fdivs" => exact(vec![reg_float(
+                PowerFloatOp::Divide,
                 single,
-                operands: vec![f(a), f(c)],
-                destination: Some(dst),
-                cr_field: cr1,
-            }]),
-            "fdiv" | "fdivs" => exact(vec![Effect::PowerFloat {
-                op: PowerFloatOp::Divide,
+                vec![f(a), f(b)],
+            )]),
+            "fmadd" | "fmadds" => exact(vec![reg_float(
+                PowerFloatOp::MultiplyAdd,
                 single,
-                operands: vec![f(a), f(b)],
-                destination: Some(dst),
-                cr_field: cr1,
-            }]),
-            "fmadd" | "fmadds" => exact(vec![Effect::PowerFloat {
-                op: PowerFloatOp::MultiplyAdd,
+                vec![f(a), f(c), f(b)],
+            )]),
+            "fmsub" | "fmsubs" => exact(vec![reg_float(
+                PowerFloatOp::MultiplySubtract,
                 single,
-                operands: vec![f(a), f(c), f(b)],
-                destination: Some(dst),
-                cr_field: cr1,
-            }]),
-            "fmsub" | "fmsubs" => exact(vec![Effect::PowerFloat {
-                op: PowerFloatOp::MultiplySubtract,
+                vec![f(a), f(c), f(b)],
+            )]),
+            "fnmadd" | "fnmadds" => exact(vec![reg_float(
+                PowerFloatOp::NegatedMultiplyAdd,
                 single,
-                operands: vec![f(a), f(c), f(b)],
-                destination: Some(dst),
-                cr_field: cr1,
-            }]),
-            "fnmadd" | "fnmadds" => exact(vec![Effect::PowerFloat {
-                op: PowerFloatOp::NegatedMultiplyAdd,
+                vec![f(a), f(c), f(b)],
+            )]),
+            "fnmsub" | "fnmsubs" => exact(vec![reg_float(
+                PowerFloatOp::NegatedMultiplySubtract,
                 single,
-                operands: vec![f(a), f(c), f(b)],
-                destination: Some(dst),
-                cr_field: cr1,
-            }]),
-            "fnmsub" | "fnmsubs" => exact(vec![Effect::PowerFloat {
-                op: PowerFloatOp::NegatedMultiplySubtract,
+                vec![f(a), f(c), f(b)],
+            )]),
+            "fsqrt" | "fsqrts" => exact(vec![reg_float(
+                PowerFloatOp::SquareRoot,
                 single,
-                operands: vec![f(a), f(c), f(b)],
-                destination: Some(dst),
-                cr_field: cr1,
-            }]),
-            "fsqrt" | "fsqrts" => exact(vec![Effect::PowerFloat {
-                op: PowerFloatOp::SquareRoot,
+                vec![f(b)],
+            )]),
+            "fre" | "fres" => exact(vec![reg_float(
+                PowerFloatOp::Reciprocal,
                 single,
-                operands: vec![f(b)],
-                destination: Some(dst),
-                cr_field: cr1,
-            }]),
-            "fre" | "fres" => exact(vec![Effect::PowerFloat {
-                op: PowerFloatOp::Reciprocal,
+                vec![f(b)],
+            )]),
+            "frsqrte" | "frsqrtes" => exact(vec![reg_float(
+                PowerFloatOp::ReciprocalSqrt,
                 single,
-                operands: vec![f(b)],
-                destination: Some(dst),
-                cr_field: cr1,
-            }]),
-            "frsqrte" | "frsqrtes" => exact(vec![Effect::PowerFloat {
-                op: PowerFloatOp::ReciprocalSqrt,
+                vec![f(b)],
+            )]),
+            "fsel" => exact(vec![reg_float(
+                PowerFloatOp::Select,
+                false,
+                vec![f(a), f(c), f(b)],
+            )]),
+            "frsp" => exact(vec![reg_float(
+                PowerFloatOp::RoundToSingle,
+                true,
+                vec![f(b)],
+            )]),
+            "fcfid" | "fcfids" => exact(vec![reg_float(
+                PowerFloatOp::FromSignedInt64,
                 single,
-                operands: vec![f(b)],
-                destination: Some(dst),
-                cr_field: cr1,
-            }]),
-            "fsel" => exact(vec![Effect::PowerFloat {
-                op: PowerFloatOp::Select,
-                single: false,
-                operands: vec![f(a), f(c), f(b)],
-                destination: Some(dst),
-                cr_field: cr1,
-            }]),
-            "frsp" => exact(vec![Effect::PowerFloat {
-                op: PowerFloatOp::RoundToSingle,
-                single: true,
-                operands: vec![f(b)],
-                destination: Some(dst),
-                cr_field: cr1,
-            }]),
-            "fcfid" | "fcfids" => exact(vec![Effect::PowerFloat {
-                op: PowerFloatOp::FromSignedInt64,
+                vec![f(b)],
+            )]),
+            "fcfidu" | "fcfidus" => exact(vec![reg_float(
+                PowerFloatOp::FromUnsignedInt64,
                 single,
-                operands: vec![f(b)],
-                destination: Some(dst),
-                cr_field: cr1,
-            }]),
-            "fcfidu" | "fcfidus" => exact(vec![Effect::PowerFloat {
-                op: PowerFloatOp::FromUnsignedInt64,
-                single,
-                operands: vec![f(b)],
-                destination: Some(dst),
-                cr_field: cr1,
-            }]),
-            "fctid" | "fctidz" => exact(vec![Effect::PowerFloat {
-                op: PowerFloatOp::ToSignedInt64,
-                single: false,
-                operands: vec![f(b)],
-                destination: Some(dst),
-                cr_field: cr1,
-            }]),
-            "fctidu" | "fctiduz" => exact(vec![Effect::PowerFloat {
-                op: PowerFloatOp::ToUnsignedInt64,
-                single: false,
-                operands: vec![f(b)],
-                destination: Some(dst),
-                cr_field: cr1,
-            }]),
+                vec![f(b)],
+            )]),
+            "fctid" | "fctidz" => exact(vec![reg_float(
+                PowerFloatOp::ToSignedInt64,
+                false,
+                vec![f(b)],
+            )]),
+            "fctidu" | "fctiduz" => exact(vec![reg_float(
+                PowerFloatOp::ToUnsignedInt64,
+                false,
+                vec![f(b)],
+            )]),
             // DECR-1400A [HW]: Cell PPU sign-extends the 32-bit signed result
             // into bits 0..31 of the 64-bit FPR (`EXTS32((int32)FRB)`); generic
             // PowerPC leaves bits 0..31 undefined (`Partial`).
@@ -2512,35 +2489,26 @@ impl Lifter {
                 };
                 Some((
                     status,
-                    vec![Effect::PowerFloat {
-                        op: PowerFloatOp::ToSignedInt32,
-                        single: false,
-                        operands: vec![f(b)],
-                        destination: Some(dst),
-                        cr_field: cr1,
-                    }],
+                    vec![reg_float(PowerFloatOp::ToSignedInt32, false, vec![f(b)])],
                 ))
             }
-            "fctiwu" | "fctiwuz" => exact(vec![Effect::PowerFloat {
-                op: PowerFloatOp::ToUnsignedInt32,
-                single: false,
-                operands: vec![f(b)],
-                destination: Some(dst),
-                cr_field: cr1,
-            }]),
-            "mffs" | "mffsl" | "mffsce" => exact(vec![Effect::PowerFloat {
-                op: PowerFloatOp::MoveFromFpscr,
-                single: false,
-                operands: Vec::new(),
-                destination: Some(dst),
-                cr_field: cr1,
-            }]),
+            "fctiwu" | "fctiwuz" => exact(vec![reg_float(
+                PowerFloatOp::ToUnsignedInt32,
+                false,
+                vec![f(b)],
+            )]),
+            "mffs" | "mffsl" | "mffsce" => exact(vec![reg_float(
+                PowerFloatOp::MoveFromFpscr,
+                false,
+                Vec::new(),
+            )]),
             "mtfsf" | "mtfsfi" | "mtfsb0" | "mtfsb1" => exact(vec![Effect::PowerFloat {
                 op: PowerFloatOp::MoveToFpscr,
                 single: false,
                 operands: if m == "mtfsf" { vec![f(b)] } else { Vec::new() },
                 destination: None,
                 cr_field: cr1,
+                byte_swap_dest: false,
             }]),
             _ => None,
         }
@@ -3103,7 +3071,6 @@ impl Lifter {
             "lfdx" | "stfdx" | "lfdux" | "stfdux" | "lfsx" | "stfsx" | "lfsux" | "stfsux"
             | "stfiwx" => {
                 let fpr = reg(FPRS[usize::from(t)], 0, 64);
-                let fpr_slice = slice(FPRS[usize::from(t)], 0, 64);
                 let address = self.indexed(a, b);
                 let mut effects = match m {
                     "lfdx" | "lfdux" => vec![write_loc(fpr, self.load(address, 64, false))],
@@ -3112,10 +3079,19 @@ impl Lifter {
                         op: PowerFloatOp::SingleToDouble,
                         single: true,
                         operands: vec![self.load(address, 32, false)],
-                        destination: Some(fpr_slice),
+                        destination: Some(fpr),
                         cr_field: None,
+                        byte_swap_dest: false,
                     }],
-                    "stfsx" | "stfsux" | "stfiwx" => vec![self.store(
+                    "stfsx" | "stfsux" => vec![Effect::PowerFloat {
+                        op: PowerFloatOp::DoubleToSingle,
+                        single: true,
+                        operands: vec![read_loc(fpr)],
+                        destination: Some(Location::Memory { address, bits: 32 }),
+                        cr_field: None,
+                        byte_swap_dest: !self.variant.little_endian(),
+                    }],
+                    "stfiwx" => vec![self.store(
                         address,
                         32,
                         read_loc(reg(FPRS[usize::from(t)], 0, 32)),

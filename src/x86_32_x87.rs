@@ -306,13 +306,22 @@ fn x87_stack_shape(instruction: &Instruction) -> Option<(u8, i8)> {
         Fpatan | Fyl2x | Fyl2xp1 => (2, -1),
         Fptan | Fsincos => (1, 1),
         Fxch => {
-            let i = if op_count == 0 { 1 } else { reg_idx(0)? };
+            // iced_x86 decodes `fxch st(i)` as 2 operands (`ST0, STi`).
+            let i = if op_count >= 2 {
+                reg_idx(1)?
+            } else if op_count == 1 {
+                reg_idx(0)?
+            } else {
+                1
+            };
             (min_for(i).max(1), 0)
         }
         Ffree => (0, 0),
         Ffreep => (1, -1),
         Fincstp => (1, -1),
-        Fdecstp => (0, 1),
+        // `fdecstp` rotates TOP mod 8 exposing `st(7)`, which a linear stack-depth
+        // model cannot represent soundly — keep it unlifted (`Opaque`).
+        Fdecstp => return None,
         Fnop | Wait | Fnclex | Fnstcw | Fldcw | Fnstsw => (0, 0),
         Fcomi | Fucomi => {
             let b = if op_count >= 2 { reg_idx(1)? } else { 1 };
@@ -325,6 +334,8 @@ fn x87_stack_shape(instruction: &Instruction) -> Option<(u8, i8)> {
         Fcom | Fucom => {
             let min = if op_count == 0 {
                 2
+            } else if op_count >= 2 && instruction.op1_kind() == OpKind::Register {
+                min_for(reg_idx(1)?).max(1)
             } else if instruction.op0_kind() == OpKind::Register {
                 min_for(reg_idx(0)?).max(1)
             } else {
@@ -335,6 +346,8 @@ fn x87_stack_shape(instruction: &Instruction) -> Option<(u8, i8)> {
         Fcomp | Fucomp => {
             let min = if op_count == 0 {
                 2
+            } else if op_count >= 2 && instruction.op1_kind() == OpKind::Register {
+                min_for(reg_idx(1)?).max(1)
             } else if instruction.op0_kind() == OpKind::Register {
                 min_for(reg_idx(0)?).max(1)
             } else {
@@ -682,10 +695,11 @@ fn lift_one_x87(instruction: &Instruction, depth: u8) -> Option<(Vec<Effect>, u8
             }]
         }
         Fscale | Fprem | Fprem1 => {
-            let op = if m == Fscale {
-                X87FloatOp::Scale
-            } else {
-                X87FloatOp::Rem
+            let op = match m {
+                Fscale => X87FloatOp::Scale,
+                Fprem => X87FloatOp::Rem,
+                Fprem1 => X87FloatOp::RemNearest,
+                _ => unreachable!(),
             };
             let s0 = top(0)?;
             let s1 = top(1)?;
@@ -700,7 +714,9 @@ fn lift_one_x87(instruction: &Instruction, depth: u8) -> Option<(Vec<Effect>, u8
         Fpatan | Fyl2x | Fyl2xp1 => {
             let op = match m {
                 Fpatan => X87FloatOp::Atan2,
-                _ => X87FloatOp::Log2Mul,
+                Fyl2x => X87FloatOp::Log2Mul,
+                Fyl2xp1 => X87FloatOp::Log2Plus1Mul,
+                _ => unreachable!(),
             };
             let s0 = top(0)?;
             let s1 = top(1)?;
@@ -745,10 +761,13 @@ fn lift_one_x87(instruction: &Instruction, depth: u8) -> Option<(Vec<Effect>, u8
             ]
         }
         Fxch => {
-            let i = if op_count == 0 {
-                1
-            } else {
+            // iced_x86 decodes `fxch st(i)` as 2 operands (`ST0, STi`).
+            let i = if op_count >= 2 {
+                st_index(instruction.op1_register())?
+            } else if op_count == 1 {
                 st_index(instruction.op0_register())?
+            } else {
+                1
             };
             if i == 0 {
                 vec![Effect::Nop]
@@ -761,7 +780,7 @@ fn lift_one_x87(instruction: &Instruction, depth: u8) -> Option<(Vec<Effect>, u8
                 ]
             }
         }
-        Ffree | Ffreep | Fincstp | Fdecstp | Fnop | Wait | Fnclex => vec![Effect::Nop],
+        Ffree | Ffreep | Fincstp | Fnop | Wait | Fnclex => vec![Effect::Nop],
         Fnstcw => {
             let loc = mem_location(instruction, 16)?;
             vec![write(loc, read(word_reg("x87_cw")))]
@@ -811,6 +830,12 @@ fn lift_one_x87(instruction: &Instruction, depth: u8) -> Option<(Vec<Effect>, u8
                 (float_const(0.0), X87OperandKind::F64)
             } else if op_count == 0 {
                 (read(st_loc(top(1)?)), X87OperandKind::F64)
+            } else if op_count >= 2 && instruction.op1_kind() == OpKind::Register {
+                // iced_x86 decodes `fcom/fcomp/fucom/fucomp st(i)` as `(ST0, STi)`.
+                (
+                    read(st_loc(top(st_index(instruction.op1_register())?)?)),
+                    X87OperandKind::F64,
+                )
             } else if instruction.op0_kind() == OpKind::Register {
                 (
                     read(st_loc(top(st_index(instruction.op0_register())?)?)),
