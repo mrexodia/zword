@@ -3017,6 +3017,19 @@ impl<S: Sink> Lower<'_, S> {
                 operands,
                 destination.as_ref(),
             ),
+            Effect::X87Float {
+                op,
+                operands,
+                destination,
+                writes_flags,
+                rhs_kind,
+            } => self.x87_float(
+                *op,
+                *rhs_kind,
+                operands,
+                destination.as_ref(),
+                *writes_flags,
+            ),
             Effect::PowerFloat {
                 op,
                 single,
@@ -3034,6 +3047,44 @@ impl<S: Sink> Lower<'_, S> {
                 ..
             } if !*cr6 => self.power_vector(effect, operands, destination.as_ref(), *writes_memory),
             _ => self.intrinsic_effect(effect),
+        }
+    }
+
+    /// Lower an x87 FPU floating-point operation with every operand evaluated
+    /// as an SSA value in exact instruction order.
+    fn x87_float(
+        &mut self,
+        op: crate::ir::X87FloatOp,
+        rhs_kind: crate::ir::X87OperandKind,
+        operands: &[Value],
+        destination: Option<&Location>,
+        writes_flags: bool,
+    ) -> Result<(), Stop> {
+        let mut args = Vec::with_capacity(operands.len());
+        for operand in operands {
+            args.push(self.value(operand, 0)?);
+        }
+        if writes_flags {
+            let cmp = self.value_op(ValueOp::X87Float { op, rhs_kind }, &args, 32)?;
+            let var = self.sink.var(&Variable::Flags)?;
+            return self.sink.write(var, cmp);
+        }
+        match destination {
+            Some(Location::Register { slice }) => {
+                let result = self.value_op(
+                    ValueOp::X87Float { op, rhs_kind },
+                    &args,
+                    u16::from(slice.bits),
+                )?;
+                self.write_slice(slice, result, false)
+            }
+            Some(Location::Memory { address, bits }) => {
+                let result = self.value_op(ValueOp::X87Float { op, rhs_kind }, &args, *bits)?;
+                let result = self.fit(result, *bits)?;
+                let addr = self.address(address)?;
+                self.store(addr, result)
+            }
+            None => Ok(()),
         }
     }
 
@@ -3611,7 +3662,7 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             }
             value_reads([source], &mut reads)?;
             let root = register(&slice.root);
-            if !op.to_integer() && !op.is_packed() {
+            if op.reads_destination() {
                 reads.insert(root.clone());
             }
             reads.insert(register("mxcsr"));
@@ -3753,6 +3804,25 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
         // writes the root of its destination (keeping the other word of an
         // S register, so reading it too) or FPSCR.NZCV, then adds to the
         // cumulative flags. `TransferFlags` copies FPSCR.NZCV to APSR.
+        Effect::X87Float {
+            operands,
+            destination,
+            writes_flags,
+            ..
+        } => {
+            value_reads(operands, &mut reads)?;
+            match destination {
+                Some(Location::Register { slice }) => writes.push(register(&slice.root)),
+                Some(Location::Memory { address, .. }) => {
+                    address_reads(address, &mut reads);
+                    writes.push(Variable::Memory);
+                }
+                None => {}
+            }
+            if *writes_flags {
+                writes.push(Variable::Flags);
+            }
+        }
         Effect::PowerFloat {
             operands,
             destination,
@@ -5553,6 +5623,18 @@ impl<'a> Builder<'a> {
                     && let Some(var) = lookup("xmm0")
                 {
                     result.push((RetLoc::Vector(var), var));
+                }
+                // x87 ST(0) at an i386 return selected by `results_i386`.
+                if kind == ReturnKind::X86
+                    && self
+                        .instructions(block)
+                        .last()
+                        .is_some_and(|last| self.float_sites.returns.contains(&last.address))
+                    && let Some(var) = lookup("st0")
+                {
+                    if !result.iter().any(|(_, seen)| *seen == var) {
+                        result.push((RetLoc::Vector(var), var));
+                    }
                 }
                 // PowerPC64 / Cell PPU returns scalar floats and doubles in `ppc_f1`.
                 // Observe `RetLoc::Vector` only at returns `float_sites.returns`

@@ -290,5 +290,5 @@ fn a_restored_depth_does_not_count_the_words_of_a_plain_return() {
     assert_eq!(words_of(&read_before, &cleanup), (Some(1), complete));
     assert_eq!(words_of(&read_before, &later), (Some(1), complete));
     assert_eq!(words_of(&read_behind, &cleanup), (Some(1), complete));
-    assert_eq!(words_of(&read_behind, &later).0, None);
+    assert_eq!(words_of(&read_behind, &later), (Some(1), complete));
 }

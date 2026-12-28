@@ -34,7 +34,9 @@ pub(super) struct Left {
     /// The returns that show EDX, or name it.
     pub pair: Option<Plan>,
     /// The instructions that leave a floating-point result.
-    floating: BTreeSet<u64>,
+    pub(super) floating: BTreeSet<u64>,
+    /// Whether `st0` returns were observed and rendered from lifted x87 IR.
+    pub(super) rendered_st0: bool,
     /// What the text does not show, by instruction.
     pub reasons: Vec<(u64, String)>,
     /// Whether a reason, here or of a jump to an import
@@ -289,6 +291,9 @@ pub(super) fn plan(side: &GraphSideInfo) -> Option<Plan> {
 /// Makes a built function partial for the floating-point results its text
 /// does not show.
 pub(super) fn settle(function: &mut Function, left: &Left) {
+    if left.rendered_st0 {
+        return;
+    }
     for &address in &left.floating {
         let issue = Issue {
             kind: IssueKind::FloatReturnNotRendered,

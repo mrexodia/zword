@@ -561,6 +561,12 @@ pub enum ValueOp {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         exceptions: bool,
     },
+    /// An x87 FPU operation (`Effect::X87Float`) with operands evaluated in
+    /// exact instruction order.
+    X87Float {
+        op: crate::ir::X87FloatOp,
+        rhs_kind: crate::ir::X87OperandKind,
+    },
     /// A PowerPC scalar floating-point operation (`Effect::PowerFloat`) with
     /// its operands evaluated in exact instruction order.
     PowerFloat {

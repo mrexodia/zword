@@ -3230,6 +3230,11 @@ impl Printer<'_> {
                 }) = function.intrinsics.get(*name as usize)
                 {
                     self.power_float_value(line, id, *op, *single, args, min);
+                } else if let Some(IntrinsicDef::Value {
+                    op: super::hir::ValueOp::X87Float { op, rhs_kind },
+                }) = function.intrinsics.get(*name as usize)
+                {
+                    self.x87_float_value(line, id, *op, *rhs_kind, args, min);
                 } else {
                     let text = match function.intrinsics.get(*name as usize) {
                         Some(IntrinsicDef::Value {
@@ -3364,18 +3369,22 @@ impl Printer<'_> {
         let Op::Intrinsic { name, args } = &function.value(compare).op else {
             return false;
         };
-        let Some(IntrinsicDef::Value {
-            op:
-                super::hir::ValueOp::PowerFloat {
-                    op:
-                        crate::ir::PowerFloatOp::CompareUnordered
+        let is_float_cmp = matches!(
+            function.intrinsics.get(*name as usize),
+            Some(IntrinsicDef::Value {
+                op: super::hir::ValueOp::PowerFloat {
+                    op: crate::ir::PowerFloatOp::CompareUnordered
                         | crate::ir::PowerFloatOp::CompareOrdered,
                     ..
+                } | super::hir::ValueOp::X87Float {
+                    op: crate::ir::X87FloatOp::CompareFlags,
+                    ..
                 },
-        }) = function.intrinsics.get(*name as usize)
-        else {
+            })
+        );
+        if !is_float_cmp {
             return false;
-        };
+        }
         let [a, b] = args.as_ref() else {
             return false;
         };
@@ -3432,6 +3441,322 @@ impl Printer<'_> {
             line.text.push(')');
         }
         true
+    }
+
+    /// Render `ValueOp::X87Float` as native C floating-point expressions,
+    /// typed `*(float*)(addr)` loads, and float/double literals.
+    fn x87_float_value(
+        &mut self,
+        line: &mut Line,
+        id: ValueId,
+        op: crate::ir::X87FloatOp,
+        rhs_kind: crate::ir::X87OperandKind,
+        args: &[ValueId],
+        min: u8,
+    ) {
+        use crate::ir::{X87FloatOp, X87OperandKind};
+        let function = self.function;
+        let value = function.value(id);
+        let emit_rhs = |this: &mut Self, line: &mut Line, arg: ValueId, prec: u8| match rhs_kind {
+            X87OperandKind::F32 => {
+                if this.tree.var(arg).is_none()
+                    && let Op::Const(c) = function.value(arg).op
+                    && let Some(text) = Self::format_f32_const(c.get() as u32)
+                {
+                    this.token(line, &text, TokenKind::Literal, value.origin, value.basis);
+                    return;
+                }
+                if this.tree.var(arg).is_none()
+                    && function.value(arg).bits == 32
+                    && let Op::Load { addr, .. } = function.value(arg).op
+                {
+                    let parens = UNARY < prec;
+                    if parens {
+                        line.text.push('(');
+                    }
+                    this.token(
+                        line,
+                        "*(float*)",
+                        TokenKind::Operator,
+                        value.origin,
+                        value.basis,
+                    );
+                    this.operand(line, addr, UNARY);
+                    if parens {
+                        line.text.push(')');
+                    }
+                    return;
+                }
+                this.power_float_arg(line, arg, prec);
+            }
+            X87OperandKind::SignedInt => {
+                let parens = UNARY < prec;
+                if parens {
+                    line.text.push('(');
+                }
+                line.text.push_str("(double)(int)");
+                this.operand(line, arg, UNARY);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            X87OperandKind::F64 => this.power_float_arg(line, arg, prec),
+        };
+        let emit_bin =
+            |this: &mut Self, line: &mut Line, sym: &str, prec: u8, a: ValueId, b: ValueId| {
+                let parens = prec < min;
+                if parens {
+                    line.text.push('(');
+                }
+                if function.value(a).bits == 32 && rhs_kind == X87OperandKind::F32 {
+                    emit_rhs(this, line, a, prec);
+                } else {
+                    this.power_float_arg(line, a, prec);
+                }
+                line.text.push(' ');
+                this.token(line, sym, TokenKind::Operator, value.origin, value.basis);
+                line.text.push(' ');
+                if function.value(b).bits == 32 && rhs_kind != X87OperandKind::F64 {
+                    emit_rhs(this, line, b, prec + 1);
+                } else {
+                    this.power_float_arg(line, b, prec + 1);
+                }
+                if parens {
+                    line.text.push(')');
+                }
+            };
+        match (op, args) {
+            (X87FloatOp::FromF32, [arg]) => {
+                if self.tree.var(*arg).is_none()
+                    && let Op::Const(c) = function.value(*arg).op
+                    && let Some(text) = Self::format_f32_const(c.get() as u32)
+                {
+                    self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
+                    return;
+                }
+                if self.tree.var(*arg).is_none()
+                    && function.value(*arg).bits == 32
+                    && let Op::Load { addr, .. } = function.value(*arg).op
+                {
+                    let parens = UNARY < min;
+                    if parens {
+                        line.text.push('(');
+                    }
+                    self.token(
+                        line,
+                        "*(float*)",
+                        TokenKind::Operator,
+                        value.origin,
+                        value.basis,
+                    );
+                    self.operand(line, addr, UNARY);
+                    if parens {
+                        line.text.push(')');
+                    }
+                    return;
+                }
+                let parens = UNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                line.text.push_str("(float)");
+                self.operand(line, *arg, UNARY);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (X87FloatOp::ToF32, [arg]) => {
+                let parens = UNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                line.text.push_str("(float)");
+                self.power_float_arg(line, *arg, UNARY);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (X87FloatOp::FromSignedInt, [arg]) => {
+                let parens = UNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                let src_cast = match function.value(*arg).bits {
+                    16 => "(double)(int16_t)",
+                    64 => "(double)(int64_t)",
+                    _ => "(double)(int32_t)",
+                };
+                line.text.push_str(src_cast);
+                self.operand(line, *arg, UNARY);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (X87FloatOp::ToSignedInt | X87FloatOp::ToSignedIntTrunc, [arg]) => {
+                let parens = UNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                let dst_cast = match value.bits {
+                    16 => "(int16_t)",
+                    64 => "(int64_t)",
+                    _ => "(int32_t)",
+                };
+                line.text.push_str(dst_cast);
+                self.power_float_arg(line, *arg, UNARY);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (X87FloatOp::Add, [a, b]) => emit_bin(self, line, "+", ADD, *a, *b),
+            (X87FloatOp::Subtract, [a, b]) => emit_bin(self, line, "-", ADD, *a, *b),
+            (X87FloatOp::Multiply, [a, b]) => emit_bin(self, line, "*", MULTIPLY, *a, *b),
+            (X87FloatOp::Divide, [a, b]) => emit_bin(self, line, "/", MULTIPLY, *a, *b),
+            (X87FloatOp::Negate, [a]) => {
+                let parens = UNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                self.token(line, "-", TokenKind::Operator, value.origin, value.basis);
+                self.power_float_arg(line, *a, UNARY);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (X87FloatOp::Abs, [a]) => {
+                self.token(
+                    line,
+                    "fabs",
+                    TokenKind::Intrinsic,
+                    value.origin,
+                    value.basis,
+                );
+                line.text.push('(');
+                self.power_float_arg(line, *a, TOP);
+                line.text.push(')');
+            }
+            (X87FloatOp::Sqrt, [a]) => {
+                self.token(
+                    line,
+                    "sqrt",
+                    TokenKind::Intrinsic,
+                    value.origin,
+                    value.basis,
+                );
+                line.text.push('(');
+                self.power_float_arg(line, *a, TOP);
+                line.text.push(')');
+            }
+            (X87FloatOp::Sin, [a]) => {
+                self.token(line, "sin", TokenKind::Intrinsic, value.origin, value.basis);
+                line.text.push('(');
+                self.power_float_arg(line, *a, TOP);
+                line.text.push(')');
+            }
+            (X87FloatOp::Cos, [a]) => {
+                self.token(line, "cos", TokenKind::Intrinsic, value.origin, value.basis);
+                line.text.push('(');
+                self.power_float_arg(line, *a, TOP);
+                line.text.push(')');
+            }
+            (X87FloatOp::Tan, [a]) => {
+                self.token(line, "tan", TokenKind::Intrinsic, value.origin, value.basis);
+                line.text.push('(');
+                self.power_float_arg(line, *a, TOP);
+                line.text.push(')');
+            }
+            (X87FloatOp::RoundInt, [a]) => {
+                self.token(
+                    line,
+                    "rint",
+                    TokenKind::Intrinsic,
+                    value.origin,
+                    value.basis,
+                );
+                line.text.push('(');
+                self.power_float_arg(line, *a, TOP);
+                line.text.push(')');
+            }
+            (X87FloatOp::Atan2, [y, x]) => {
+                self.token(
+                    line,
+                    "atan2",
+                    TokenKind::Intrinsic,
+                    value.origin,
+                    value.basis,
+                );
+                line.text.push('(');
+                self.power_float_arg(line, *y, TOP);
+                line.text.push_str(", ");
+                self.power_float_arg(line, *x, TOP);
+                line.text.push(')');
+            }
+            (X87FloatOp::Scale, [x, n]) => {
+                self.token(
+                    line,
+                    "ldexp",
+                    TokenKind::Intrinsic,
+                    value.origin,
+                    value.basis,
+                );
+                line.text.push('(');
+                self.power_float_arg(line, *x, TOP);
+                line.text.push_str(", (int)");
+                self.power_float_arg(line, *n, UNARY);
+                line.text.push(')');
+            }
+            (X87FloatOp::Rem, [a, b]) => {
+                self.token(
+                    line,
+                    "fmod",
+                    TokenKind::Intrinsic,
+                    value.origin,
+                    value.basis,
+                );
+                line.text.push('(');
+                self.power_float_arg(line, *a, TOP);
+                line.text.push_str(", ");
+                self.power_float_arg(line, *b, TOP);
+                line.text.push(')');
+            }
+            (X87FloatOp::Log2Mul, [y, x]) => {
+                let parens = MULTIPLY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                self.power_float_arg(line, *y, MULTIPLY);
+                line.text.push_str(" * log2(");
+                self.power_float_arg(line, *x, TOP);
+                line.text.push(')');
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (X87FloatOp::Exp2Minus1, [x]) => {
+                let parens = ADD < min;
+                if parens {
+                    line.text.push('(');
+                }
+                line.text.push_str("exp2(");
+                self.power_float_arg(line, *x, TOP);
+                line.text.push_str(") - 1.0");
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            _ => {
+                let text = format!("__x87_{}", label(&op));
+                self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
+                line.text.push('(');
+                for (idx, &arg) in args.iter().enumerate() {
+                    if idx > 0 {
+                        line.text.push_str(", ");
+                    }
+                    self.power_float_arg(line, arg, TOP);
+                }
+                line.text.push(')');
+            }
+        }
     }
 
     /// Render `ValueOp::PowerFloat` as native C floating-point expressions and
@@ -5370,7 +5695,7 @@ impl Printer<'_> {
                     continue;
                 }
                 let name = function.var_name(var);
-                let shown = (name == register.root && !op.to_integer() && !op.is_packed())
+                let shown = (name == register.root && op.reads_destination())
                     || matches!(name.as_str(), "mxcsr" | "mxcsr_status");
                 if !shown {
                     continue;

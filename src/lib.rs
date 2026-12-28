@@ -278,6 +278,7 @@ pub mod wiiu_rpx;
 pub mod windows_path_trust;
 pub mod x86_32_abi;
 pub mod x86_32_results;
+pub(crate) mod x86_32_x87;
 pub mod xbe;
 pub mod xdvdfs;
 pub mod xnu_plist;

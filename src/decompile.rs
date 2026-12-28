@@ -1609,6 +1609,7 @@ fn render_instructions(
                 | Effect::Aarch64System { .. }
                 | Effect::Arm32System { .. }
                 | Effect::Arm32Float { .. }
+                | Effect::X87Float { .. }
                 | Effect::PowerFloat { .. }
                 | Effect::PowerVector { .. } => {
                     output.result.unknown(
