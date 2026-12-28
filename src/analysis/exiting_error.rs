@@ -231,6 +231,7 @@ fn register_constant(code: &[InstructionIr], register: &str, seen: &mut usize) -
                 | Effect::StorePair { .. }
                 | Effect::StoreMemoryLanes { .. }
                 | Effect::StoreWords32 { .. }
+                | Effect::StoreBatch { .. }
                 | Effect::DiscardLoad { .. }
                 | Effect::Flags { .. }
                 | Effect::Arm32GuardedFlags { .. }

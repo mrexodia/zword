@@ -134,6 +134,12 @@ impl<'a> Resolver<'a> {
                 let count = u16::try_from(values.len()).unwrap_or(0);
                 self.observe(address, binding, 32, Write, count, &mut accesses);
             }
+            Effect::StoreBatch { stores } => {
+                for (address, bits, value) in stores {
+                    self.observe_value(value, binding, &mut accesses);
+                    self.observe(address, binding, *bits, Write, 1, &mut accesses);
+                }
+            }
             Effect::DiscardLoad { address, bits } => {
                 self.observe(address, binding, *bits, Read, 1, &mut accesses);
             }

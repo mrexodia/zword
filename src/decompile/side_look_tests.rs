@@ -28,6 +28,7 @@ pub(super) fn i386() -> CallConvention {
         basis: crate::ir::I386Basis::OwnReturns,
         reads: None,
         edx_alone: false,
+        extra_regs: 0,
     })
 }
 

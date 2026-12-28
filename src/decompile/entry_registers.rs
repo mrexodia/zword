@@ -105,6 +105,7 @@ const I386: CallConvention = CallConvention::I386(I386Call {
     basis: I386Basis::OwnReturns,
     reads: None,
     edx_alone: false,
+    extra_regs: 0,
 });
 
 /// The convention that the answers for `convention` are kept under: the same

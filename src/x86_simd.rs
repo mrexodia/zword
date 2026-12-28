@@ -84,6 +84,9 @@ pub(super) fn lift_integer_arithmetic(
         Psubq_xmm_xmmm128 => (PackedBinaryOp::Subtract, 64),
         Pmullw_xmm_xmmm128 => (PackedBinaryOp::Multiply, 16),
         Pmulld_xmm_xmmm128 => (PackedBinaryOp::Multiply, 32),
+        Pcmpeqb_xmm_xmmm128 => (PackedBinaryOp::CompareEqual, 8),
+        Pcmpeqw_xmm_xmmm128 => (PackedBinaryOp::CompareEqual, 16),
+        Pcmpeqd_xmm_xmmm128 => (PackedBinaryOp::CompareEqual, 32),
         _ => return None,
     };
     let destination = operand(instruction, 0, XMM_BITS)?;

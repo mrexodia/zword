@@ -1041,6 +1041,22 @@ fn render_instructions(
                     rhs.push(')');
                     assignment(binding, rhs)
                 }
+                Effect::StoreBatch { stores } => {
+                    use std::fmt::Write as _;
+
+                    let memory = expression.read(&Variable::Memory);
+                    let mut rhs = format!("store_batch({memory}");
+                    for (address, bits, value) in stores {
+                        let _ = write!(
+                            rhs,
+                            ", {}:{bits}={}",
+                            expression.address(address),
+                            expression.value(value)
+                        );
+                    }
+                    rhs.push(')');
+                    assignment(binding, rhs)
+                }
                 Effect::DiscardLoad { address, bits } => {
                     let memory = expression.read(&Variable::Memory);
                     format!(
@@ -1587,6 +1603,17 @@ fn render_instructions(
                         )
                     }
                     X86SystemOp::Rdtsc => expression.x86_outputs(2, "x86_rdtsc()".to_owned()),
+                    X86SystemOp::Cpuid32 => {
+                        let leaf = expression.read(&Variable::Register { root: "eax".into() });
+                        let subleaf = expression.read(&Variable::Register { root: "ecx".into() });
+                        expression.x86_outputs(
+                            4,
+                            format!(
+                                "x86_cpuid(extract_bits({leaf}, 0, 32), extract_bits({subleaf}, 0, 32))"
+                            ),
+                        )
+                    }
+                    X86SystemOp::Rdtsc32 => expression.x86_outputs(2, "x86_rdtsc()".to_owned()),
                     // IR schema 33 only, which the legacy renderer never reads.
                     X86SystemOp::FastFail
                     | X86SystemOp::WindowsSystemCall

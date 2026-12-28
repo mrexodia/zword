@@ -262,7 +262,13 @@ fn an_opaque_instruction_changes_only_what_the_decoder_reports() {
             false,
             false,
         ),
-        ("rdtsc", &[0x0f, 0x31], &["eax", "edx"], false, false),
+        (
+            "rdtscp",
+            &[0x0f, 0x01, 0xf9],
+            &["eax", "ecx", "edx"],
+            false,
+            false,
+        ),
         (
             "lock cmpxchg8b [ebx+8]",
             &[0xf0, 0x0f, 0xc7, 0x4b, 0x08],
@@ -313,6 +319,23 @@ fn an_opaque_instruction_changes_only_what_the_decoder_reports() {
     // `sysenter` leaves the function: nothing is known after it.
     let (_, effects) = lift_bytes(&[0x0f, 0x34], true);
     assert!(matches!(effects.as_slice(), [Effect::Opaque { .. }]));
+}
+
+#[test]
+fn lifts_rdtsc_and_mxcsr_in_32_bit_mode() {
+    let (status, effects) = lift_bytes(&[0x0f, 0x31], true);
+    assert_eq!(status, LiftStatus::Exact);
+    assert_eq!(
+        effects,
+        vec![Effect::X86System {
+            op: crate::ir::X86SystemOp::Rdtsc32,
+        }]
+    );
+    // stmxcsr [ebp-4] / ldmxcsr [ebp-4]
+    let (st_status, _) = lift_bytes(&[0x0f, 0xae, 0x5d, 0xfc], true);
+    let (ld_status, _) = lift_bytes(&[0x0f, 0xae, 0x55, 0xfc], true);
+    assert_eq!(st_status, LiftStatus::Exact);
+    assert_eq!(ld_status, LiftStatus::Exact);
 }
 
 /// A function with such an instruction stays partial. Its text names the
