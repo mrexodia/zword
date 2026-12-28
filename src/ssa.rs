@@ -1590,8 +1590,13 @@ fn effect_access(
         } => {
             value_reads(operands, &mut access.reads, remaining_nodes)?;
             let mut writes = Vec::new();
-            if let Some(slice) = destination {
-                writes.push(register(&slice.root));
+            match destination {
+                Some(Location::Register { slice }) => writes.push(register(&slice.root)),
+                Some(Location::Memory { address, .. }) => {
+                    address_reads(address, &mut access.reads);
+                    writes.push(Variable::Memory);
+                }
+                None => {}
             }
             if let Some(field) = cr_field {
                 let base = usize::from((*field & 7) * 4);

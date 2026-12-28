@@ -3275,8 +3275,10 @@ pub enum X87FloatOp {
     Tan,
     Atan2,
     Log2Mul,
+    Log2Plus1Mul,
     Exp2Minus1,
     Rem,
+    RemNearest,
     CompareFlags,
     CompareStatus,
     ExamineStatus,
@@ -3822,9 +3824,13 @@ pub enum Effect {
         single: bool,
         operands: Vec<Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        destination: Option<RegisterSlice>,
+        destination: Option<Location>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cr_field: Option<u8>,
+        /// Byte-swap the stored value when `destination` is memory on a
+        /// big-endian target (little-endian IR memory convention).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        byte_swap_dest: bool,
     },
     /// A PowerPC / Cell PPU VMX (AltiVec) or cache-line vector operation.
     PowerVector {
