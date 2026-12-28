@@ -899,13 +899,26 @@ fn an_indirect_call_the_caller_cleans_up_after_is_cdecl() {
         ),
         "{effects:?}"
     );
-    // Without the cleanup nothing says who removes the argument.
+    // Without caller cleanup, `push 1; call eax; ret` balances at `ret` only
+    // when the callee removes the 4 pushed bytes (`stdcall(1)`).
     let code = [0x6a, 0x01, 0xff, 0xd0, 0xc3];
     let caller = graph(vec![block(0x401000, &code, &[])]);
     let ir = crate::ir::lift_function_for_schema(&caller, crate::ir::I386_ABI_IR_SCHEMA_VERSION);
     assert!(matches!(
         effects_of(&ir.blocks, 0x401002).as_slice(),
-        [Effect::Call { .. }, Effect::Opaque { reason }] if reason.contains("indirect call")
+        [
+            Effect::AbiCall {
+                target: ControlTarget::Indirect { .. },
+                convention: CallConvention::I386(I386Call {
+                    kind: I386Kind::Stdcall,
+                    callee_pops: 4,
+                    stack_words: Some(1),
+                    ..
+                }),
+                ..
+            },
+            Effect::Write { .. },
+        ]
     ));
 }
 

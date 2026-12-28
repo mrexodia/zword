@@ -1975,6 +1975,13 @@ fn cond_over_select(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
 /// the condition codes of the two sets are the same.
 fn cond_float_compare(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     if let Op::Cond {
+        cc: CondCode::X86(cc),
+        flags,
+    } = cx.op(v)
+    {
+        return cond_x87_float_compare(cx, cc, flags);
+    }
+    if let Op::Cond {
         cc: CondCode::Arm32(code),
         flags,
     } = cx.op(v)
@@ -2008,6 +2015,44 @@ fn cond_float_compare(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     let pred = conditions::float_recipe(code)?;
     cx.consume(flags);
     Some(Action::Rewrite(Op::FloatCmp { pred, compare: of }))
+}
+
+/// `cond_float_compare` for x87 `fcomi`/`fcomip`/`fucomi`/`fucomip`: the flags
+/// are produced directly by `ValueOp::X87Float { op: CompareFlags }`, which
+/// sets ZF/PF/CF identically to `ucomisd`.
+fn cond_x87_float_compare(
+    cx: &mut Cx<'_>,
+    cc: super::hir::X86Cc,
+    flags: ValueId,
+) -> Option<Action> {
+    use super::hir::{FloatPred, ValueOp, X86Cc};
+    let flags = cx.find(flags);
+    let Op::Intrinsic { name, .. } = cx.op(flags) else {
+        return None;
+    };
+    let compares = matches!(
+        cx.intrinsic(name)?,
+        IntrinsicDef::Value {
+            op: ValueOp::X87Float {
+                op: crate::ir::X87FloatOp::CompareFlags,
+                ..
+            }
+        }
+    );
+    compares.then_some(())?;
+    let pred = match cc {
+        X86Cc::B => FloatPred::Ult,
+        X86Cc::Ae => FloatPred::Oge,
+        X86Cc::Be => FloatPred::Ule,
+        X86Cc::A => FloatPred::Ogt,
+        X86Cc::P => FloatPred::Uno,
+        X86Cc::Np => FloatPred::Ord,
+        _ => return None,
+    };
+    Some(Action::Rewrite(Op::FloatCmp {
+        pred,
+        compare: flags,
+    }))
 }
 
 /// `cond_float_compare` for ARM32: the flags are the APSR.NZCV result of an

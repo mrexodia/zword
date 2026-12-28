@@ -117,6 +117,12 @@ fn lift_plain(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Ve
     {
         return exact(effects);
     }
+    // SSE/SSE2/SSE3 packed floating-point arithmetic and comparisons.
+    if schema_version >= super::X86_PACKED_CONVERT_IR_SCHEMA_VERSION
+        && let Some(effects) = super::x86_simd::lift_packed_float(instruction)
+    {
+        return exact(effects);
+    }
     if let Some(effects) = lift_core(instruction) {
         return exact(effects);
     }

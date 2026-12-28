@@ -63,6 +63,16 @@ pub(super) fn lift(operands: Operands<'_>) -> Option<Vec<Effect>> {
             | Xchg
             | Xadd
             | Cmpxchg
+            | Andnps
+            | Andnpd
+            | Pandn
+            | Cvttss2si
+            | Cvtss2si
+            | Cvttsd2si
+            | Cvtsd2si
+            | Movmskps
+            | Movmskpd
+            | Pmovmskb
     );
     (is_shared || uses_xmm(operands.instruction))
         .then(|| translated(operands))

@@ -588,7 +588,7 @@ fn returned_under(
         _ => None,
     });
     let ppc_f1_returnable = |var: VarId, value: ValueId| -> bool {
-        if !function.var_is(var, "ppc_f1")
+        if !(function.var_is(var, "ppc_f1") || function.var_is(var, "st0"))
             || !integer.is_none_or(|(_, iv)| super::calls::leftover(function, iv, true))
         {
             return false;
@@ -619,7 +619,8 @@ fn returned_under(
             if (function.var_is(var, "xmm0")
                 || function.var_is(var, "v0")
                 || function.var_is(var, "arm_d0")
-                || function.var_is(var, "ppc_f1"))
+                || function.var_is(var, "ppc_f1")
+                || function.var_is(var, "st0"))
                 && (function.result_in_d0.is_some()
                     || ppc_f1_returnable(var, value)
                     || returned_value(function, var, value)) =>
@@ -1051,8 +1052,8 @@ fn vector_lane(
 ) -> Option<(ValueId, super::calls::FloatLane)> {
     if function.var_is(var, "arm_d0") {
         arm32_d0_lane(function, var, value, 0)
-    } else if function.var_is(var, "ppc_f1") {
-        // PowerPC scalar FPRs are 64-bit IEEE-754 double values in hardware.
+    } else if function.var_is(var, "ppc_f1") || function.var_is(var, "st0") {
+        // PowerPC scalar FPRs and x87 ST(0) are modeled as 64-bit IEEE-754 doubles.
         Some((value, super::calls::FloatLane::Double))
     } else {
         super::calls::float_lane(function, value)

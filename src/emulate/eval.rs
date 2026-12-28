@@ -1904,9 +1904,90 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             ));
         }
         let source = self.value(source)?;
-        if op.is_packed() {
+        if op.is_packed_convert() {
             // The whole register is replaced; its earlier value is not read.
             self.write_root(&register.root, x86_packed_convert(op, bits, source));
+            return Ok(());
+        }
+        if op.is_packed_unary() || op.is_packed_binary() {
+            if matches!(
+                op,
+                X86FloatOp::PackedReciprocal | X86FloatOp::PackedReciprocalSqrt
+            ) {
+                return Err(Stop::Unmodeled(format!(
+                    "approximate SSE reciprocal {op:?} is hardware-dependent"
+                )));
+            }
+            let left = self.machine.register_of(&register.root);
+            let lanes = usize::from(128 / bits);
+            let lane_mask = mask(bits);
+            let mut out = 0u128;
+            let eval_lane = |a_bits: u128, b_bits: u128| -> u128 {
+                let a = Float::new(a_bits, bits);
+                let b = Float::new(b_bits, bits);
+                let cmp_mask = |cond: bool| if cond { lane_mask } else { 0 };
+                match op {
+                    X86FloatOp::PackedAdd => a.op(b, |x, y| x + y),
+                    X86FloatOp::PackedSubtract => a.op(b, |x, y| x - y),
+                    X86FloatOp::PackedMultiply => a.op(b, |x, y| x * y),
+                    X86FloatOp::PackedDivide => a.op(b, |x, y| x / y),
+                    X86FloatOp::PackedMinimum => {
+                        if a.value() < b.value() {
+                            a.bits
+                        } else {
+                            b.bits
+                        }
+                    }
+                    X86FloatOp::PackedMaximum => {
+                        if a.value() > b.value() {
+                            a.bits
+                        } else {
+                            b.bits
+                        }
+                    }
+                    X86FloatOp::PackedSquareRoot => b.unary(f64::sqrt),
+                    X86FloatOp::PackedCompareEq => cmp_mask(a.value() == b.value()),
+                    X86FloatOp::PackedCompareLt => cmp_mask(a.value() < b.value()),
+                    X86FloatOp::PackedCompareLe => cmp_mask(a.value() <= b.value()),
+                    X86FloatOp::PackedCompareUnordered => {
+                        cmp_mask(a.value().is_nan() || b.value().is_nan())
+                    }
+                    X86FloatOp::PackedCompareNeq => cmp_mask(!(a.value() == b.value())),
+                    X86FloatOp::PackedCompareNlt => cmp_mask(!(a.value() < b.value())),
+                    X86FloatOp::PackedCompareNle => cmp_mask(!(a.value() <= b.value())),
+                    X86FloatOp::PackedCompareOrdered => {
+                        cmp_mask(!a.value().is_nan() && !b.value().is_nan())
+                    }
+                    _ => 0,
+                }
+            };
+            if matches!(
+                op,
+                X86FloatOp::PackedHorizontalAdd | X86FloatOp::PackedHorizontalSubtract
+            ) {
+                let half = lanes / 2;
+                let sub = op == X86FloatOp::PackedHorizontalSubtract;
+                for i in 0..lanes {
+                    let src = if i < half { left } else { source };
+                    let pair = (i % half) * 2;
+                    let a = Float::new((src >> (pair * usize::from(bits))) & lane_mask, bits);
+                    let b = Float::new((src >> ((pair + 1) * usize::from(bits))) & lane_mask, bits);
+                    let r = if sub {
+                        a.op(b, |x, y| x - y)
+                    } else {
+                        a.op(b, |x, y| x + y)
+                    };
+                    out |= (r & lane_mask) << (i * usize::from(bits));
+                }
+            } else {
+                for i in 0..lanes {
+                    let shift = i * usize::from(bits);
+                    let a = (left >> shift) & lane_mask;
+                    let b = (source >> shift) & lane_mask;
+                    out |= (eval_lane(a, b) & lane_mask) << shift;
+                }
+            }
+            self.write_root(&register.root, out);
             return Ok(());
         }
         let left = self.machine.register_of(&register.root);
@@ -1991,12 +2072,38 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             X86FloatOp::Narrow => {
                 Some(u128::from((f64::from_bits(source as u64) as f32).to_bits()))
             }
-            // Evaluated above: a packed conversion replaces the register.
+            X86FloatOp::Reciprocal | X86FloatOp::ReciprocalSqrt => {
+                return Err(Stop::Unmodeled(format!(
+                    "approximate SSE reciprocal {op:?} is hardware-dependent"
+                )));
+            }
+            // Evaluated above: packed ops replace the register.
+            _ if op.is_packed() => None,
+            // Exhaustive guard for future scalar variants.
             X86FloatOp::PackedFromSigned
             | X86FloatOp::PackedWiden
             | X86FloatOp::PackedNarrow
             | X86FloatOp::PackedToSigned
-            | X86FloatOp::PackedToSignedTruncate => None,
+            | X86FloatOp::PackedToSignedTruncate
+            | X86FloatOp::PackedAdd
+            | X86FloatOp::PackedSubtract
+            | X86FloatOp::PackedMultiply
+            | X86FloatOp::PackedDivide
+            | X86FloatOp::PackedMinimum
+            | X86FloatOp::PackedMaximum
+            | X86FloatOp::PackedSquareRoot
+            | X86FloatOp::PackedReciprocal
+            | X86FloatOp::PackedReciprocalSqrt
+            | X86FloatOp::PackedHorizontalAdd
+            | X86FloatOp::PackedHorizontalSubtract
+            | X86FloatOp::PackedCompareEq
+            | X86FloatOp::PackedCompareLt
+            | X86FloatOp::PackedCompareLe
+            | X86FloatOp::PackedCompareUnordered
+            | X86FloatOp::PackedCompareNeq
+            | X86FloatOp::PackedCompareNlt
+            | X86FloatOp::PackedCompareNle
+            | X86FloatOp::PackedCompareOrdered => None,
         };
         if let Some(result) = result {
             let merged = (left & !mask(bits)) | (result & mask(bits));

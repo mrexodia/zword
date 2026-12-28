@@ -123,83 +123,306 @@ pub(super) fn arguments(
     let Some(frame) = frame else {
         return (args, source);
     };
-    let Some(sp_at_call) = site
+    let Some(sp_arg_val) = site
         .args
         .iter()
         .find(|arg| arg.loc == ArgLoc::Register(frame.sp))
-        .and_then(|arg| entry_stack_offset(function, arg.value, frame.sp))
+        .map(|arg| arg.value)
     else {
         return (args, source);
+    };
+    // Express stack addresses either relative to entry `esp` (normal functions)
+    // or relative to the common aligned stack base (MSVC `and esp, -8/-16`
+    // dynamic stack-alignment frames where `sp_at_call` is `(esp - c) & ~7 - d`).
+    let entry_sp_at_call = entry_stack_offset(function, sp_arg_val, frame.sp);
+    let aligned_sp_base = entry_sp_at_call
+        .is_none()
+        .then(|| split_base_offset(function, sp_arg_val));
+    let relative_to_call = |addr: ValueId| -> Option<i64> {
+        if let Some(sp_at_call) = entry_sp_at_call {
+            return entry_stack_offset(function, addr, frame.sp)
+                .map(|off| off.wrapping_sub(sp_at_call));
+        }
+        let (sp_base, sp_disp) = aligned_sp_base?;
+        let (addr_base, addr_disp) = split_base_offset(function, addr);
+        (addr_base == sp_base).then(|| addr_disp.wrapping_sub(sp_disp))
     };
     // The last store to each word before the call. The walk ends at the
     // previous call, at a join, or at anything else that is not a store.
     // A store that writes part of a word not yet found leaves that word
     // unknown.
-    let mut slots: Vec<Option<Option<ValueId>>> = vec![None; wanted];
+    #[derive(Clone, Copy)]
+    enum Slot {
+        Open,
+        Found(ValueId),
+        /// Covered by a preceding wider (8- or 16-byte) aligned stack store
+        /// such as `fstp qword ptr [esp]` or `movsd [esp], xmm0`.
+        Covered,
+        Blocked,
+    }
+    let mut slots = vec![Slot::Open; wanted];
     let mut memory = site.mem;
+    let mut phi_mem: Option<ValueId> = None;
     for _ in 0..MAX_STORE_WALK {
+        if slots.iter().all(|s| !matches!(s, Slot::Open)) {
+            break;
+        }
         if let Some(store) = string_store(function, memory, frame.sp) {
             // `rep movsd` into an argument that is a structure: its words
             // are not what an earlier store left there.
             let Some((offset, bytes)) = store.bytes else {
                 break;
             };
+            let Some(sp_at_call) = entry_sp_at_call else {
+                break;
+            };
             let relative = offset.wrapping_sub(sp_at_call);
             for (slot, found) in slots.iter_mut().enumerate() {
                 let start = 4 * slot as i64;
-                if found.is_none() && relative < start + 4 && relative + bytes > start {
-                    *found = Some(None);
+                if matches!(found, Slot::Open) && relative < start + 4 && relative + bytes > start {
+                    *found = Slot::Blocked;
                 }
             }
             memory = store.before;
             continue;
         }
-        let Some(Op::Store { mem_in, addr, v }) =
-            function.values.get(memory as usize).map(|value| &value.op)
-        else {
-            break;
-        };
-        if let Some(offset) = entry_stack_offset(function, *addr, frame.sp) {
-            let relative = offset.wrapping_sub(sp_at_call);
-            let bytes = i64::from(function.value(*v).bits.div_ceil(8));
-            for (slot, found) in slots.iter_mut().enumerate() {
-                let start = 4 * slot as i64;
-                if found.is_some() || relative >= start + 4 || relative + bytes <= start {
-                    continue;
+        match function.values.get(memory as usize).map(|value| &value.op) {
+            Some(Op::Store { mem_in, addr, v }) => {
+                if let Some(relative) = relative_to_call(*addr) {
+                    let bytes = i64::from(function.value(*v).bits.div_ceil(8));
+                    let aligned_wide =
+                        matches!(bytes, 4 | 8 | 16) && relative >= 0 && relative % 4 == 0;
+                    for (slot, found) in slots.iter_mut().enumerate() {
+                        let start = 4 * slot as i64;
+                        if !matches!(found, Slot::Open)
+                            || relative >= start + 4
+                            || relative + bytes <= start
+                        {
+                            continue;
+                        }
+                        if aligned_wide && relative == start {
+                            *found = Slot::Found(*v);
+                        } else if aligned_wide && relative < start && start + 4 <= relative + bytes
+                        {
+                            *found = Slot::Covered;
+                        } else {
+                            *found = Slot::Blocked;
+                        }
+                    }
+                } else if call.stack_words.is_some()
+                    && may_alias_outgoing_stack(function, *addr, frame.sp)
+                {
+                    // Only stop when the unknown store's address could derive
+                    // from the current stack frame; heap/object/global writes
+                    // scheduled between `push` and `call` cannot overwrite
+                    // freshly pushed outgoing arguments.
+                    break;
                 }
-                *found = Some((relative == start && bytes == 4).then_some(*v));
+                memory = *mem_in;
             }
-        } else if call.stack_words.is_some() {
-            // A store to an address not known to be outside the words may
-            // have changed one of them.
-            break;
+            Some(Op::CallResult {
+                call: prev_call, ..
+            }) => {
+                // Arguments for an outer call are sometimes pushed before an
+                // interleaved inner call (`push arg2; call helper; push eax; call foo`).
+                // Only look past `prev_call` for slots strictly above `prev_call`'s
+                // outgoing frame (above `prev_rel + prev_pops`), which `prev_call`
+                // cannot overwrite as its own stack frame.
+                let Some(Op::Call(prev_site)) =
+                    function.values.get(*prev_call as usize).map(|v| &v.op)
+                else {
+                    break;
+                };
+                let Some(prev_rel) = prev_site
+                    .args
+                    .iter()
+                    .find(|arg| arg.loc == ArgLoc::Register(frame.sp))
+                    .and_then(|arg| relative_to_call(arg.value))
+                else {
+                    break;
+                };
+                let prev_pops = match prev_site.convention {
+                    Some(CallConvention::I386(c)) => i64::from(c.callee_pops),
+                    _ => 0,
+                };
+                let prev_floor = prev_rel + prev_pops;
+                for (slot, found) in slots.iter_mut().enumerate() {
+                    let slot_rel = 4 * slot as i64;
+                    if matches!(found, Slot::Open) && slot_rel < prev_floor {
+                        *found = Slot::Blocked;
+                    }
+                }
+                memory = prev_site.mem;
+            }
+            Some(Op::Phi { .. }) => {
+                phi_mem = Some(memory);
+                break;
+            }
+            _ => break,
         }
-        memory = *mem_in;
+    }
+    // If an `if/else` diamond sits between an earlier `push` and the `call`,
+    // check whether every Phi predecessor agrees on the same pushed ValueId
+    // for any remaining open slot.
+    if let Some(phi_id) = phi_mem
+        && slots.iter().any(|s| matches!(s, Slot::Open))
+        && let Some(Op::Phi { inputs, .. }) = function.values.get(phi_id as usize).map(|v| &v.op)
+        && !inputs.is_empty()
+        && inputs.len() <= 8
+    {
+        for (slot_idx, found) in slots.iter_mut().enumerate() {
+            if !matches!(found, Slot::Open) {
+                continue;
+            }
+            let target_rel = 4 * slot_idx as i64;
+            let mut agreed: Option<ValueId> = None;
+            let mut ok = true;
+            for &(_, pred_mem) in inputs {
+                let mut cur = pred_mem;
+                let mut hit: Option<ValueId> = None;
+                for _ in 0..24 {
+                    match function.values.get(cur as usize).map(|v| &v.op) {
+                        Some(Op::Store { mem_in, addr, v }) => {
+                            if let Some(rel) = relative_to_call(*addr) {
+                                let bytes = i64::from(function.value(*v).bits.div_ceil(8));
+                                if rel == target_rel && bytes == 4 {
+                                    hit = Some(*v);
+                                    break;
+                                }
+                                if rel < target_rel + 4 && rel + bytes > target_rel {
+                                    break;
+                                }
+                            } else if may_alias_outgoing_stack(function, *addr, frame.sp) {
+                                break;
+                            }
+                            cur = *mem_in;
+                        }
+                        _ => break,
+                    }
+                }
+                match (agreed, hit) {
+                    (None, Some(v)) => agreed = Some(v),
+                    (Some(a), Some(b)) if a == b => {}
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && let Some(v) = agreed {
+                *found = Slot::Found(v);
+            }
+        }
     }
     let confidence = match call.stack_words {
         Some(_) => confidence,
         None => Confidence::Low,
     };
     for (index, slot) in slots.iter().enumerate() {
-        let Some(Some(value)) = slot else {
-            break;
-        };
-        // Without a fixed count only words no load reads back are shown.
-        let offset = sp_at_call + 4 * index as i64;
-        if call.stack_words.is_none() && !frame.is_outgoing(offset, 4) {
-            break;
+        match *slot {
+            Slot::Found(value) => {
+                // Without a fixed count only words no load reads back are shown.
+                if call.stack_words.is_none()
+                    && entry_sp_at_call
+                        .is_none_or(|sp| !frame.is_outgoing(sp + 4 * index as i64, 4))
+                {
+                    break;
+                }
+                args.push(RecoveredArg {
+                    unknown: false,
+                    place: ArgPlace::Stack {
+                        offset: (4 * index) as u32,
+                    },
+                    value,
+                    confidence,
+                    float: None,
+                });
+            }
+            Slot::Covered => continue,
+            Slot::Open | Slot::Blocked => break,
         }
-        args.push(RecoveredArg {
-            unknown: false,
-            place: ArgPlace::Stack {
-                offset: (4 * index) as u32,
-            },
-            value: *value,
-            confidence,
-            float: None,
-        });
     }
     (args, source)
+}
+
+/// Strip constant `Add`/`Sub` displacements from `id` to recover `(base_id, disp)`.
+/// Allows comparing stack addresses in dynamic-alignment frames (`(esp - c) & ~7 - d`).
+fn split_base_offset(function: &Function, mut id: ValueId) -> (ValueId, i64) {
+    let mut disp: i64 = 0;
+    for _ in 0..8 {
+        let Some(val) = function.values.get(id as usize) else {
+            break;
+        };
+        match val.op {
+            Op::Bin(crate::ir::BinaryOp::Add, a, b) => {
+                if let Some(Op::Const(c)) = function.values.get(b as usize).map(|v| &v.op) {
+                    disp = disp.wrapping_add(i64::from(c.get() as u32 as i32));
+                    id = a;
+                    continue;
+                }
+                if let Some(Op::Const(c)) = function.values.get(a as usize).map(|v| &v.op) {
+                    disp = disp.wrapping_add(i64::from(c.get() as u32 as i32));
+                    id = b;
+                    continue;
+                }
+                break;
+            }
+            Op::Bin(crate::ir::BinaryOp::Subtract, a, b) => {
+                if let Some(Op::Const(c)) = function.values.get(b as usize).map(|v| &v.op) {
+                    disp = disp.wrapping_sub(i64::from(c.get() as u32 as i32));
+                    id = a;
+                    continue;
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    (id, disp)
+}
+
+/// Whether `addr` could possibly alias the current function's outgoing stack
+/// arguments (`[esp_at_call ..]`). Global constants, pointers loaded from
+/// memory, call results, and non-stack incoming registers (`ecx`/`esi`/`edi`/
+/// `eax`/`edx`) point outside the caller's newly pushed outgoing argument area.
+fn may_alias_outgoing_stack(function: &Function, addr: ValueId, sp: VarId) -> bool {
+    let mut stack = vec![(addr, 0u8)];
+    let mut visited = 0u8;
+    while let Some((id, depth)) = stack.pop() {
+        if depth > 12 || visited > 32 {
+            return true;
+        }
+        visited += 1;
+        let Some(val) = function.values.get(id as usize) else {
+            return true;
+        };
+        match &val.op {
+            Op::Const(_) | Op::Load { .. } | Op::Result { .. } | Op::Call { .. } => {}
+            Op::LiveIn(var) => {
+                if *var == sp || function.var_is(*var, "ebp") || function.var_is(*var, "esp") {
+                    return true;
+                }
+            }
+            Op::Bin(_, a, b) => {
+                stack.push((*a, depth + 1));
+                stack.push((*b, depth + 1));
+            }
+            Op::Ext { v, .. } | Op::Extract { v, .. } => {
+                stack.push((*v, depth + 1));
+            }
+            Op::Phi { inputs, .. } => {
+                for &(_, input) in inputs.iter().take(6) {
+                    stack.push((input, depth + 1));
+                }
+            }
+            Op::Select { t, f, .. } => {
+                stack.push((*t, depth + 1));
+                stack.push((*f, depth + 1));
+            }
+            _ => return true,
+        }
+    }
+    false
 }
 
 /// What a string instruction stores.
@@ -389,7 +612,7 @@ pub(in crate::decompile) fn unlocated(
     table
         .calls
         .iter()
-        .filter(|call| incomplete(call.convention, call.args.len()))
+        .filter(|call| incomplete(function, call.convention, &call.args))
         .filter_map(|call| {
             let address = function.insns.get(call.instruction as usize)?.address;
             Some((
@@ -401,11 +624,29 @@ pub(in crate::decompile) fn unlocated(
         .collect()
 }
 
-/// Whether a call with a fixed number of arguments shows fewer.
-pub(super) fn incomplete(convention: Option<CallConvention>, shown: usize) -> bool {
+/// Whether a call with a fixed number of arguments shows fewer stack words
+/// (accounting for wider 8- or 16-byte stack stores like `double`/`__m128`).
+pub(super) fn incomplete(
+    function: &Function,
+    convention: Option<CallConvention>,
+    args: &[RecoveredArg],
+) -> bool {
     match convention {
         Some(CallConvention::I386(call)) => call.stack_words.is_some_and(|words| {
-            shown < call.kind.argument_registers().len() + usize::from(words).min(MAX_STACK_WORDS)
+            let shown_words: usize = args
+                .iter()
+                .map(|arg| match arg.place {
+                    ArgPlace::Stack { .. } => usize::from(
+                        function
+                            .values
+                            .get(arg.value as usize)
+                            .map_or(1, |v| v.bits.div_ceil(32).max(1)),
+                    ),
+                    _ => 1,
+                })
+                .sum();
+            shown_words
+                < call.kind.argument_registers().len() + usize::from(words).min(MAX_STACK_WORDS)
         }),
         _ => false,
     }

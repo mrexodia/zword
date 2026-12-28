@@ -1257,7 +1257,7 @@ fn named_root_bits(root: &str) -> u8 {
     {
         return 1;
     }
-    if crate::avr_ir::is_word_root(root) {
+    if crate::avr_ir::is_word_root(root) || matches!(root, "x87_cw" | "x87_sw") {
         return 16;
     }
     if root.starts_with("xmm")
@@ -2572,6 +2572,48 @@ pub enum X86FloatOp {
     /// CVTTPS2DQ and CVTTPD2DQ, IR schema 48: as `PackedToSigned`,
     /// truncated toward zero.
     PackedToSignedTruncate,
+    /// RCPSS: approximate scalar single-precision reciprocal.
+    Reciprocal,
+    /// RSQRTSS: approximate scalar single-precision reciprocal square root.
+    ReciprocalSqrt,
+    /// ADDPS/ADDPD: packed floating-point addition.
+    PackedAdd,
+    /// SUBPS/SUBPD: packed floating-point subtraction.
+    PackedSubtract,
+    /// MULPS/MULPD: packed floating-point multiplication.
+    PackedMultiply,
+    /// DIVPS/DIVPD: packed floating-point division.
+    PackedDivide,
+    /// MINPS/MINPD: packed floating-point minimum.
+    PackedMinimum,
+    /// MAXPS/MAXPD: packed floating-point maximum.
+    PackedMaximum,
+    /// SQRTPS/SQRTPD: packed floating-point square root.
+    PackedSquareRoot,
+    /// RCPPS: approximate packed single-precision reciprocal.
+    PackedReciprocal,
+    /// RSQRTPS: approximate packed single-precision reciprocal square root.
+    PackedReciprocalSqrt,
+    /// HADDPS/HADDPD: SSE3 packed horizontal addition.
+    PackedHorizontalAdd,
+    /// HSUBPS/HSUBPD: SSE3 packed horizontal subtraction.
+    PackedHorizontalSubtract,
+    /// CMPPS/CMPPD predicate 0 (EQ).
+    PackedCompareEq,
+    /// CMPPS/CMPPD predicate 1 (LT).
+    PackedCompareLt,
+    /// CMPPS/CMPPD predicate 2 (LE).
+    PackedCompareLe,
+    /// CMPPS/CMPPD predicate 3 (UNORD).
+    PackedCompareUnordered,
+    /// CMPPS/CMPPD predicate 4 (NEQ).
+    PackedCompareNeq,
+    /// CMPPS/CMPPD predicate 5 (NLT).
+    PackedCompareNlt,
+    /// CMPPS/CMPPD predicate 6 (NLE).
+    PackedCompareNle,
+    /// CMPPS/CMPPD predicate 7 (ORD).
+    PackedCompareOrdered,
 }
 
 impl X86FloatOp {
@@ -2583,9 +2625,14 @@ impl X86FloatOp {
         matches!(self, Self::ToSigned | Self::ToSignedTruncate)
     }
 
-    /// A packed conversion (IR schema 48): it writes all 128 bits of its
-    /// XMM register and does not read the register's earlier value.
+    /// A packed operation: it writes all 128 bits of its XMM register.
     pub(crate) fn is_packed(self) -> bool {
+        self.is_packed_convert() || self.is_packed_unary() || self.is_packed_binary()
+    }
+
+    /// A packed conversion (IR schema 48): writes all 128 bits and does not
+    /// read the destination register's earlier value.
+    pub(crate) fn is_packed_convert(self) -> bool {
         matches!(
             self,
             Self::PackedFromSigned
@@ -2594,6 +2641,43 @@ impl X86FloatOp {
                 | Self::PackedToSigned
                 | Self::PackedToSignedTruncate
         )
+    }
+
+    /// A packed unary floating-point op (writes all 128 bits from `source`).
+    pub(crate) fn is_packed_unary(self) -> bool {
+        matches!(
+            self,
+            Self::PackedSquareRoot | Self::PackedReciprocal | Self::PackedReciprocalSqrt
+        )
+    }
+
+    /// A packed binary floating-point op (reads both destination and `source`,
+    /// writes all 128 bits of destination).
+    pub(crate) fn is_packed_binary(self) -> bool {
+        matches!(
+            self,
+            Self::PackedAdd
+                | Self::PackedSubtract
+                | Self::PackedMultiply
+                | Self::PackedDivide
+                | Self::PackedMinimum
+                | Self::PackedMaximum
+                | Self::PackedHorizontalAdd
+                | Self::PackedHorizontalSubtract
+                | Self::PackedCompareEq
+                | Self::PackedCompareLt
+                | Self::PackedCompareLe
+                | Self::PackedCompareUnordered
+                | Self::PackedCompareNeq
+                | Self::PackedCompareNlt
+                | Self::PackedCompareNle
+                | Self::PackedCompareOrdered
+        )
+    }
+
+    /// Whether the operation reads its destination register before writing it.
+    pub(crate) fn reads_destination(self) -> bool {
+        (!self.to_integer() && !self.is_packed()) || self.is_packed_binary()
     }
 
     /// Whether a packed conversion converts from or to doubleword
@@ -2615,6 +2699,7 @@ impl X86FloatOp {
             Self::PackedFromSigned => Some(if bits == 64 { 64 } else { 128 }),
             Self::PackedWiden => Some(64),
             Self::PackedNarrow | Self::PackedToSigned | Self::PackedToSignedTruncate => Some(128),
+            op if op.is_packed_unary() || op.is_packed_binary() => Some(128),
             _ => Some(bits),
         }
     }
@@ -3106,6 +3191,48 @@ impl Aarch64VectorFloatOp {
     pub(crate) fn updates_fpsr(self) -> bool {
         self != Self::Negate
     }
+}
+
+/// Operand interpretation for an x87 memory or register source.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum X87OperandKind {
+    #[default]
+    F64,
+    F32,
+    SignedInt,
+}
+
+/// An x87 FPU operation ([`Effect::X87Float`]).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum X87FloatOp {
+    FromF32,
+    ToF32,
+    FromF80,
+    ToF80,
+    FromSignedInt,
+    ToSignedInt,
+    ToSignedIntTrunc,
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Abs,
+    Negate,
+    Sqrt,
+    RoundInt,
+    Scale,
+    Sin,
+    Cos,
+    Tan,
+    Atan2,
+    Log2Mul,
+    Exp2Minus1,
+    Rem,
+    CompareFlags,
+    CompareStatus,
+    ExamineStatus,
 }
 
 /// A PowerPC / Cell PPU scalar floating-point operation ([`Effect::PowerFloat`]).
@@ -3624,6 +3751,17 @@ pub enum Effect {
         fraction_bits: Option<u8>,
         operands: Vec<Value>,
         destination: Option<RegisterSlice>,
+    },
+    /// An x87 FPU floating-point operation (32-bit x86 stack-depth lift).
+    X87Float {
+        op: X87FloatOp,
+        operands: Vec<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination: Option<Location>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        writes_flags: bool,
+        #[serde(default)]
+        rhs_kind: X87OperandKind,
     },
     /// A PowerPC / Cell PPU scalar floating-point operation.
     PowerFloat {
@@ -5828,6 +5966,11 @@ fn lift_function_with_layers(
         let exact = crate::x86_32_abi::model_calls(graph, &mut blocks, schema_version);
         exact_count += exact;
         partial_count -= exact;
+        // Whole-function x87 FPU stack-depth lifting.
+        let (x87_partial, x87_opaque) = crate::x86_32_x87::lift_function(graph, &mut blocks);
+        exact_count += x87_partial + x87_opaque;
+        partial_count -= x87_partial;
+        opaque_count -= x87_opaque;
     }
     FunctionIr {
         schema_version: document_schema,
@@ -6454,6 +6597,9 @@ fn lift_sequential(instruction: &Instruction, schema_version: u32) -> (LiftStatu
         | Mnemonic::Andps
         | Mnemonic::Andpd
         | Mnemonic::Pand
+        | Mnemonic::Andnps
+        | Mnemonic::Andnpd
+        | Mnemonic::Pandn
         | Mnemonic::Orps
         | Mnemonic::Orpd
         | Mnemonic::Por

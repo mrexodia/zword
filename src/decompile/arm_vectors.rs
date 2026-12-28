@@ -641,7 +641,9 @@ fn accesses(
             value_reads(source, false, &mut |root, low, bits, stored| {
                 on(root, low, if packed { 128 } else { bits }, stored);
             });
-            if matches!(
+            if op.is_packed_binary() {
+                on(&register.root, 0, 128, false);
+            } else if matches!(
                 op,
                 Add | Subtract
                     | Multiply

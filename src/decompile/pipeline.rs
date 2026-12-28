@@ -2556,6 +2556,28 @@ fn native_forked(
     sites
         .returns
         .extend(calls::arm32_vfp_returns(&ir, side.as_ref()));
+    // 32-bit x86 functions whose x87 stack lift produced `st0` at floating
+    // returns can observe and render `st0` directly.
+    if results_i386
+        && let Some(side) = side.as_mut()
+        && !side.left_results.floating.is_empty()
+        && ir.blocks.iter().flat_map(|b| &b.instructions).any(|insn| {
+            insn.effects.iter().any(|eff| match eff {
+                Effect::Write {
+                    destination: crate::ir::Location::Register { slice },
+                    ..
+                }
+                | Effect::X87Float {
+                    destination: Some(crate::ir::Location::Register { slice }),
+                    ..
+                } => slice.root == "st0",
+                _ => false,
+            })
+        })
+    {
+        sites.returns.extend(&side.left_results.floating);
+        side.left_results.rendered_st0 = true;
+    }
     if profile.has_outputs_025_later() {
         sites.left_floats = super::left_floats::registers(side.as_ref());
     }

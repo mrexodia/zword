@@ -8074,7 +8074,7 @@ fn describe(
             || pair_unmet
             || missing_arguments
             || (!tail && unplaced_sysv_slots != 0)
-            || i386::incomplete(site.convention, args.len())
+            || i386::incomplete(function, site.convention, &args)
             || match arity {
                 Source::Prototype => counted.is_some_and(|prototype| {
                     if prototype.row == STRIPPED_SUMMARY_ROW {

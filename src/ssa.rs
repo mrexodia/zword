@@ -1544,6 +1544,27 @@ fn effect_access(
             x86_core_access(effect, &mut access, remaining_nodes)?;
         }
         // IR schema 33 effects, which only the native pipeline lowers.
+        Effect::X87Float {
+            operands,
+            destination,
+            writes_flags,
+            ..
+        } => {
+            value_reads(operands, &mut access.reads, remaining_nodes)?;
+            let mut writes = Vec::new();
+            match destination {
+                Some(Location::Register { slice }) => writes.push(register(&slice.root)),
+                Some(Location::Memory { address, .. }) => {
+                    address_reads(address, &mut access.reads);
+                    writes.push(Variable::Memory);
+                }
+                None => {}
+            }
+            if *writes_flags {
+                writes.push(Variable::Flags);
+            }
+            access.writes = writes_from(writes);
+        }
         Effect::PowerFloat {
             operands,
             destination,

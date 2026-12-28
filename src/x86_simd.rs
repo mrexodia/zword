@@ -32,6 +32,26 @@ pub(super) fn lift(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>
         Andps_xmm_xmmm128 | Andpd_xmm_xmmm128 | Pand_xmm_xmmm128 => {
             packed_logic(instruction, BinaryOp::And)?
         }
+        Andnps_xmm_xmmm128 | Andnpd_xmm_xmmm128 | Pandn_xmm_xmmm128 => {
+            let destination = operand(instruction, 0, XMM_BITS)?;
+            let source = operand(instruction, 1, XMM_BITS)?;
+            let all_ones = Value::Extend {
+                value: Box::new(Value::Constant {
+                    value: u64::MAX,
+                    bits: 64,
+                }),
+                bits: XMM_BITS.into(),
+                signed: true,
+            };
+            let inverted = binary(
+                BinaryOp::Xor,
+                read(destination.clone()),
+                all_ones,
+                XMM_BITS.into(),
+            );
+            let value = binary(BinaryOp::And, inverted, read(source), XMM_BITS.into());
+            write(destination, value, false)
+        }
         Orps_xmm_xmmm128 | Orpd_xmm_xmmm128 | Por_xmm_xmmm128 => {
             packed_logic(instruction, BinaryOp::Or)?
         }
@@ -101,6 +121,8 @@ pub(super) fn lift_float(instruction: &Instruction) -> Option<Vec<Effect>> {
         Maxsd_xmm_xmmm64 => (Maximum, 64, None),
         Sqrtss_xmm_xmmm32 => (SquareRoot, 32, None),
         Sqrtsd_xmm_xmmm64 => (SquareRoot, 64, None),
+        Rcpss_xmm_xmmm32 => (Reciprocal, 32, None),
+        Rsqrtss_xmm_xmmm32 => (ReciprocalSqrt, 32, None),
         Comiss_xmm_xmmm32 => (CompareOrdered, 32, None),
         Comisd_xmm_xmmm64 => (CompareOrdered, 64, None),
         Ucomiss_xmm_xmmm32 => (CompareUnordered, 32, None),
@@ -184,6 +206,70 @@ pub(super) fn lift_packed_convert(instruction: &Instruction) -> Option<Vec<Effec
         op,
         bits,
         integer_bits,
+        register: xmm(destination, XMM_BITS),
+        source: read(source),
+    }])
+}
+
+/// Legacy SSE/SSE2/SSE3 packed floating-point arithmetic, square root,
+/// approximate reciprocals, and comparisons: one [`Effect::X86Float`] that
+/// writes all 128 bits of its destination XMM register.
+pub(super) fn lift_packed_float(instruction: &Instruction) -> Option<Vec<Effect>> {
+    use Code::*;
+    use X86FloatOp::*;
+    if instruction.encoding() != EncodingKind::Legacy {
+        return None;
+    }
+    let cmp_op = |imm: u8| match imm & 7 {
+        0 => PackedCompareEq,
+        1 => PackedCompareLt,
+        2 => PackedCompareLe,
+        3 => PackedCompareUnordered,
+        4 => PackedCompareNeq,
+        5 => PackedCompareNlt,
+        6 => PackedCompareNle,
+        _ => PackedCompareOrdered,
+    };
+    let (op, bits) = match instruction.code() {
+        Addps_xmm_xmmm128 => (PackedAdd, 32),
+        Addpd_xmm_xmmm128 => (PackedAdd, 64),
+        Subps_xmm_xmmm128 => (PackedSubtract, 32),
+        Subpd_xmm_xmmm128 => (PackedSubtract, 64),
+        Mulps_xmm_xmmm128 => (PackedMultiply, 32),
+        Mulpd_xmm_xmmm128 => (PackedMultiply, 64),
+        Divps_xmm_xmmm128 => (PackedDivide, 32),
+        Divpd_xmm_xmmm128 => (PackedDivide, 64),
+        Minps_xmm_xmmm128 => (PackedMinimum, 32),
+        Minpd_xmm_xmmm128 => (PackedMinimum, 64),
+        Maxps_xmm_xmmm128 => (PackedMaximum, 32),
+        Maxpd_xmm_xmmm128 => (PackedMaximum, 64),
+        Sqrtps_xmm_xmmm128 => (PackedSquareRoot, 32),
+        Sqrtpd_xmm_xmmm128 => (PackedSquareRoot, 64),
+        Rcpps_xmm_xmmm128 => (PackedReciprocal, 32),
+        Rsqrtps_xmm_xmmm128 => (PackedReciprocalSqrt, 32),
+        Haddps_xmm_xmmm128 => (PackedHorizontalAdd, 32),
+        Haddpd_xmm_xmmm128 => (PackedHorizontalAdd, 64),
+        Hsubps_xmm_xmmm128 => (PackedHorizontalSubtract, 32),
+        Hsubpd_xmm_xmmm128 => (PackedHorizontalSubtract, 64),
+        Cmpps_xmm_xmmm128_imm8 => (cmp_op(instruction.immediate8()), 32),
+        Cmppd_xmm_xmmm128_imm8 => (cmp_op(instruction.immediate8()), 64),
+        _ => return None,
+    };
+    if instruction.op0_kind() != OpKind::Register {
+        return None;
+    }
+    let destination = instruction.op0_register();
+    if !destination.is_xmm() || destination.number() >= 16 {
+        return None;
+    }
+    if instruction.op1_kind() == OpKind::Register && !instruction.op1_register().is_xmm() {
+        return None;
+    }
+    let source = operand(instruction, 1, XMM_BITS)?;
+    Some(vec![Effect::X86Float {
+        op,
+        bits,
+        integer_bits: None,
         register: xmm(destination, XMM_BITS),
         source: read(source),
     }])

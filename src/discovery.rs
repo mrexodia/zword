@@ -4498,7 +4498,7 @@ impl Traversal<'_> {
                         }
                         continue;
                     }
-                    if pe_padding {
+                    let had_pe_padding = if pe_padding {
                         // MSVC pads between functions with `0xCC` (INT3); GCC/MinGW/Clang
                         // x86-32 PEs pad between 16-byte-aligned functions with `0x90` (NOP).
                         let is_pad_byte = suffix.first() == Some(&0xcc)
@@ -4506,6 +4506,7 @@ impl Traversal<'_> {
                                 && suffix.first() == Some(&0x90));
                         if is_pad_byte {
                             padding += 1;
+                            false
                         } else {
                             // MSVC pads between functions with INT3 up to the
                             // next 16-byte boundary, or the next 4-byte one
@@ -4602,9 +4603,14 @@ impl Traversal<'_> {
                                     CandidateEvidence::PaddingAlignedStart,
                                 );
                             }
+                            let had_pad = padding >= 1
+                                || (address == gap.start && self.ends_with_exit(gap.start));
                             padding = 0;
+                            had_pad
                         }
-                    }
+                    } else {
+                        false
+                    };
                     if let Some(got) =
                         plt_got.filter(|got| matches_plt_resolver(suffix, address, *got))
                     {
@@ -4628,13 +4634,13 @@ impl Traversal<'_> {
                             || suffix.starts_with(&[0x8b, 0xff, 0x55, 0x89, 0xe5]);
                         // MSVC x86-32 frameless hotpatch `__thiscall` prologue:
                         // `mov edi, edi; push esi; mov esi, ecx` or `mov edi, edi; push ebx; push esi`.
-                        let msvc_frameless_hotpatch = pe_padding
+                        let msvc_frameless_hotpatch = had_pe_padding
                             && (suffix.starts_with(&[0x8b, 0xff, 0x56, 0x8b, 0xf1])
                                 || suffix.starts_with(&[0x8b, 0xff, 0x53, 0x56, 0x8b, 0xf1]));
                         // MSVC x86-32 SEH / C++ EH prologue helper:
                         // `push imm8; push imm32; call __EH_prolog3 / __SEH_prolog4`
                         // (`6A <sz> 68 <table_va> E8 <rel32>`) where target is inside executable code.
-                        let msvc_seh_prolog = pe_padding
+                        let msvc_seh_prolog = (had_pe_padding || address.is_multiple_of(16))
                             && suffix.len() >= 12
                             && suffix[0] == 0x6a
                             && suffix[2] == 0x68
@@ -4651,12 +4657,11 @@ impl Traversal<'_> {
                         // Delphi / Borland x86-32 register calling convention prologues
                         // (`push ebx; push esi; push edi; mov ebx, eax`, `push ebx; push esi; mov ebx, eax`,
                         // `push ebx; push esi; push edi; add esp, -imm8`, and `sub esp, imm8; push ebx; push esi`).
-                        let delphi_borland_prologue = (pe_padding || address.is_multiple_of(4))
+                        let delphi_borland_prologue = had_pe_padding
                             && (suffix.starts_with(&[0x53, 0x56, 0x57, 0x8b, 0xd8])
                                 || suffix.starts_with(&[0x53, 0x56, 0x8b, 0xd8])
                                 || suffix.starts_with(&[0x53, 0x56, 0x57, 0x83, 0xc4])
-                                || (pe_padding
-                                    && suffix.len() >= 5
+                                || (suffix.len() >= 5
                                     && suffix[0] == 0x83
                                     && suffix[1] == 0xec
                                     && suffix[3] == 0x53
@@ -4665,14 +4670,15 @@ impl Traversal<'_> {
                         // `__thiscall` (`push esi; mov esi, ecx`), `push ecx; push ebx; push esi`,
                         // `sub esp, imm8; push esi; mov esi, ecx`, and `-O2 -fomit-frame-pointer`
                         // callee-saved chains.
-                        let msvc_mingw_frameless = (pe_padding
+                        let msvc_mingw_frameless = (had_pe_padding
                             && (suffix.starts_with(&[0x56, 0x8b, 0xf1])
                                 || suffix.starts_with(&[0x51, 0x53, 0x56])
                                 || (suffix.len() >= 6
                                     && suffix[0] == 0x83
                                     && suffix[1] == 0xec
                                     && suffix[3..6] == [0x56, 0x8b, 0xf1])))
-                            || (address.is_multiple_of(16)
+                            || (had_pe_padding
+                                && address.is_multiple_of(16)
                                 && (suffix.starts_with(&[0x55, 0x57, 0x56])
                                     || suffix.starts_with(&[0x57, 0x56, 0x53])
                                     || suffix.starts_with(&[0x53, 0x83, 0xec])
@@ -4693,7 +4699,7 @@ impl Traversal<'_> {
                         // frameless x64 prologues at padding boundaries (`mov [rsp+8], rbx`,
                         // `push rbx; sub rsp, imm8`, `sub rsp, imm8`).
                         let x64_no_pdata_prologue = !self.unwind_row_interiors
-                            && pe_padding
+                            && had_pe_padding
                             && address.is_multiple_of(16)
                             && (suffix.starts_with(&[0x48, 0x89, 0x5c, 0x24])
                                 || suffix.starts_with(&[0x40, 0x53, 0x48, 0x83, 0xec])

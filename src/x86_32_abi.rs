@@ -247,6 +247,8 @@ pub(crate) struct CalleeStack {
     /// The XMM registers in which its code takes a value (`x86_32_results`),
     /// bit 0 for XMM0. Only the 0.2.5 outputs read it.
     pub taken: u8,
+    /// Whether the callee pops `st(0)` at entry (`_ftol` / `_ftol2` / `_ftol2_sse`).
+    pub consumes_st0: bool,
 }
 
 impl Default for CalleeStack {
@@ -269,6 +271,7 @@ impl Default for CalleeStack {
             guard: false,
             leaves: None,
             taken: 0,
+            consumes_st0: false,
         }
     }
 }
@@ -458,6 +461,9 @@ impl CalleeStack {
         if self.taken != 0 {
             words.push(format!("xmm={:#x}", self.taken));
         }
+        if self.consumes_st0 {
+            words.push("st0-in".to_owned());
+        }
         words
     }
 
@@ -470,6 +476,7 @@ impl CalleeStack {
                 "ecx" => summary.ecx = true,
                 "edx" => summary.edx = true,
                 "escapes" => summary.escapes = true,
+                "st0-in" => summary.consumes_st0 = true,
                 "restored" => summary.restored = true,
                 "caller-cleanup-first" => summary.caller_cleanup_first = true,
                 word => {
@@ -1007,8 +1014,42 @@ fn summarize_uncached(
         });
         summary.leaves = results.leaves;
         summary.taken = taken;
+        summary.consumes_st0 = callee_consumes_st0(graph);
     }
     (summary, reach)
+}
+
+/// Whether the callee expects an input already on top of the x87 stack and
+/// pops it (MSVC CRT `_ftol`, `_ftol2`, `_ftol2_sse`, `_CIsin`, etc.):
+/// checks if the first non-control x87 instruction along the entry path
+/// pops `st(0)` (`fstp`/`fistp`/`fisttp`) without any preceding push (`fld`/`fild`).
+fn callee_consumes_st0(graph: &FunctionGraph) -> bool {
+    let mut visited = 0usize;
+    for block in graph.blocks.iter().take(4) {
+        for record in &block.instructions {
+            visited += 1;
+            if visited > 64 {
+                return false;
+            }
+            let Some(insn) = decode(record) else {
+                continue;
+            };
+            match insn.mnemonic() {
+                Mnemonic::Fld
+                | Mnemonic::Fild
+                | Mnemonic::Fldz
+                | Mnemonic::Fld1
+                | Mnemonic::Fldpi
+                | Mnemonic::Fldl2t
+                | Mnemonic::Fldl2e
+                | Mnemonic::Fldlg2
+                | Mnemonic::Fldln2 => return false,
+                Mnemonic::Fstp | Mnemonic::Fistp | Mnemonic::Fisttp => return true,
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// The bytes of a graph that is one block, entered at its start, with no
@@ -1333,6 +1374,7 @@ fn infer_return_pops(
                     }
                     match (nested.pops, nested.inferred_pops) {
                         (Ok(bytes), _) | (_, Some(bytes)) => CallStep::Pops(i64::from(bytes)),
+                        (Err(reason), _) if reason == "no-return" => CallStep::NoReturn,
                         // Only v187 assumed a zero pop at the nesting
                         // limit. This direct target was never checked for
                         // probes or noreturn thunks. Enclosing retries
@@ -1566,15 +1608,27 @@ fn filler(instruction: &Instruction) -> bool {
 }
 
 /// The entry-relative offset of `[base + index + displacement]` when its
-/// base is the stack pointer or the frame pointer at a known depth.
+/// base is the stack pointer, frame pointer, or aligned-stack save register
+/// (`ebx`) at a known depth.
 fn frame_offset(state: &State, base: Register, index: Register, displacement: u64) -> Option<i64> {
-    offset_in_frame(state.esp, state.ebp, base, index, displacement)
+    offset_in_frame_with_ebx(state.esp, state.ebp, state.ebx, base, index, displacement)
 }
 
 /// [`frame_offset`] with the stack and the frame pointer at `esp` and `ebp`.
 fn offset_in_frame(
     esp: Option<i64>,
     ebp: Option<i64>,
+    base: Register,
+    index: Register,
+    displacement: u64,
+) -> Option<i64> {
+    offset_in_frame_with_ebx(esp, ebp, None, base, index, displacement)
+}
+
+fn offset_in_frame_with_ebx(
+    esp: Option<i64>,
+    ebp: Option<i64>,
+    ebx: Option<i64>,
     base: Register,
     index: Register,
     displacement: u64,
@@ -1586,6 +1640,7 @@ fn offset_in_frame(
     match base {
         Register::ESP => esp.map(|esp| esp + displacement),
         Register::EBP => ebp.map(|ebp| ebp + displacement),
+        Register::EBX => ebx.map(|ebx| ebx + displacement),
         _ => None,
     }
 }
@@ -1659,6 +1714,9 @@ pub(crate) struct State {
     esp: Option<i64>,
     /// The frame pointer, when it holds an entry-relative stack address.
     ebp: Option<i64>,
+    /// Callee-saved `ebx` when it holds an entry-relative stack address
+    /// (MSVC dynamic stack-alignment prologue: `push ebx; mov ebx, esp; and esp, -16`).
+    ebx: Option<i64>,
     /// Which registers' values from entry each register may hold (a bit per
     /// [`REGISTERS`] entry): its own until it is written, and what a pop
     /// loads ([`words::follow`]).
@@ -1681,6 +1739,7 @@ impl State {
         Self {
             esp: Some(0),
             ebp: None,
+            ebx: None,
             holds: std::array::from_fn(|index| 1 << index),
             written_bytes: [0; 8],
             slots: [None; 8],
@@ -1707,6 +1766,7 @@ impl State {
         let mut joined = Self {
             esp: same(self.esp, other.esp),
             ebp: same(self.ebp, other.ebp),
+            ebx: same(self.ebx, other.ebx),
             holds,
             written_bytes,
             slots,
@@ -1730,6 +1790,8 @@ pub(crate) enum CallStep {
     /// A frame helper: the stack pointer after the call is the one before
     /// it plus `esp`, the frame pointer that plus `ebp` (unknown for `None`).
     Frame { esp: i64, ebp: Option<i64> },
+    /// A call that does not return: execution does not continue past it.
+    NoReturn,
     /// The stack pointer after the call is not known to the walk.
     Unknown,
 }
@@ -1841,12 +1903,14 @@ fn walk(
             continue;
         };
         let mut last: Option<(&InstructionRecord, Instruction)> = None;
+        let mut noreturn_terminated = false;
         for (record, instruction) in block.instructions.iter().zip(&decoded[block_index]) {
             let Some(instruction) = instruction else {
                 // An instruction that does not decode: nothing is known
                 // after it.
                 state.esp = None;
                 state.ebp = None;
+                state.ebx = None;
                 state.slots = [None; 8];
                 state.frame.forget();
                 state.saves = None;
@@ -1880,6 +1944,10 @@ fn walk(
                 exits.insert(record.address, Exit::new(kind, &state));
                 report.returns.insert(record.address, state.esp);
             }
+            if step == Some(CallStep::NoReturn) {
+                noreturn_terminated = true;
+                break;
+            }
             transfer(
                 rule,
                 &mut factory,
@@ -1890,6 +1958,9 @@ fn walk(
                 record.address,
             );
             last = Some((record, *instruction));
+        }
+        if noreturn_terminated {
+            continue;
         }
         // A jump that leaves the graph: a tail call.
         if let Some((record, instruction)) = &last
@@ -2039,9 +2110,10 @@ fn transfer_registers(
         state.slots[index] = Some((slot, address));
     }
 
-    // The stack and frame pointers.
+    // The stack, frame, and dynamic-alignment (`ebx`) pointers.
     let esp_before = state.esp;
     let ebp_before = state.ebp;
+    let ebx_before = state.ebx;
     if let Some(step) = step {
         state.esp = match step {
             CallStep::Pops(pops) => esp_before.map(|esp| esp + pops),
@@ -2049,7 +2121,7 @@ fn transfer_registers(
                 state.ebp = ebp.and_then(|ebp| esp_before.map(|before| before + ebp));
                 esp_before.map(|before| before + esp)
             }
-            CallStep::Unknown => None,
+            CallStep::NoReturn | CallStep::Unknown => None,
         };
         return;
     }
@@ -2076,8 +2148,10 @@ fn transfer_registers(
         .then(|| instruction.op0_register());
     let writes_esp = written & (1 << ESP) != 0 || partly & (1 << ESP) != 0;
     let writes_ebp = written & (1 << 5) != 0 || partly & (1 << 5) != 0;
+    let writes_ebx = written & (1 << 3) != 0 || partly & (1 << 3) != 0;
     let explicit_esp = destination == Some(Register::ESP) && writes_esp;
     let explicit_ebp = destination == Some(Register::EBP) && writes_ebp;
+    let explicit_ebx = destination == Some(Register::EBX) && writes_ebx;
     let source_register =
         (instruction.op1_kind() == OpKind::Register).then(|| instruction.op1_register());
     let immediate = match instruction.op1_kind() {
@@ -2086,7 +2160,7 @@ fn transfer_registers(
         }
         _ => None,
     };
-    let lea_base = |state_esp: Option<i64>, state_ebp: Option<i64>| {
+    let lea_base = |state_esp: Option<i64>, state_ebp: Option<i64>, state_ebx: Option<i64>| {
         if instruction.mnemonic() != Mnemonic::Lea || instruction.memory_index() != Register::None {
             return None;
         }
@@ -2094,6 +2168,7 @@ fn transfer_registers(
         match instruction.memory_base() {
             Register::ESP => state_esp.map(|esp| esp + displacement),
             Register::EBP => state_ebp.map(|ebp| ebp + displacement),
+            Register::EBX => state_ebx.map(|ebx| ebx + displacement),
             _ => None,
         }
     };
@@ -2102,7 +2177,8 @@ fn transfer_registers(
             (Mnemonic::Add, None, Some(value)) => esp_before.map(|esp| esp + value),
             (Mnemonic::Sub, None, Some(value)) => esp_before.map(|esp| esp - value),
             (Mnemonic::Mov, Some(Register::EBP), _) => ebp_before,
-            (Mnemonic::Lea, _, _) => lea_base(esp_before, ebp_before),
+            (Mnemonic::Mov, Some(Register::EBX), _) => ebx_before,
+            (Mnemonic::Lea, _, _) => lea_base(esp_before, ebp_before, ebx_before),
             _ => None,
         };
     } else if writes_esp {
@@ -2118,13 +2194,26 @@ fn transfer_registers(
     if explicit_ebp {
         state.ebp = match (instruction.mnemonic(), source_register, immediate) {
             (Mnemonic::Mov, Some(Register::ESP), _) => esp_before,
-            (Mnemonic::Lea, _, _) => lea_base(esp_before, ebp_before),
+            (Mnemonic::Mov, Some(Register::EBX), _) => ebx_before,
+            (Mnemonic::Lea, _, _) => lea_base(esp_before, ebp_before, ebx_before),
             (Mnemonic::Add, None, Some(value)) => ebp_before.map(|ebp| ebp + value),
             (Mnemonic::Sub, None, Some(value)) => ebp_before.map(|ebp| ebp - value),
             _ => None,
         };
     } else if writes_ebp {
         state.ebp = None;
+    }
+    if explicit_ebx {
+        state.ebx = match (instruction.mnemonic(), source_register, immediate) {
+            (Mnemonic::Mov, Some(Register::ESP), _) => esp_before,
+            (Mnemonic::Mov, Some(Register::EBP), _) => ebp_before,
+            (Mnemonic::Lea, _, _) => lea_base(esp_before, ebp_before, ebx_before),
+            (Mnemonic::Add, None, Some(value)) => ebx_before.map(|ebx| ebx + value),
+            (Mnemonic::Sub, None, Some(value)) => ebx_before.map(|ebx| ebx - value),
+            _ => None,
+        };
+    } else if writes_ebx {
+        state.ebx = None;
     }
 }
 
@@ -2170,10 +2259,98 @@ impl ImportEvidence {
     };
 }
 
+/// Fixed Windows SDK ordinals for standard system DLLs (`WS2_32`, `OLEAUT32`,
+/// `COMCTL32`) whose ordinal numbers are part of the Win32 ABI contract.
+fn known_windows_ordinal_name(library: &str, ordinal: u16) -> Option<&'static str> {
+    let lib = library
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(library)
+        .to_ascii_lowercase();
+    let stem = lib.strip_suffix(".dll").unwrap_or(&lib);
+    match (stem, ordinal) {
+        // WS2_32.dll (WinSock2 fixed ABI ordinals)
+        ("ws2_32" | "wsock32", 1) => Some("accept"),
+        ("ws2_32" | "wsock32", 2) => Some("bind"),
+        ("ws2_32" | "wsock32", 3) => Some("closesocket"),
+        ("ws2_32" | "wsock32", 4) => Some("connect"),
+        ("ws2_32" | "wsock32", 5) => Some("getpeername"),
+        ("ws2_32" | "wsock32", 6) => Some("getsockname"),
+        ("ws2_32" | "wsock32", 7) => Some("getsockopt"),
+        ("ws2_32" | "wsock32", 8) => Some("htonl"),
+        ("ws2_32" | "wsock32", 9) => Some("htons"),
+        ("ws2_32" | "wsock32", 10) => Some("ioctlsocket"),
+        ("ws2_32" | "wsock32", 11) => Some("inet_addr"),
+        ("ws2_32" | "wsock32", 12) => Some("inet_ntoa"),
+        ("ws2_32" | "wsock32", 13) => Some("listen"),
+        ("ws2_32" | "wsock32", 14) => Some("ntohl"),
+        ("ws2_32" | "wsock32", 15) => Some("ntohs"),
+        ("ws2_32" | "wsock32", 16) => Some("recv"),
+        ("ws2_32" | "wsock32", 17) => Some("recvfrom"),
+        ("ws2_32" | "wsock32", 18) => Some("select"),
+        ("ws2_32" | "wsock32", 19) => Some("send"),
+        ("ws2_32" | "wsock32", 20) => Some("sendto"),
+        ("ws2_32" | "wsock32", 21) => Some("setsockopt"),
+        ("ws2_32" | "wsock32", 22) => Some("shutdown"),
+        ("ws2_32" | "wsock32", 23) => Some("socket"),
+        ("ws2_32" | "wsock32", 51) => Some("gethostbyaddr"),
+        ("ws2_32" | "wsock32", 52) => Some("gethostbyname"),
+        ("ws2_32" | "wsock32", 53) => Some("getprotobyname"),
+        ("ws2_32" | "wsock32", 54) => Some("getprotobynumber"),
+        ("ws2_32" | "wsock32", 55) => Some("getservbyname"),
+        ("ws2_32" | "wsock32", 56) => Some("getservbyport"),
+        ("ws2_32" | "wsock32", 57) => Some("gethostname"),
+        ("ws2_32" | "wsock32", 101) => Some("WSAAsyncSelect"),
+        ("ws2_32" | "wsock32", 102) => Some("WSAAsyncGetHostByAddr"),
+        ("ws2_32" | "wsock32", 103) => Some("WSAAsyncGetHostByName"),
+        ("ws2_32" | "wsock32", 104) => Some("WSAAsyncGetProtoByNumber"),
+        ("ws2_32" | "wsock32", 105) => Some("WSAAsyncGetProtoByName"),
+        ("ws2_32" | "wsock32", 106) => Some("WSAAsyncGetServByPort"),
+        ("ws2_32" | "wsock32", 107) => Some("WSAAsyncGetServByName"),
+        ("ws2_32" | "wsock32", 108) => Some("WSACancelAsyncRequest"),
+        ("ws2_32" | "wsock32", 109) => Some("WSASetBlockingHook"),
+        ("ws2_32" | "wsock32", 110) => Some("WSAUnhookBlockingHook"),
+        ("ws2_32" | "wsock32", 111) => Some("WSAGetLastError"),
+        ("ws2_32" | "wsock32", 112) => Some("WSASetLastError"),
+        ("ws2_32" | "wsock32", 113) => Some("WSACancelBlockingCall"),
+        ("ws2_32" | "wsock32", 114) => Some("WSAIsBlocking"),
+        ("ws2_32" | "wsock32", 115) => Some("WSAStartup"),
+        ("ws2_32" | "wsock32", 116) => Some("WSACleanup"),
+        ("ws2_32" | "wsock32", 151) => Some("__WSAFDIsSet"),
+        // OLEAUT32.dll fixed COM Automation ordinals
+        ("oleaut32", 2) => Some("SysAllocString"),
+        ("oleaut32", 4) => Some("SysAllocStringLen"),
+        ("oleaut32", 6) => Some("SysFreeString"),
+        ("oleaut32", 7) => Some("SysStringLen"),
+        ("oleaut32", 8) => Some("VariantInit"),
+        ("oleaut32", 9) => Some("VariantClear"),
+        ("oleaut32", 10) => Some("VariantCopy"),
+        ("oleaut32", 11) => Some("VariantCopyInd"),
+        ("oleaut32", 12) => Some("VariantChangeType"),
+        ("oleaut32", 147) => Some("VariantChangeTypeEx"),
+        ("oleaut32", 149) => Some("SysStringByteLen"),
+        ("oleaut32", 150) => Some("SysAllocStringByteLen"),
+        // COMCTL32.dll fixed subclass ordinals
+        ("comctl32", 410) => Some("SetWindowSubclass"),
+        ("comctl32", 411) => Some("GetWindowSubclass"),
+        ("comctl32", 412) => Some("RemoveWindowSubclass"),
+        ("comctl32", 413) => Some("DefSubclassProc"),
+        _ => None,
+    }
+}
+
 /// The convention of calls to an import, from an `@N` decoration of its
 /// name or its declared prototype.
 pub(crate) fn import_evidence(import: &PeImportTarget) -> Result<ImportEvidence, String> {
-    let Some(name) = import.name.as_ref().map(|name| name.text.as_str()) else {
+    let ordinal_name = import
+        .ordinal
+        .and_then(|ord| known_windows_ordinal_name(&import.library.text, ord));
+    let Some(name) = import
+        .name
+        .as_ref()
+        .map(|name| name.text.as_str())
+        .or(ordinal_name)
+    else {
         return Err("an import by ordinal has no prototype".to_owned());
     };
     let name = name.strip_prefix("__imp_").unwrap_or(name);
@@ -2224,6 +2401,24 @@ pub(crate) fn import_evidence(import: &PeImportTarget) -> Result<ImportEvidence,
         Some(&import.library.text),
         name,
     ) else {
+        // Common 32-bit Win32 kernel32 Interlocked* stdcall exports that are
+        // compiler intrinsics on x64 and thus absent from the x64-derived table.
+        let stdcall_words: Option<u16> = match name {
+            "InterlockedIncrement" | "InterlockedDecrement" => Some(1),
+            "InterlockedExchange" | "InterlockedExchangeAdd" => Some(2),
+            "InterlockedCompareExchange" => Some(3),
+            _ => None,
+        };
+        if let Some(n) = stdcall_words {
+            return Ok(ImportEvidence {
+                kind: I386Kind::Stdcall,
+                pops: n * 4,
+                words: Some(n as u8),
+                basis: I386Basis::ImportPrototype,
+                registers: 0,
+                reads: words::first_words(u32::from(n)),
+            });
+        }
         return Err(format!("import {name} has no decoration or prototype"));
     };
     let prototype = lookup.prototype;
@@ -2293,6 +2488,7 @@ pub(crate) fn model_calls(
     }
     let callees = callee_summaries(graph);
     let mut decisions: HashMap<u64, Result<Decision, String>> = HashMap::new();
+    let mut noreturn_calls: std::collections::HashSet<u64> = std::collections::HashSet::new();
     // The constants the pushes right before each call left at the call's
     // stack pointer, by offset.
     let mut pushed: HashMap<u64, Vec<(i64, u32)>> = HashMap::new();
@@ -2336,6 +2532,18 @@ pub(crate) fn model_calls(
                     .map(|code| (*address, code)),
                 _ => None,
             };
+            if let ControlTarget::Direct { address } = target
+                && record.pe_import.is_none()
+                && callees
+                    .get(address)
+                    .is_some_and(|callee| matches!(&callee.pops, Err(r) if r == "no-return"))
+            {
+                noreturn_calls.insert(record.address);
+            } else if let Some(import) = &record.pe_import
+                && noreturn_import(&import.target)
+            {
+                noreturn_calls.insert(record.address);
+            }
             let decision = match straight {
                 Some((entry, code)) if returns => Ok(Decision::Inline(entry, code)),
                 _ => decide(target, record, &callees, cleanup, returns).map(Decision::Call),
@@ -2349,56 +2557,165 @@ pub(crate) fn model_calls(
     if decisions.is_empty() {
         return 0;
     }
+    // Recover callee-clean (`__thiscall` / `__stdcall`) or 0-arg indirect call
+    // stack deltas when no explicit post-call `add esp` was present, then
+    // verify the result under the full stack-balance and join-consistency walk.
+    let inferred_indirect = infer_indirect_calls(graph, &mut decisions);
     // Follow the stack with the modeled calls: every return must find the
     // stack pointer at the return address, and joins must agree. A frame
     // helper's call is composed with what the walk knows at it.
-    let mut composed: HashMap<u64, Result<Vec<Effect>, String>> = HashMap::new();
-    let report = walk(
-        ReadRule::Before025,
-        graph,
-        &mut |record, instruction, state| match decisions.get(&record.address) {
-            Some(Ok(Decision::Call(call))) if call.kind == I386Kind::StackProbe => {
-                CallStep::Unknown
-            }
-            Some(Ok(Decision::Call(call))) => CallStep::Pops(i64::from(call.callee_pops)),
-            Some(Ok(Decision::Inline(entry, code))) => {
-                let site = inline::CallSite {
-                    ebp: state.esp.zip(state.ebp).map(|(esp, ebp)| ebp - esp),
-                    pushed: pushed.get(&record.address).cloned().unwrap_or_default(),
-                };
-                match inline::compose(
-                    *entry,
-                    code,
-                    record.address,
-                    record.size,
-                    &site,
-                    schema_version,
-                ) {
-                    Ok((effects, esp, ebp)) => {
-                        composed.insert(record.address, Ok(effects));
-                        CallStep::Frame { esp, ebp }
-                    }
-                    Err(reason) => {
-                        composed.insert(record.address, Err(reason));
+    let run_verify = |decisions: &HashMap<u64, Result<Decision, String>>| {
+        let mut composed: HashMap<u64, Result<Vec<Effect>, String>> = HashMap::new();
+        let report = walk(
+            ReadRule::Before025,
+            graph,
+            &mut |record, instruction, state| {
+                if noreturn_calls.contains(&record.address) {
+                    return CallStep::NoReturn;
+                }
+                match decisions.get(&record.address) {
+                    Some(Ok(Decision::Call(call))) if call.kind == I386Kind::StackProbe => {
                         CallStep::Unknown
                     }
+                    Some(Ok(Decision::Call(call))) => CallStep::Pops(i64::from(call.callee_pops)),
+                    Some(Ok(Decision::Inline(entry, code))) => {
+                        let site = inline::CallSite {
+                            ebp: state.esp.zip(state.ebp).map(|(esp, ebp)| ebp - esp),
+                            pushed: pushed.get(&record.address).cloned().unwrap_or_default(),
+                        };
+                        match inline::compose(
+                            *entry,
+                            code,
+                            record.address,
+                            record.size,
+                            &site,
+                            schema_version,
+                        ) {
+                            Ok((effects, esp, ebp)) => {
+                                composed.insert(record.address, Ok(effects));
+                                CallStep::Frame { esp, ebp }
+                            }
+                            Err(reason) => {
+                                composed.insert(record.address, Err(reason));
+                                CallStep::Unknown
+                            }
+                        }
+                    }
+                    None if instruction.op0_kind() == OpKind::NearBranch32
+                        && instruction.near_branch_target() == instruction.next_ip() =>
+                    {
+                        CallStep::Pops(-4)
+                    }
+                    _ => CallStep::Unknown,
                 }
-            }
-            None if instruction.op0_kind() == OpKind::NearBranch32
-                && instruction.near_branch_target() == instruction.next_ip() =>
-            {
-                CallStep::Pops(-4)
-            }
-            _ => CallStep::Unknown,
-        },
-        &mut |_, _, _| {},
-        &|_| false,
-        None,
-    );
-    let unbalanced = report
+            },
+            &mut |_, _, _| {},
+            &|_| false,
+            None,
+        );
+        (report, composed)
+    };
+    let (mut report, mut composed) = run_verify(&decisions);
+    let mut unbalanced = report
         .returns
         .values()
         .any(|esp| matches!(esp, Some(esp) if *esp != 0));
+    // If an inferred indirect call caused a join conflict or unbalanced return,
+    // first check if a single residual return delta uniquely pins it; otherwise
+    // revert the inferred indirect calls so proven direct calls stay intact.
+    if !inferred_indirect.is_empty() && (report.conflict || unbalanced) {
+        let mut fixed = false;
+        if inferred_indirect.len() == 1 && !report.conflict {
+            let addr = inferred_indirect[0];
+            let deltas: Vec<i64> = report
+                .returns
+                .values()
+                .filter_map(|&esp| esp.filter(|&d| d != 0))
+                .collect();
+            if !deltas.is_empty()
+                && deltas.iter().all(|&d| d == deltas[0])
+                && let Some(Ok(Decision::Call(call))) = decisions.get_mut(&addr)
+            {
+                let adjusted = i64::from(call.callee_pops) - deltas[0];
+                if (0..=64).contains(&adjusted) && adjusted % 4 == 0 {
+                    let prev = *call;
+                    call.callee_pops = adjusted as u16;
+                    call.stack_words = u8::try_from(adjusted / 4).ok();
+                    if adjusted == 0 && call.kind == I386Kind::Stdcall {
+                        call.kind = I386Kind::Cdecl;
+                    }
+                    let (retry_report, retry_composed) = run_verify(&decisions);
+                    let retry_unbalanced = retry_report
+                        .returns
+                        .values()
+                        .any(|esp| matches!(esp, Some(esp) if *esp != 0));
+                    if !retry_report.conflict && !retry_unbalanced {
+                        report = retry_report;
+                        composed = retry_composed;
+                        unbalanced = false;
+                        fixed = true;
+                    } else if let Some(Ok(Decision::Call(c))) = decisions.get_mut(&addr) {
+                        *c = prev;
+                    }
+                }
+            }
+        }
+        if !fixed {
+            // Try reverting inferred indirect calls one at a time (or adjusting
+            // to `callee_pops = 0`) when there are a few indirect calls, so one
+            // ambiguous site does not discard all clean virtual calls in the
+            // same function.
+            let saved_inferred: Vec<(u64, Result<Decision, String>)> = inferred_indirect
+                .iter()
+                .filter_map(|&a| decisions.get(&a).cloned().map(|d| (a, d)))
+                .collect();
+            if saved_inferred.len() <= 6 {
+                for &(addr, _) in &saved_inferred {
+                    let backup = decisions.get(&addr).cloned();
+                    decisions.insert(
+                        addr,
+                        Err(
+                            "an indirect call with no evidence of who removes its arguments"
+                                .to_owned(),
+                        ),
+                    );
+                    let (r, c) = run_verify(&decisions);
+                    let u = r
+                        .returns
+                        .values()
+                        .any(|esp| matches!(esp, Some(esp) if *esp != 0));
+                    if !r.conflict && !u {
+                        report = r;
+                        composed = c;
+                        unbalanced = false;
+                        fixed = true;
+                        break;
+                    }
+                    if let Some(b) = backup {
+                        decisions.insert(addr, b);
+                    }
+                }
+            }
+            if !fixed {
+                for addr in inferred_indirect {
+                    decisions.insert(
+                        addr,
+                        Err(
+                            "an indirect call with no evidence of who removes its arguments"
+                                .to_owned(),
+                        ),
+                    );
+                }
+                let (retry_report, retry_composed) = run_verify(&decisions);
+                report = retry_report;
+                composed = retry_composed;
+                unbalanced = report
+                    .returns
+                    .values()
+                    .any(|esp| matches!(esp, Some(esp) if *esp != 0));
+            }
+        }
+    }
     let failure = if report.conflict {
         Some("the stack depth disagrees where paths join under the modeled calls")
     } else if unbalanced {
@@ -2454,6 +2771,288 @@ enum Decision {
     Call(I386Call),
     /// A frame helper at this entry, with its code, composed exactly.
     Inline(u64, Vec<u8>),
+}
+
+/// Infer callee-clean (`__thiscall` / `__stdcall`) or 0-arg stack deltas for
+/// indirect calls that had no explicit post-call `add esp, N`. Returns the
+/// call addresses whose decisions were updated so the caller can verify them
+/// globally under `walk()` and safely revert on any conflict.
+fn infer_indirect_calls(
+    graph: &FunctionGraph,
+    decisions: &mut HashMap<u64, Result<Decision, String>>,
+) -> Vec<u64> {
+    let mut unresolved = Vec::new();
+    for (&addr, res) in decisions.iter() {
+        if matches!(res, Err(msg) if msg == "an indirect call with no evidence of who removes its arguments")
+        {
+            unresolved.push(addr);
+        }
+    }
+    if unresolved.is_empty() {
+        return Vec::new();
+    }
+    // Find which callee-saved registers are restored with `pop` before a return
+    // so we never mistake prologue register saves for call argument pushes.
+    let mut popped_saved: u8 = 0;
+    for block in &graph.blocks {
+        for record in &block.instructions {
+            if let Some(insn) = decode(record)
+                && insn.code() == Code::Pop_r32
+                && let Some(idx) = index_of(insn.op0_register())
+                && matches!(idx, 3 | 5 | 6 | 7)
+            {
+                popped_saved |= 1 << idx;
+            }
+        }
+    }
+
+    // Pre-scan the entry block's leading prologue to know which callee-saved
+    // registers (`ebx`/`esi`/`edi`) were ALREADY pushed at entry, so later
+    // blocks never mistake an argument `push esi` for a deferred register save.
+    let mut entry_saved: u8 = 0;
+    if let Some(entry_block) = graph.blocks.iter().find(|b| b.start == graph.entry) {
+        for record in entry_block.instructions.iter().take(12) {
+            let Some(insn) = decode(record) else { break };
+            if insn.code() == Code::Push_r32
+                && let Some(idx) = index_of(insn.op0_register())
+                && matches!(idx, 3 | 6 | 7)
+                && (popped_saved & (1 << idx)) != 0
+            {
+                entry_saved |= 1 << idx;
+                continue;
+            }
+            if matches!(
+                insn.flow_control(),
+                FlowControl::Call
+                    | FlowControl::IndirectCall
+                    | FlowControl::Return
+                    | FlowControl::ConditionalBranch
+                    | FlowControl::UnconditionalBranch
+                    | FlowControl::IndirectBranch
+            ) {
+                break;
+            }
+        }
+    }
+
+    let mut updated = Vec::new();
+    for block in &graph.blocks {
+        let is_entry = block.start == graph.entry;
+        // Track pending argument push bytes since the last steady point in
+        // this block (block start, prologue end, previous call, or stack fix).
+        let mut pending_push_bytes: i64 = 0;
+        let mut in_prologue = is_entry;
+        let mut saved_seen: u8 = if is_entry { 0 } else { entry_saved };
+        let mut ecx_loaded_since_steady = false;
+
+        for (index, record) in block.instructions.iter().enumerate() {
+            let Some(insn) = decode(record) else {
+                pending_push_bytes = 0;
+                in_prologue = false;
+                ecx_loaded_since_steady = false;
+                continue;
+            };
+            let mnem = insn.mnemonic();
+            // Skip prologue frame setup and callee-saved register pushes at the
+            // start of the entry block.
+            if in_prologue {
+                let is_prologue_push = insn.code() == Code::Push_r32
+                    && index_of(insn.op0_register()).is_some_and(|idx| {
+                        idx == 5
+                            || (matches!(idx, 3 | 6 | 7)
+                                && (popped_saved & (1 << idx)) != 0
+                                && (saved_seen & (1 << idx)) == 0)
+                    });
+                if is_prologue_push {
+                    if let Some(idx) = index_of(insn.op0_register()) {
+                        saved_seen |= 1 << idx;
+                    }
+                    continue;
+                }
+                let is_frame_setup = matches!(
+                    (mnem, insn.op0_kind(), insn.op0_register()),
+                    (
+                        Mnemonic::Mov,
+                        OpKind::Register,
+                        Register::EBP | Register::EBX
+                    ) | (
+                        Mnemonic::Sub | Mnemonic::And | Mnemonic::Add,
+                        OpKind::Register,
+                        Register::ESP
+                    )
+                ) || (mnem == Mnemonic::Mov
+                    && insn.op0_kind() == OpKind::Register
+                    && insn.op1_kind() == OpKind::Register
+                    && insn.op0_register() == insn.op1_register())
+                    || (mnem == Mnemonic::Mov
+                        && insn.op0_kind() == OpKind::Register
+                        && matches!(
+                            insn.op0_register(),
+                            Register::ESI | Register::EDI | Register::EBX
+                        )
+                        && insn.op1_kind() == OpKind::Register
+                        && insn.op1_register() == Register::ECX);
+                if is_frame_setup {
+                    continue;
+                }
+                in_prologue = false;
+            }
+
+            if matches!(
+                insn.flow_control(),
+                FlowControl::Call | FlowControl::IndirectCall
+            ) {
+                if unresolved.contains(&record.address) {
+                    // Check for a deferred `add esp, M` within the next few
+                    // non-call instructions in this block (MSVC sometimes moves
+                    // `eax` or tests a flag before cleaning up a cdecl call).
+                    let mut deferred_cleanup: Option<u16> = None;
+                    for later in block.instructions[index + 1..].iter().take(4) {
+                        let Some(next) = decode(later) else { break };
+                        if matches!(
+                            next.flow_control(),
+                            FlowControl::Call
+                                | FlowControl::IndirectCall
+                                | FlowControl::Return
+                                | FlowControl::ConditionalBranch
+                                | FlowControl::UnconditionalBranch
+                                | FlowControl::IndirectBranch
+                        ) {
+                            break;
+                        }
+                        if next.mnemonic() == Mnemonic::Push {
+                            break;
+                        }
+                        if next.mnemonic() == Mnemonic::Add
+                            && next.op0_kind() == OpKind::Register
+                            && next.op0_register() == Register::ESP
+                            && matches!(
+                                next.op1_kind(),
+                                OpKind::Immediate8to32 | OpKind::Immediate32
+                            )
+                        {
+                            let bytes = next.immediate(1) as i32;
+                            if bytes > 0 && bytes % 4 == 0 {
+                                deferred_cleanup = Some(bytes as u16);
+                            }
+                            break;
+                        }
+                    }
+
+                    let call = if let Some(clean) = deferred_cleanup {
+                        let words = u8::try_from(clean / 4).ok();
+                        I386Call {
+                            kind: if ecx_loaded_since_steady {
+                                I386Kind::Thiscall
+                            } else {
+                                I386Kind::Cdecl
+                            },
+                            callee_pops: 0,
+                            stack_words: words,
+                            basis: I386Basis::CallerCleanup,
+                            reads: None,
+                            edx_alone: false,
+                        }
+                    } else if pending_push_bytes >= 0
+                        && pending_push_bytes % 4 == 0
+                        && pending_push_bytes <= 64
+                    {
+                        let pops = pending_push_bytes as u16;
+                        let words = u8::try_from(pops / 4).ok();
+                        let kind = if ecx_loaded_since_steady {
+                            I386Kind::Thiscall
+                        } else if pops > 0 {
+                            I386Kind::Stdcall
+                        } else {
+                            I386Kind::Cdecl
+                        };
+                        I386Call {
+                            kind,
+                            callee_pops: pops,
+                            stack_words: words,
+                            basis: I386Basis::CallerCleanup,
+                            reads: None,
+                            edx_alone: false,
+                        }
+                    } else {
+                        pending_push_bytes = 0;
+                        ecx_loaded_since_steady = false;
+                        continue;
+                    };
+                    decisions.insert(record.address, Ok(Decision::Call(call)));
+                    updated.push(record.address);
+                    pending_push_bytes = 0;
+                    ecx_loaded_since_steady = false;
+                    continue;
+                }
+                // Any other call consumes its pushed arguments.
+                match decisions.get(&record.address) {
+                    Some(Ok(Decision::Call(c))) if c.callee_pops > 0 => {
+                        pending_push_bytes = (pending_push_bytes - i64::from(c.callee_pops)).max(0);
+                    }
+                    _ => {
+                        pending_push_bytes = 0;
+                    }
+                }
+                ecx_loaded_since_steady = false;
+                continue;
+            }
+
+            if insn.op_count() > 0
+                && insn.op0_kind() == OpKind::Register
+                && insn.op0_register() == Register::ECX
+                && matches!(
+                    mnem,
+                    Mnemonic::Mov | Mnemonic::Lea | Mnemonic::Xor | Mnemonic::Pop
+                )
+            {
+                ecx_loaded_since_steady = true;
+            }
+
+            let sp_inc = i64::from(insn.stack_pointer_increment());
+            if sp_inc < 0 {
+                // Skip deferred callee-saved register saves (`push ebx/esi/edi`
+                // in a non-entry block matched by a `pop` before return).
+                let is_deferred_save = insn.code() == Code::Push_r32
+                    && index_of(insn.op0_register()).is_some_and(|idx| {
+                        matches!(idx, 3 | 6 | 7)
+                            && (popped_saved & (1 << idx)) != 0
+                            && (saved_seen & (1 << idx)) == 0
+                    });
+                if is_deferred_save {
+                    if let Some(idx) = index_of(insn.op0_register()) {
+                        saved_seen |= 1 << idx;
+                    }
+                } else {
+                    // `push ...` adds `-sp_inc` argument bytes.
+                    pending_push_bytes += -sp_inc;
+                }
+            } else if sp_inc > 0 {
+                pending_push_bytes = (pending_push_bytes - sp_inc).max(0);
+            } else if insn.op_count() > 0
+                && insn.op0_kind() == OpKind::Register
+                && insn.op0_register() == Register::ESP
+            {
+                match (mnem, insn.op1_kind()) {
+                    (Mnemonic::Add, OpKind::Immediate8to32 | OpKind::Immediate32) => {
+                        let bytes = i64::from(insn.immediate(1) as i32);
+                        pending_push_bytes = (pending_push_bytes - bytes).max(0);
+                    }
+                    (Mnemonic::Sub, OpKind::Immediate8to32 | OpKind::Immediate32) => {
+                        // Stack-slot argument passing (`sub esp, N; mov [esp], ...` / `fstp [esp]`).
+                        let bytes = i64::from(insn.immediate(1) as i32);
+                        if bytes > 0 && bytes <= 64 {
+                            pending_push_bytes += bytes;
+                        }
+                    }
+                    _ => {
+                        pending_push_bytes = 0;
+                    }
+                }
+            }
+        }
+    }
+    updated
 }
 
 /// The constants the `push imm` instructions right before the call at
@@ -2584,14 +3183,14 @@ fn caller_cleanup(
     index: usize,
 ) -> Option<u16> {
     let following: Vec<&InstructionRecord> = if index + 1 < block.instructions.len() {
-        block.instructions[index + 1..].iter().take(2).collect()
+        block.instructions[index + 1..].iter().take(6).collect()
     } else {
         match block.successors.as_slice() {
             [next] => graph
                 .blocks
                 .iter()
                 .find(|other| other.start == *next)
-                .map(|other| other.instructions.iter().take(2).collect())
+                .map(|other| other.instructions.iter().take(6).collect())
                 .unwrap_or_default(),
             _ => Vec::new(),
         }
@@ -2604,34 +3203,58 @@ fn caller_cleanup(
                 Register::ECX | Register::EDX | Register::EAX
             )
     };
-    match (first.mnemonic(), first.op0_kind(), first.op0_register()) {
-        (Mnemonic::Add, OpKind::Register, Register::ESP)
-            if matches!(
-                first.op1_kind(),
-                OpKind::Immediate8to32 | OpKind::Immediate32
-            ) =>
-        {
-            let bytes = first.immediate(1) as i32;
-            (bytes > 0 && bytes % 4 == 0).then(|| bytes as u16)
-        }
-        (Mnemonic::Lea, OpKind::Register, Register::ESP)
-            if first.memory_base() == Register::ESP && first.memory_index() == Register::None =>
-        {
-            let bytes = first.memory_displacement32() as i32;
-            (bytes > 0 && bytes % 4 == 0).then(|| bytes as u16)
-        }
-        _ if is_pop_volatile(&first) => {
-            // `pop ecx` removes one argument; a second pop right after a
-            // second.
-            let second = following.get(1).and_then(|record| decode(record));
-            Some(if second.as_ref().is_some_and(is_pop_volatile) {
-                8
-            } else {
-                4
-            })
-        }
-        _ => None,
+    if is_pop_volatile(&first) {
+        // `pop ecx` removes one argument; a second pop right after a second.
+        let second = following.get(1).and_then(|record| decode(record));
+        return Some(if second.as_ref().is_some_and(is_pop_volatile) {
+            8
+        } else {
+            4
+        });
     }
+    // Scan up to 6 non-call, non-push, non-branch instructions after the call
+    // for `add esp, N` or `lea esp, [esp + N]`: MSVC frequently schedules 1..4
+    // register moves (`mov esi, eax; mov ecx, [edi+14h]`) before cleaning up
+    // a `__cdecl` call.
+    for record in &following {
+        let Some(insn) = decode(record) else {
+            break;
+        };
+        match (insn.mnemonic(), insn.op0_kind(), insn.op0_register()) {
+            (Mnemonic::Add, OpKind::Register, Register::ESP)
+                if matches!(
+                    insn.op1_kind(),
+                    OpKind::Immediate8to32 | OpKind::Immediate32
+                ) =>
+            {
+                let bytes = insn.immediate(1) as i32;
+                return (bytes > 0 && bytes % 4 == 0).then(|| bytes as u16);
+            }
+            (Mnemonic::Lea, OpKind::Register, Register::ESP)
+                if insn.memory_base() == Register::ESP && insn.memory_index() == Register::None =>
+            {
+                let bytes = insn.memory_displacement32() as i32;
+                return (bytes > 0 && bytes % 4 == 0).then(|| bytes as u16);
+            }
+            _ => {}
+        }
+        if matches!(
+            insn.flow_control(),
+            FlowControl::Call
+                | FlowControl::IndirectCall
+                | FlowControl::Return
+                | FlowControl::ConditionalBranch
+                | FlowControl::UnconditionalBranch
+                | FlowControl::IndirectBranch
+        ) || insn.stack_pointer_increment() != 0
+            || (insn.op_count() > 0
+                && insn.op0_kind() == OpKind::Register
+                && insn.op0_register() == Register::ESP)
+        {
+            break;
+        }
+    }
+    None
 }
 
 /// The convention of one call, or why it is not fixed.
