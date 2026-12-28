@@ -2463,6 +2463,30 @@ impl CallConvention {
             // pops, which the call instruction writes explicitly.
             // The control fields of MXCSR as on x86-64: no compiler loads
             // them again after a call.
+            // MSVC i386 `__chkstk` (`_alloca_probe`) only modifies `esp`, `eax`,
+            // and `eflags`; it preserves `ecx`, `edx`, `xmm*`, and x87 `st0..st7`
+            // in addition to the standard callee-saved registers.
+            Self::I386(call) if call.kind == crate::x86_32_abi::I386Kind::StackProbe => {
+                matches!(
+                    root,
+                    "esp"
+                        | "ebx"
+                        | "esi"
+                        | "edi"
+                        | "ebp"
+                        | "ecx"
+                        | "edx"
+                        | "mxcsr"
+                        | "st0"
+                        | "st1"
+                        | "st2"
+                        | "st3"
+                        | "st4"
+                        | "st5"
+                        | "st6"
+                        | "st7"
+                ) || root.starts_with("xmm")
+            }
             Self::I386(_) => matches!(root, "esp" | "ebx" | "esi" | "edi" | "ebp" | "mxcsr"),
             // AAPCS32 6.1.1: r4-r8, r10, r11 and SP are callee-saved, and r9
             // too unless the platform reserves it (then no callee changes
