@@ -3252,6 +3252,11 @@ impl Printer<'_> {
                     self.mips_division(line, id, &divide);
                 } else if self.repeated_constant(line, id) {
                 } else if let Some(IntrinsicDef::Value {
+                    op: super::hir::ValueOp::Float { op, format },
+                }) = function.intrinsics.get(*name as usize)
+                {
+                    self.canonical_float_value(line, id, *op, *format, args, min);
+                } else if let Some(IntrinsicDef::Value {
                     op: super::hir::ValueOp::PowerFloat { op, single },
                 }) = function.intrinsics.get(*name as usize)
                 {
@@ -3398,7 +3403,10 @@ impl Printer<'_> {
         let is_float_cmp = matches!(
             function.intrinsics.get(*name as usize),
             Some(IntrinsicDef::Value {
-                op: super::hir::ValueOp::PowerFloat {
+                op: super::hir::ValueOp::Float {
+                    op: super::hir::FloatOp::Compare,
+                    ..
+                } | super::hir::ValueOp::PowerFloat {
                     op: crate::ir::PowerFloatOp::CompareUnordered
                         | crate::ir::PowerFloatOp::CompareOrdered,
                     ..
@@ -3520,7 +3528,12 @@ impl Printer<'_> {
                 if parens {
                     line.text.push('(');
                 }
-                line.text.push_str("(double)(int)");
+                let cast = match function.value(arg).bits {
+                    16 => "(double)(int16_t)",
+                    64 => "(double)(int64_t)",
+                    _ => "(double)(int32_t)",
+                };
+                line.text.push_str(cast);
                 this.operand(line, arg, UNARY);
                 if parens {
                     line.text.push(')');
@@ -3534,7 +3547,7 @@ impl Printer<'_> {
                 if parens {
                     line.text.push('(');
                 }
-                if function.value(a).bits == 32 && rhs_kind == X87OperandKind::F32 {
+                if function.value(a).bits < 64 && rhs_kind != X87OperandKind::F64 {
                     emit_rhs(this, line, a, prec);
                 } else {
                     this.power_float_arg(line, a, prec);
@@ -3542,7 +3555,7 @@ impl Printer<'_> {
                 line.text.push(' ');
                 this.token(line, sym, TokenKind::Operator, value.origin, value.basis);
                 line.text.push(' ');
-                if function.value(b).bits == 32 && rhs_kind != X87OperandKind::F64 {
+                if function.value(b).bits < 64 && rhs_kind != X87OperandKind::F64 {
                     emit_rhs(this, line, b, prec + 1);
                 } else {
                     this.power_float_arg(line, b, prec + 1);
@@ -3745,6 +3758,20 @@ impl Printer<'_> {
                 self.power_float_arg(line, *b, TOP);
                 line.text.push(')');
             }
+            (X87FloatOp::RemNearest, [a, b]) => {
+                self.token(
+                    line,
+                    "remainder",
+                    TokenKind::Intrinsic,
+                    value.origin,
+                    value.basis,
+                );
+                line.text.push('(');
+                self.power_float_arg(line, *a, TOP);
+                line.text.push_str(", ");
+                self.power_float_arg(line, *b, TOP);
+                line.text.push(')');
+            }
             (X87FloatOp::Log2Mul, [y, x]) => {
                 let parens = MULTIPLY < min;
                 if parens {
@@ -3754,6 +3781,19 @@ impl Printer<'_> {
                 line.text.push_str(" * log2(");
                 self.power_float_arg(line, *x, TOP);
                 line.text.push(')');
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (X87FloatOp::Log2Plus1Mul, [y, x]) => {
+                let parens = MULTIPLY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                self.power_float_arg(line, *y, MULTIPLY);
+                line.text.push_str(" * log2(");
+                self.power_float_arg(line, *x, ADD);
+                line.text.push_str(" + 1.0)");
                 if parens {
                     line.text.push(')');
                 }
@@ -3779,6 +3819,421 @@ impl Printer<'_> {
                         line.text.push_str(", ");
                     }
                     self.power_float_arg(line, arg, TOP);
+                }
+                line.text.push(')');
+            }
+        }
+    }
+
+    /// When `value` is an inline 32-bit IEEE-754 `f64 -> f32` narrowing op
+    /// (`stfs`, `fstp dword`), return its underlying `f64` source operand so
+    /// raw stores can emit `*(float*)addr = src;` instead of `*(uint32_t*)addr = (float)src;`.
+    fn inline_f32_narrow_arg(&self, value: ValueId) -> Option<ValueId> {
+        if self.tree.var(value).is_some() || self.function.value(value).bits != 32 {
+            return None;
+        }
+        let Op::Intrinsic { name, args } = &self.function.value(value).op else {
+            return None;
+        };
+        let [src] = args.as_ref() else {
+            return None;
+        };
+        match self.function.intrinsics.get(*name as usize) {
+            Some(IntrinsicDef::Value {
+                op:
+                    super::hir::ValueOp::Float {
+                        op: super::hir::FloatOp::NarrowF64ToF32,
+                        ..
+                    }
+                    | super::hir::ValueOp::PowerFloat {
+                        op: crate::ir::PowerFloatOp::DoubleToSingle,
+                        ..
+                    }
+                    | super::hir::ValueOp::X87Float {
+                        op: crate::ir::X87FloatOp::ToF32,
+                        ..
+                    },
+            }) => Some(*src),
+            _ => None,
+        }
+    }
+
+    /// Unified C renderer for canonical architecture-independent scalar
+    /// IEEE-754 floating-point operations (`ValueOp::Float`).
+    fn canonical_float_value(
+        &mut self,
+        line: &mut Line,
+        id: ValueId,
+        op: super::hir::FloatOp,
+        format: super::hir::FloatFormat,
+        args: &[ValueId],
+        min: u8,
+    ) {
+        use super::hir::{FloatFormat, FloatOp};
+        let function = self.function;
+        let value = function.value(id);
+        let single = matches!(format, FloatFormat::F32 | FloatFormat::F32InF64);
+        let emit_bin =
+            |this: &mut Self, line: &mut Line, sym: &str, prec: u8, a: ValueId, b: ValueId| {
+                let parens = prec < min;
+                if parens {
+                    line.text.push('(');
+                }
+                this.power_float_arg(line, a, prec);
+                line.text.push(' ');
+                this.token(line, sym, TokenKind::Operator, value.origin, value.basis);
+                line.text.push(' ');
+                this.power_float_arg(line, b, prec + 1);
+                if parens {
+                    line.text.push(')');
+                }
+            };
+        match (op, args) {
+            (FloatOp::WidenF32ToF64, [arg]) => {
+                if self.tree.var(*arg).is_none()
+                    && let Op::Const(c) = function.value(*arg).op
+                    && let Some(text) = Self::format_f32_const(c.get() as u32)
+                {
+                    self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
+                    return;
+                }
+                if let Some(addr) = super::target_order::unwrap_load_address(
+                    function,
+                    *arg,
+                    32,
+                    self.summary.convention,
+                    |v| self.tree.var(v).is_some(),
+                ) {
+                    let parens = UNARY < min;
+                    if parens {
+                        line.text.push('(');
+                    }
+                    self.token(
+                        line,
+                        "*(float*)",
+                        TokenKind::Operator,
+                        value.origin,
+                        value.basis,
+                    );
+                    self.operand(line, addr, UNARY);
+                    if parens {
+                        line.text.push(')');
+                    }
+                    return;
+                }
+                let parens = UNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                line.text.push_str("(float)");
+                self.operand(line, *arg, UNARY);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (FloatOp::NarrowF64ToF32 | FloatOp::RoundToF32, [a]) => {
+                let parens = UNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                line.text.push_str("(float)");
+                self.power_float_arg(line, *a, UNARY);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (FloatOp::Add, [a, b]) => emit_bin(self, line, "+", ADD, *a, *b),
+            (FloatOp::Sub, [a, b]) => emit_bin(self, line, "-", ADD, *a, *b),
+            (FloatOp::Mul, [a, b]) => emit_bin(self, line, "*", MULTIPLY, *a, *b),
+            (FloatOp::Div, [a, b]) => emit_bin(self, line, "/", MULTIPLY, *a, *b),
+            (FloatOp::Fma | FloatOp::Fms, [a, c, b]) => {
+                let sym = if op == FloatOp::Fma { "+" } else { "-" };
+                let parens = ADD < min;
+                if parens {
+                    line.text.push('(');
+                }
+                self.power_float_arg(line, *a, MULTIPLY);
+                line.text.push_str(" * ");
+                self.power_float_arg(line, *c, MULTIPLY + 1);
+                line.text.push(' ');
+                self.token(line, sym, TokenKind::Operator, value.origin, value.basis);
+                line.text.push(' ');
+                self.power_float_arg(line, *b, ADD + 1);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (FloatOp::Fnma | FloatOp::Fnms, [a, c, b]) => {
+                let sym = if op == FloatOp::Fnma { "+" } else { "-" };
+                let parens = UNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                line.text.push_str("-(");
+                self.power_float_arg(line, *a, MULTIPLY);
+                line.text.push_str(" * ");
+                self.power_float_arg(line, *c, MULTIPLY + 1);
+                line.text.push(' ');
+                self.token(line, sym, TokenKind::Operator, value.origin, value.basis);
+                line.text.push(' ');
+                self.power_float_arg(line, *b, ADD + 1);
+                line.text.push(')');
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (FloatOp::Neg, [a]) => {
+                let parens = UNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                self.token(line, "-", TokenKind::Operator, value.origin, value.basis);
+                self.power_float_arg(line, *a, UNARY);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (FloatOp::Abs, [a]) => {
+                self.token(
+                    line,
+                    if single { "fabsf" } else { "fabs" },
+                    TokenKind::Intrinsic,
+                    value.origin,
+                    value.basis,
+                );
+                line.text.push('(');
+                self.power_float_arg(line, *a, TOP);
+                line.text.push(')');
+            }
+            (FloatOp::Sqrt, [a]) => {
+                self.token(
+                    line,
+                    if single { "sqrtf" } else { "sqrt" },
+                    TokenKind::Intrinsic,
+                    value.origin,
+                    value.basis,
+                );
+                line.text.push('(');
+                self.power_float_arg(line, *a, TOP);
+                line.text.push(')');
+            }
+            (FloatOp::SelectGeZero, [a, c, b]) => {
+                let parens = TERNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                self.power_float_arg(line, *a, RELATION + 1);
+                line.text.push_str(" >= 0.0 ? ");
+                self.power_float_arg(line, *c, TERNARY + 1);
+                line.text.push_str(" : ");
+                self.power_float_arg(line, *b, TERNARY + 1);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (FloatOp::RoundIntNearest, [a]) => {
+                self.token(
+                    line,
+                    "rint",
+                    TokenKind::Intrinsic,
+                    value.origin,
+                    value.basis,
+                );
+                line.text.push('(');
+                self.power_float_arg(line, *a, TOP);
+                line.text.push(')');
+            }
+            (FloatOp::FromSignedInt { src_bits }, [a]) => {
+                let parens = UNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                let ty = match (single, src_bits) {
+                    (true, 16) => "(float)(int16_t)",
+                    (true, 64) => "(float)(int64_t)",
+                    (true, _) => "(float)(int32_t)",
+                    (false, 16) => "(double)(int16_t)",
+                    (false, 64) => "(double)(int64_t)",
+                    (false, _) => "(double)(int32_t)",
+                };
+                line.text.push_str(ty);
+                self.operand(line, *a, UNARY);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (FloatOp::FromUnsignedInt { src_bits }, [a]) => {
+                let parens = UNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                let ty = match (single, src_bits) {
+                    (true, 16) => "(float)(uint16_t)",
+                    (true, 64) => "(float)(uint64_t)",
+                    (true, _) => "(float)(uint32_t)",
+                    (false, 16) => "(double)(uint16_t)",
+                    (false, 64) => "(double)(uint64_t)",
+                    (false, _) => "(double)(uint32_t)",
+                };
+                line.text.push_str(ty);
+                self.operand(line, *a, UNARY);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (FloatOp::ToSignedInt { dst_bits, .. }, [a]) => {
+                let parens = UNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                let cast = match dst_bits {
+                    16 => "(int16_t)",
+                    64 => "(int64_t)",
+                    _ => "(int32_t)",
+                };
+                line.text.push_str(cast);
+                self.power_float_arg(line, *a, UNARY);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (FloatOp::ToUnsignedInt { dst_bits, .. }, [a]) => {
+                let parens = UNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                let cast = match dst_bits {
+                    16 => "(uint16_t)",
+                    64 => "(uint64_t)",
+                    _ => "(uint32_t)",
+                };
+                line.text.push_str(cast);
+                self.power_float_arg(line, *a, UNARY);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (FloatOp::Sin, [a]) => {
+                self.token(line, "sin", TokenKind::Intrinsic, value.origin, value.basis);
+                line.text.push('(');
+                self.power_float_arg(line, *a, TOP);
+                line.text.push(')');
+            }
+            (FloatOp::Cos, [a]) => {
+                self.token(line, "cos", TokenKind::Intrinsic, value.origin, value.basis);
+                line.text.push('(');
+                self.power_float_arg(line, *a, TOP);
+                line.text.push(')');
+            }
+            (FloatOp::Tan, [a]) => {
+                self.token(line, "tan", TokenKind::Intrinsic, value.origin, value.basis);
+                line.text.push('(');
+                self.power_float_arg(line, *a, TOP);
+                line.text.push(')');
+            }
+            (FloatOp::Atan2, [y, x]) => {
+                self.token(
+                    line,
+                    "atan2",
+                    TokenKind::Intrinsic,
+                    value.origin,
+                    value.basis,
+                );
+                line.text.push('(');
+                self.power_float_arg(line, *y, TOP);
+                line.text.push_str(", ");
+                self.power_float_arg(line, *x, TOP);
+                line.text.push(')');
+            }
+            (FloatOp::Scale, [x, n]) => {
+                self.token(
+                    line,
+                    "ldexp",
+                    TokenKind::Intrinsic,
+                    value.origin,
+                    value.basis,
+                );
+                line.text.push('(');
+                self.power_float_arg(line, *x, TOP);
+                line.text.push_str(", (int)");
+                self.power_float_arg(line, *n, UNARY);
+                line.text.push(')');
+            }
+            (FloatOp::Rem, [a, b]) => {
+                self.token(
+                    line,
+                    "fmod",
+                    TokenKind::Intrinsic,
+                    value.origin,
+                    value.basis,
+                );
+                line.text.push('(');
+                self.power_float_arg(line, *a, TOP);
+                line.text.push_str(", ");
+                self.power_float_arg(line, *b, TOP);
+                line.text.push(')');
+            }
+            (FloatOp::RemNearest, [a, b]) => {
+                self.token(
+                    line,
+                    "remainder",
+                    TokenKind::Intrinsic,
+                    value.origin,
+                    value.basis,
+                );
+                line.text.push('(');
+                self.power_float_arg(line, *a, TOP);
+                line.text.push_str(", ");
+                self.power_float_arg(line, *b, TOP);
+                line.text.push(')');
+            }
+            (FloatOp::Log2Mul, [y, x]) => {
+                let parens = MULTIPLY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                self.power_float_arg(line, *y, MULTIPLY);
+                line.text.push_str(" * log2(");
+                self.power_float_arg(line, *x, TOP);
+                line.text.push(')');
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (FloatOp::Log2Plus1Mul, [y, x]) => {
+                let parens = MULTIPLY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                self.power_float_arg(line, *y, MULTIPLY);
+                line.text.push_str(" * log2(");
+                self.power_float_arg(line, *x, ADD);
+                line.text.push_str(" + 1.0)");
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (FloatOp::Exp2Minus1, [x]) => {
+                let parens = ADD < min;
+                if parens {
+                    line.text.push('(');
+                }
+                line.text.push_str("exp2(");
+                self.power_float_arg(line, *x, TOP);
+                line.text.push_str(") - 1.0");
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            _ => {
+                let name = format!("__float_{}", label(&op));
+                self.token(line, &name, TokenKind::Intrinsic, value.origin, value.basis);
+                line.text.push('(');
+                for (index, &arg) in args.iter().enumerate() {
+                    if index > 0 {
+                        line.text.push_str(", ");
+                    }
+                    self.power_float_arg(line, arg, TERNARY + 1);
                 }
                 line.text.push(')');
             }
@@ -3958,7 +4413,7 @@ impl Printer<'_> {
                     line.text.push(')');
                 }
             }
-            (PowerFloatOp::RoundToSingle, [a]) => {
+            (PowerFloatOp::RoundToSingle | PowerFloatOp::DoubleToSingle, [a]) => {
                 let parens = UNARY < min;
                 if parens {
                     line.text.push('(');
@@ -6428,9 +6883,19 @@ impl Printer<'_> {
                     // of anything else keeps the little-endian order.
                     match self.stored_value(*v) {
                         Some(shown) => {
+                            let float32_src = self.inline_f32_narrow_arg(shown);
+                            if float32_src.is_some() {
+                                self.stored_pointer = Some("float".to_owned());
+                            }
                             self.dereference(&mut line, id, bits, *addr);
+                            let used_float_deref =
+                                float32_src.is_some() && self.stored_pointer.take().is_none();
                             line.text.push_str(" = ");
-                            self.operand(&mut line, shown, TERNARY);
+                            if let (true, Some(src)) = (used_float_deref, float32_src) {
+                                self.power_float_arg(&mut line, src, TERNARY);
+                            } else {
+                                self.operand(&mut line, shown, TERNARY);
+                            }
                         }
                         None => {
                             let name = format!("__store_le{bits}");
@@ -6449,79 +6914,92 @@ impl Printer<'_> {
                     self.operand(&mut line, *v, UNARY);
                     self.pointer_ok = None;
                 } else if is_standard(bits) || bits == 128 {
-                    self.stored_pointer = self.library_spelling(*v);
-                    let stores_pointer = self.stored_pointer.is_some();
+                    let lib_ptr = self.library_spelling(*v);
+                    let float32_src = if lib_ptr.is_none() {
+                        self.inline_f32_narrow_arg(*v)
+                    } else {
+                        None
+                    };
+                    self.stored_pointer =
+                        lib_ptr.or_else(|| float32_src.map(|_| "float".to_owned()));
+                    let stores_pointer = self.stored_pointer.is_some() && float32_src.is_none();
                     self.dereference(&mut line, id, bits, *addr);
-                    let stores_pointer = stores_pointer && self.stored_pointer.take().is_none();
+                    let consumed_stored = self.stored_pointer.take().is_none();
+                    let stores_pointer = stores_pointer && consumed_stored;
+                    let used_float_deref = float32_src.is_some() && consumed_stored;
                     line.text.push_str(" = ");
-                    // A field keeps its declared type; a plain store is of
-                    // the access's unsigned width.
-                    let field = self.library_field(*addr, bits).is_some();
-                    let width =
-                        matches!(bits, 32 | 64) || (self.inferred_types && matches!(bits, 8 | 16));
-                    // The propagated-types layer: a slot or global of a
-                    // library type or `const char *` is given its values
-                    // as that type.
-                    let named_type = self
-                        .decls
-                        .named_access(*addr, bits)
-                        .and_then(|(index, _)| self.decls.named_types.get(&index))
-                        .filter(|_| self.propagated_types);
-                    // The cast-types layer: a slot or global declared an
-                    // inferred pointer is given its values as that pointer.
-                    let named_decl = self
-                        .decls
-                        .named_access(*addr, bits)
-                        .and_then(|(index, _)| self.decls.named_decls.get(&index))
-                        .filter(|_| self.cast_types);
-                    // The argument-slots layer: a stack argument declared a
-                    // pointer is given its values as one.
-                    let argument = self
-                        .decls
-                        .argument_access(*addr, bits)
-                        .and_then(|(slot, _)| slot.decl.as_ref());
-                    let library_slot = self
-                        .decls
-                        .named_access(*addr, bits)
-                        .map(|(index, _)| index)
-                        .filter(|index| self.decls.library_slots.contains_key(index));
-                    let dest = if stores_pointer {
-                        Dest::Pointer
-                    } else if let Some(index) = library_slot {
-                        Dest::SlotPointer(index)
-                    } else if let Some(&decl) = named_decl.or(argument) {
-                        match decl {
-                            super::inferred_types::Decl::Struct(index) => {
-                                Dest::StructPointer(index)
-                            }
-                            super::inferred_types::Decl::Pointer(width) => {
-                                Dest::TypedPointer(width)
-                            }
-                            _ => Dest::Other,
-                        }
-                    } else if let Some(ty) = named_type {
-                        if ty.ends_with('*') {
+                    if let (true, Some(src)) = (used_float_deref, float32_src) {
+                        self.power_float_arg(&mut line, src, TERNARY);
+                    } else {
+                        // A field keeps its declared type; a plain store is of
+                        // the access's unsigned width.
+                        let field = self.library_field(*addr, bits).is_some();
+                        let width = matches!(bits, 32 | 64)
+                            || (self.inferred_types && matches!(bits, 8 | 16));
+                        // The propagated-types layer: a slot or global of a
+                        // library type or `const char *` is given its values
+                        // as that type.
+                        let named_type = self
+                            .decls
+                            .named_access(*addr, bits)
+                            .and_then(|(index, _)| self.decls.named_types.get(&index))
+                            .filter(|_| self.propagated_types);
+                        // The cast-types layer: a slot or global declared an
+                        // inferred pointer is given its values as that pointer.
+                        let named_decl = self
+                            .decls
+                            .named_access(*addr, bits)
+                            .and_then(|(index, _)| self.decls.named_decls.get(&index))
+                            .filter(|_| self.cast_types);
+                        // The argument-slots layer: a stack argument declared a
+                        // pointer is given its values as one.
+                        let argument = self
+                            .decls
+                            .argument_access(*addr, bits)
+                            .and_then(|(slot, _)| slot.decl.as_ref());
+                        let library_slot = self
+                            .decls
+                            .named_access(*addr, bits)
+                            .map(|(index, _)| index)
+                            .filter(|index| self.decls.library_slots.contains_key(index));
+                        let dest = if stores_pointer {
                             Dest::Pointer
+                        } else if let Some(index) = library_slot {
+                            Dest::SlotPointer(index)
+                        } else if let Some(&decl) = named_decl.or(argument) {
+                            match decl {
+                                super::inferred_types::Decl::Struct(index) => {
+                                    Dest::StructPointer(index)
+                                }
+                                super::inferred_types::Decl::Pointer(width) => {
+                                    Dest::TypedPointer(width)
+                                }
+                                _ => Dest::Other,
+                            }
+                        } else if let Some(ty) = named_type {
+                            if ty.ends_with('*') {
+                                Dest::Pointer
+                            } else {
+                                Dest::Other
+                            }
+                        } else if let Some(pointee) = self.pointer_field(*addr, bits) {
+                            // A field that points to a recovered structure.
+                            Dest::StructPointer(pointee)
+                        } else if self.readable_text && !field && width {
+                            Dest::Unsigned(bits)
                         } else {
                             Dest::Other
-                        }
-                    } else if let Some(pointee) = self.pointer_field(*addr, bits) {
-                        // A field that points to a recovered structure.
-                        Dest::StructPointer(pointee)
-                    } else if self.readable_text && !field && width {
-                        Dest::Unsigned(bits)
-                    } else {
-                        Dest::Other
-                    };
-                    // The use-types layer: a function's address given to a
-                    // code-pointer slot is the function designator.
-                    let code =
-                        named_type.is_some_and(|ty| ty == super::inferred_types::CODE_POINTER_TYPE);
-                    if !self.scalar_store(&mut line, id, *v) {
-                        if self.pointer_member(*addr, bits) {
-                            self.give_pointer_member(&mut line, *v);
-                        } else if !(code && self.code_designator(&mut line, *v)) {
-                            self.give(&mut line, *v, dest, TERNARY, false);
+                        };
+                        // The use-types layer: a function's address given to a
+                        // code-pointer slot is the function designator.
+                        let code = named_type
+                            .is_some_and(|ty| ty == super::inferred_types::CODE_POINTER_TYPE);
+                        if !self.scalar_store(&mut line, id, *v) {
+                            if self.pointer_member(*addr, bits) {
+                                self.give_pointer_member(&mut line, *v);
+                            } else if !(code && self.code_designator(&mut line, *v)) {
+                                self.give(&mut line, *v, dest, TERNARY, false);
+                            }
                         }
                     }
                 } else {

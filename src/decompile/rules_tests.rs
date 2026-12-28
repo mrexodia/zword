@@ -2290,6 +2290,10 @@ fn every_rule_keeps_the_value_on_all_8_bit_inputs() {
                 | COND_X86_BIT_TEST
                 | COND_COMPARE_EXCHANGE
                 | BIT_TEST_UPDATE
+                | FOLD_FLOAT_CONST
+                | FLOAT_NEG_NEG
+                | FLOAT_ABS_ABS
+                | FOLD_FLOAT_COMPARE
         ) {
             continue;
         }
@@ -2386,6 +2390,10 @@ fn every_rule_keeps_the_value_on_100_000_random_inputs_per_width() {
                 | COND_X86_BIT_TEST
                 | COND_COMPARE_EXCHANGE
                 | BIT_TEST_UPDATE
+                | FOLD_FLOAT_CONST
+                | FLOAT_NEG_NEG
+                | FLOAT_ABS_ABS
+                | FOLD_FLOAT_COMPARE
         ) {
             continue;
         }
@@ -3271,4 +3279,140 @@ fn bitwise_mask_absorption_and_low_extract_drop_dead_high_bits() {
     );
     assert!(check_traces("bitwise mask absorb", &ir, &output) > 0);
     check_citations("bitwise mask absorb", &output);
+}
+
+#[test]
+fn canonical_float_rules_fold_constants_and_identities() {
+    use crate::decompile::ssa_build::tests::{block, function, location};
+    use crate::ir::{PowerFloatOp, Value, X87FloatOp, X87OperandKind};
+
+    // PowerPC: fadds f1, 1.5, 2.25 => folds to 3.75; fcmpu cr0, 3.75, NaN => Uno=1, Olt=0.
+    let f1 = location("ppc_f1", 0, 64);
+    let ir_const = function(vec![block(
+        0,
+        &[],
+        vec![
+            Effect::PowerFloat {
+                op: PowerFloatOp::Add,
+                single: true,
+                operands: vec![
+                    Value::Constant {
+                        value: 1.5f64.to_bits(),
+                        bits: 64,
+                    },
+                    Value::Constant {
+                        value: 2.25f64.to_bits(),
+                        bits: 64,
+                    },
+                ],
+                destination: Some(f1.clone()),
+                cr_field: None,
+                byte_swap_dest: false,
+            },
+            Effect::PowerFloat {
+                op: PowerFloatOp::CompareUnordered,
+                single: false,
+                operands: vec![
+                    Value::Read {
+                        location: Box::new(f1),
+                    },
+                    Value::Constant {
+                        value: f64::NAN.to_bits(),
+                        bits: 64,
+                    },
+                ],
+                destination: None,
+                cr_field: Some(0),
+                byte_swap_dest: false,
+            },
+            Effect::Write {
+                destination: location("ppc_r3", 0, 64),
+                value: Value::Extend {
+                    value: Box::new(Value::Read {
+                        location: Box::new(location("ppc_cr0_so", 0, 1)),
+                    }),
+                    bits: 64,
+                    signed: false,
+                },
+                zero_extend_upper: false,
+            },
+            Effect::Return { stack_pop_bytes: 0 },
+        ],
+    )]);
+    let mut hir_const = super::super::ssa_build::build(
+        &ir_const,
+        &super::super::ssa_build::BuildOptions::default(),
+    )
+    .unwrap()
+    .function;
+    let stats_const =
+        super::super::simplify::run(&mut hir_const, &super::super::simplify::Options::default());
+    assert!(
+        stats_const.fired(FOLD_FLOAT_CONST) > 0,
+        "expected FOLD_FLOAT_CONST to fire"
+    );
+    assert!(
+        stats_const.fired(FOLD_FLOAT_COMPARE) > 0,
+        "expected FOLD_FLOAT_COMPARE to fire"
+    );
+
+    // x87: fchs; fchs => identity; fabs; fabs => single fabs.
+    let st0 = location("st0", 0, 64);
+    let ir_id = function(vec![block(
+        0,
+        &[],
+        vec![
+            Effect::X87Float {
+                op: X87FloatOp::Negate,
+                operands: vec![Value::Read {
+                    location: Box::new(st0.clone()),
+                }],
+                destination: Some(st0.clone()),
+                writes_flags: false,
+                rhs_kind: X87OperandKind::F64,
+            },
+            Effect::X87Float {
+                op: X87FloatOp::Negate,
+                operands: vec![Value::Read {
+                    location: Box::new(st0.clone()),
+                }],
+                destination: Some(st0.clone()),
+                writes_flags: false,
+                rhs_kind: X87OperandKind::F64,
+            },
+            Effect::X87Float {
+                op: X87FloatOp::Abs,
+                operands: vec![Value::Read {
+                    location: Box::new(st0.clone()),
+                }],
+                destination: Some(st0.clone()),
+                writes_flags: false,
+                rhs_kind: X87OperandKind::F64,
+            },
+            Effect::X87Float {
+                op: X87FloatOp::Abs,
+                operands: vec![Value::Read {
+                    location: Box::new(st0.clone()),
+                }],
+                destination: Some(st0),
+                writes_flags: false,
+                rhs_kind: X87OperandKind::F64,
+            },
+            Effect::Return { stack_pop_bytes: 0 },
+        ],
+    )]);
+    let mut hir_id =
+        super::super::ssa_build::build(&ir_id, &super::super::ssa_build::BuildOptions::default())
+            .unwrap()
+            .function;
+    let stats_id =
+        super::super::simplify::run(&mut hir_id, &super::super::simplify::Options::default());
+    assert!(
+        stats_id.fired(FLOAT_NEG_NEG) > 0,
+        "expected FLOAT_NEG_NEG to fire"
+    );
+    assert!(
+        stats_id.fired(FLOAT_ABS_ABS) > 0,
+        "expected FLOAT_ABS_ABS to fire"
+    );
 }

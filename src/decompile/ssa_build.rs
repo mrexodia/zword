@@ -3072,9 +3072,15 @@ impl<S: Sink> Lower<'_, S> {
                 operands,
                 destination,
                 cr_field,
-            } if !(destination.is_some() && cr_field.is_some()) => {
-                self.power_float(*op, *single, operands, destination.as_ref(), *cr_field)
-            }
+                byte_swap_dest,
+            } if !(destination.is_some() && cr_field.is_some()) => self.power_float(
+                *op,
+                *single,
+                operands,
+                destination.as_ref(),
+                *cr_field,
+                *byte_swap_dest,
+            ),
             Effect::PowerVector {
                 operands,
                 destination,
@@ -3086,8 +3092,9 @@ impl<S: Sink> Lower<'_, S> {
         }
     }
 
-    /// Lower an x87 FPU floating-point operation with every operand evaluated
-    /// as an SSA value in exact instruction order.
+    /// Lower an x87 FPU floating-point operation into canonical `ValueOp::Float`
+    /// where IEEE-754 semantics are architecture-independent, keeping x87-only
+    /// status-word / 80-bit operations in `ValueOp::X87Float`.
     fn x87_float(
         &mut self,
         op: crate::ir::X87FloatOp,
@@ -3096,26 +3103,121 @@ impl<S: Sink> Lower<'_, S> {
         destination: Option<&Location>,
         writes_flags: bool,
     ) -> Result<(), Stop> {
+        use super::hir::{FloatFormat, FloatOp};
+        use crate::ir::{X87FloatOp, X87OperandKind};
+
         let mut args = Vec::with_capacity(operands.len());
         for operand in operands {
             args.push(self.value(operand, 0)?);
         }
+        // Promote narrow memory operands (`f32` or 16/32-bit signed int) into
+        // explicit canonical `f64` SSA conversions for arithmetic & compares,
+        // eliminating implicit `rhs_kind` side-channels in HIR.
+        let promote_narrow = matches!(
+            op,
+            X87FloatOp::Add
+                | X87FloatOp::Subtract
+                | X87FloatOp::Multiply
+                | X87FloatOp::Divide
+                | X87FloatOp::CompareFlags
+                | X87FloatOp::CompareStatus
+        );
+        if promote_narrow && rhs_kind != X87OperandKind::F64 {
+            for arg in &mut args {
+                if arg.bits < 64 {
+                    let conv = match rhs_kind {
+                        X87OperandKind::F32 => FloatOp::WidenF32ToF64,
+                        X87OperandKind::SignedInt => FloatOp::FromSignedInt { src_bits: arg.bits },
+                        X87OperandKind::F64 => unreachable!(),
+                    };
+                    *arg = self.value_op(
+                        ValueOp::Float {
+                            op: conv,
+                            format: FloatFormat::F64,
+                        },
+                        &[*arg],
+                        64,
+                    )?;
+                }
+            }
+        }
+        let dest_bits = match destination {
+            Some(Location::Register { slice }) => u16::from(slice.bits),
+            Some(Location::Memory { bits, .. }) => *bits,
+            None => 32,
+        };
+        let canonical = match op {
+            X87FloatOp::FromF32 => Some((FloatOp::WidenF32ToF64, FloatFormat::F64)),
+            X87FloatOp::ToF32 => Some((FloatOp::NarrowF64ToF32, FloatFormat::F32)),
+            X87FloatOp::FromSignedInt => Some((
+                FloatOp::FromSignedInt {
+                    src_bits: args.first().map_or(32, |a| a.bits),
+                },
+                FloatFormat::F64,
+            )),
+            X87FloatOp::ToSignedInt => Some((
+                FloatOp::ToSignedInt {
+                    dst_bits: dest_bits,
+                    trunc: false,
+                    sign_extend_64: false,
+                },
+                FloatFormat::F64,
+            )),
+            X87FloatOp::ToSignedIntTrunc => Some((
+                FloatOp::ToSignedInt {
+                    dst_bits: dest_bits,
+                    trunc: true,
+                    sign_extend_64: false,
+                },
+                FloatFormat::F64,
+            )),
+            X87FloatOp::Add => Some((FloatOp::Add, FloatFormat::F64)),
+            X87FloatOp::Subtract => Some((FloatOp::Sub, FloatFormat::F64)),
+            X87FloatOp::Multiply => Some((FloatOp::Mul, FloatFormat::F64)),
+            X87FloatOp::Divide => Some((FloatOp::Div, FloatFormat::F64)),
+            X87FloatOp::Abs => Some((FloatOp::Abs, FloatFormat::F64)),
+            X87FloatOp::Negate => Some((FloatOp::Neg, FloatFormat::F64)),
+            X87FloatOp::Sqrt => Some((FloatOp::Sqrt, FloatFormat::F64)),
+            X87FloatOp::RoundInt => Some((FloatOp::RoundIntNearest, FloatFormat::F64)),
+            X87FloatOp::Scale => Some((FloatOp::Scale, FloatFormat::F64)),
+            X87FloatOp::Sin => Some((FloatOp::Sin, FloatFormat::F64)),
+            X87FloatOp::Cos => Some((FloatOp::Cos, FloatFormat::F64)),
+            X87FloatOp::Tan => Some((FloatOp::Tan, FloatFormat::F64)),
+            X87FloatOp::Atan2 => Some((FloatOp::Atan2, FloatFormat::F64)),
+            X87FloatOp::Log2Mul => Some((FloatOp::Log2Mul, FloatFormat::F64)),
+            X87FloatOp::Log2Plus1Mul => Some((FloatOp::Log2Plus1Mul, FloatFormat::F64)),
+            X87FloatOp::Exp2Minus1 => Some((FloatOp::Exp2Minus1, FloatFormat::F64)),
+            X87FloatOp::Rem => Some((FloatOp::Rem, FloatFormat::F64)),
+            X87FloatOp::RemNearest => Some((FloatOp::RemNearest, FloatFormat::F64)),
+            X87FloatOp::CompareFlags => Some((FloatOp::Compare, FloatFormat::F64)),
+            X87FloatOp::FromF80
+            | X87FloatOp::ToF80
+            | X87FloatOp::CompareStatus
+            | X87FloatOp::ExamineStatus => None,
+        };
+        let value_op = match canonical {
+            Some((fop, format)) => ValueOp::Float { op: fop, format },
+            None => ValueOp::X87Float {
+                op,
+                rhs_kind: if promote_narrow {
+                    X87OperandKind::F64
+                } else {
+                    rhs_kind
+                },
+            },
+        };
         if writes_flags {
-            let cmp = self.value_op(ValueOp::X87Float { op, rhs_kind }, &args, 32)?;
+            let cmp = self.value_op(value_op, &args, 32)?;
             let var = self.sink.var(&Variable::Flags)?;
             return self.sink.write(var, cmp);
         }
         match destination {
             Some(Location::Register { slice }) => {
-                let result = self.value_op(
-                    ValueOp::X87Float { op, rhs_kind },
-                    &args,
-                    u16::from(slice.bits),
-                )?;
+                let result = self.value_op(value_op, &args, u16::from(slice.bits))?;
                 self.write_slice(slice, result, false)
             }
             Some(Location::Memory { address, bits }) => {
-                let result = self.value_op(ValueOp::X87Float { op, rhs_kind }, &args, *bits)?;
+                let result = self.value_op(value_op, &args, *bits)?;
                 let result = self.fit(result, *bits)?;
                 let addr = self.address(address)?;
                 self.store(addr, result)
@@ -3124,32 +3226,150 @@ impl<S: Sink> Lower<'_, S> {
         }
     }
 
-    /// Lower a PowerPC scalar floating-point operation with every operand
-    /// evaluated as a real SSA value in instruction order (preserving memory
-    /// addresses, offsets, and repeated operands). Comparisons emit
-    /// `Op::FloatCmp` into the target CR field bits.
+    /// Lower a PowerPC scalar floating-point operation into canonical
+    /// `ValueOp::Float` where IEEE-754 semantics are architecture-independent,
+    /// keeping hardware estimates (`fre`/`fres`/`frsqrte`) and FPSCR moves in
+    /// `ValueOp::PowerFloat`.
     fn power_float(
         &mut self,
         op: crate::ir::PowerFloatOp,
         single: bool,
         operands: &[Value],
-        destination: Option<&RegisterSlice>,
+        destination: Option<&Location>,
         cr_field: Option<u8>,
+        byte_swap_dest: bool,
     ) -> Result<(), Stop> {
+        use super::hir::{FloatFormat, FloatOp};
+        use crate::ir::PowerFloatOp;
+
         let mut args = Vec::with_capacity(operands.len());
         for operand in operands {
             args.push(self.value(operand, 0)?);
         }
-        if let Some(slice) = destination {
-            let result = self.value_op(
-                ValueOp::PowerFloat { op, single },
-                &args,
-                u16::from(slice.bits),
-            )?;
-            return self.write_slice(slice, result, false);
+        let fmt = if single {
+            FloatFormat::F32InF64
+        } else {
+            FloatFormat::F64
+        };
+        let value_op = match op {
+            PowerFloatOp::Add => ValueOp::Float {
+                op: FloatOp::Add,
+                format: fmt,
+            },
+            PowerFloatOp::Subtract => ValueOp::Float {
+                op: FloatOp::Sub,
+                format: fmt,
+            },
+            PowerFloatOp::Multiply => ValueOp::Float {
+                op: FloatOp::Mul,
+                format: fmt,
+            },
+            PowerFloatOp::Divide => ValueOp::Float {
+                op: FloatOp::Div,
+                format: fmt,
+            },
+            PowerFloatOp::MultiplyAdd => ValueOp::Float {
+                op: FloatOp::Fma,
+                format: fmt,
+            },
+            PowerFloatOp::MultiplySubtract => ValueOp::Float {
+                op: FloatOp::Fms,
+                format: fmt,
+            },
+            PowerFloatOp::NegatedMultiplyAdd => ValueOp::Float {
+                op: FloatOp::Fnma,
+                format: fmt,
+            },
+            PowerFloatOp::NegatedMultiplySubtract => ValueOp::Float {
+                op: FloatOp::Fnms,
+                format: fmt,
+            },
+            PowerFloatOp::SquareRoot => ValueOp::Float {
+                op: FloatOp::Sqrt,
+                format: fmt,
+            },
+            PowerFloatOp::Select => ValueOp::Float {
+                op: FloatOp::SelectGeZero,
+                format: FloatFormat::F64,
+            },
+            PowerFloatOp::RoundToSingle => ValueOp::Float {
+                op: FloatOp::RoundToF32,
+                format: FloatFormat::F32InF64,
+            },
+            PowerFloatOp::SingleToDouble => ValueOp::Float {
+                op: FloatOp::WidenF32ToF64,
+                format: FloatFormat::F64,
+            },
+            PowerFloatOp::DoubleToSingle => ValueOp::Float {
+                op: FloatOp::NarrowF64ToF32,
+                format: FloatFormat::F32,
+            },
+            PowerFloatOp::FromSignedInt64 => ValueOp::Float {
+                op: FloatOp::FromSignedInt { src_bits: 64 },
+                format: fmt,
+            },
+            PowerFloatOp::FromUnsignedInt64 => ValueOp::Float {
+                op: FloatOp::FromUnsignedInt { src_bits: 64 },
+                format: fmt,
+            },
+            PowerFloatOp::ToSignedInt64 => ValueOp::Float {
+                op: FloatOp::ToSignedInt {
+                    dst_bits: 64,
+                    trunc: true,
+                    sign_extend_64: false,
+                },
+                format: FloatFormat::F64,
+            },
+            PowerFloatOp::ToUnsignedInt64 => ValueOp::Float {
+                op: FloatOp::ToUnsignedInt {
+                    dst_bits: 64,
+                    trunc: true,
+                },
+                format: FloatFormat::F64,
+            },
+            PowerFloatOp::ToSignedInt32 => ValueOp::Float {
+                op: FloatOp::ToSignedInt {
+                    dst_bits: 32,
+                    trunc: true,
+                    sign_extend_64: true,
+                },
+                format: FloatFormat::F64,
+            },
+            PowerFloatOp::ToUnsignedInt32 => ValueOp::Float {
+                op: FloatOp::ToUnsignedInt {
+                    dst_bits: 32,
+                    trunc: true,
+                },
+                format: FloatFormat::F64,
+            },
+            PowerFloatOp::CompareUnordered | PowerFloatOp::CompareOrdered => ValueOp::Float {
+                op: FloatOp::Compare,
+                format: FloatFormat::F64,
+            },
+            PowerFloatOp::Reciprocal
+            | PowerFloatOp::ReciprocalSqrt
+            | PowerFloatOp::MoveFromFpscr
+            | PowerFloatOp::MoveToFpscr => ValueOp::PowerFloat { op, single },
+        };
+        match destination {
+            Some(Location::Register { slice }) => {
+                let result = self.value_op(value_op, &args, u16::from(slice.bits))?;
+                return self.write_slice(slice, result, false);
+            }
+            Some(Location::Memory { address, bits }) => {
+                let result = self.value_op(value_op, &args, *bits)?;
+                let mut result = self.fit(result, *bits)?;
+                if byte_swap_dest && *bits > 8 {
+                    result =
+                        self.value_op(ValueOp::ByteSwap { lane_bits: *bits }, &[result], *bits)?;
+                }
+                let addr = self.address(address)?;
+                return self.store(addr, result);
+            }
+            None => {}
         }
         if let Some(field) = cr_field {
-            let compare = self.value_op(ValueOp::PowerFloat { op, single }, &args, 32)?;
+            let compare = self.value_op(value_op, &args, 32)?;
             let base = usize::from((field & 7) * 4);
             let preds = [
                 super::hir::FloatPred::Olt,
@@ -3877,8 +4097,13 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             ..
         } => {
             value_reads(operands, &mut reads)?;
-            if let Some(slice) = destination {
-                writes.push(register(&slice.root));
+            match destination {
+                Some(Location::Register { slice }) => writes.push(register(&slice.root)),
+                Some(Location::Memory { address, .. }) => {
+                    address_reads(address, &mut reads);
+                    writes.push(Variable::Memory);
+                }
+                None => {}
             }
             if let Some(field) = cr_field {
                 let base = usize::from((*field & 7) * 4);
