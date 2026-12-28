@@ -311,6 +311,52 @@ pub(super) fn arguments(
             }
         }
     }
+    // Fallback to whole-CFG affine stack-frame reaching definitions when the
+    // local backward store walk hit `MAX_STORE_WALK`, dynamic alignment, or a
+    // multi-level CFG merge.
+    if call.stack_words.is_some() && slots.iter().any(|s| matches!(s, Slot::Open)) {
+        let call_val = function.blocks.iter().enumerate().find_map(|(bid, b)| {
+            b.body
+                .iter()
+                .copied()
+                .find_map(|vid| match &function.value(vid).op {
+                    Op::Call(s) if std::ptr::eq(&**s, site) => {
+                        Some((bid as super::super::hir::BlockId, vid))
+                    }
+                    _ => None,
+                })
+        });
+        if let Some((bid, call_id)) = call_val {
+            let sf = super::super::stack_frame::StackFrame::analyze(function, frame.sp);
+            if let Some(sp_slot) = sf.slot(sp_arg_val) {
+                for slot_idx in 0..wanted {
+                    if !matches!(slots[slot_idx], Slot::Open) {
+                        continue;
+                    }
+                    let target = super::super::stack_frame::StackSlot {
+                        base: sp_slot.base,
+                        offset: sp_slot.offset.wrapping_add(4 * slot_idx as i64),
+                    };
+                    match sf.resolve_at_call(function, bid, call_id, target) {
+                        super::super::stack_frame::ResolvedSlot::Value { value, bytes } => {
+                            slots[slot_idx] = Slot::Found(value);
+                            for w in 1..usize::from(bytes / 4) {
+                                if slot_idx + w < wanted
+                                    && matches!(slots[slot_idx + w], Slot::Open)
+                                {
+                                    slots[slot_idx + w] = Slot::Covered;
+                                }
+                            }
+                        }
+                        super::super::stack_frame::ResolvedSlot::Covered => {
+                            slots[slot_idx] = Slot::Covered;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
     // If an `if/else` diamond sits between an earlier `push` and the `call`,
     // check whether every Phi predecessor agrees on the same pushed ValueId
     // for any remaining open slot.
@@ -677,6 +723,18 @@ pub(in crate::decompile) fn materialize_ternary_pushes(function: &mut Function) 
         return;
     }
 
+    // Whole-CFG affine stack-frame analysis handles multi-block / switch /
+    // aligned-frame pushed argument merges that exceed the local backward walk.
+    let sf = super::super::stack_frame::StackFrame::analyze(function, sp);
+    let call_blocks = super::super::stack_frame::value_blocks(function);
+    let mut mem_to_call: std::collections::HashMap<ValueId, ValueId> =
+        std::collections::HashMap::new();
+    for (idx, val) in function.values.iter().enumerate() {
+        if let Op::Call(site) = &val.op {
+            mem_to_call.insert(site.mem, idx as ValueId);
+        }
+    }
+
     let mut to_add: Vec<(
         usize,
         ValueId,
@@ -685,6 +743,37 @@ pub(in crate::decompile) fn materialize_ternary_pushes(function: &mut Function) 
         ValueId,
     )> = Vec::new();
     for (site_mem, sp_arg_val, wanted) in candidates {
+        // First try exact whole-CFG StackFrame dataflow (handles arbitrary
+        // merge depth, loops, switches, and `and esp, -16` aligned frames).
+        if let Some(&call_id) = mem_to_call.get(&site_mem)
+            && let Some(&bid) = call_blocks.get(&call_id)
+            && let Some(sp_slot) = sf.slot(sp_arg_val)
+        {
+            let mut resolved_any = false;
+            for slot_idx in 0..wanted {
+                let target = super::super::stack_frame::StackSlot {
+                    base: sp_slot.base,
+                    offset: sp_slot.offset.wrapping_add(4 * slot_idx as i64),
+                };
+                if let super::super::stack_frame::ResolvedSlot::Phi(inputs) =
+                    sf.resolve_at_call(function, bid, call_id, target)
+                    && inputs.iter().all(|&(_, v)| {
+                        function.value(v).bits == 32 && function.value(v).class == Class::Int
+                    })
+                {
+                    let already = to_add
+                        .iter()
+                        .any(|(_, m, off, _, _)| *m == site_mem && *off == 4 * slot_idx as u32);
+                    if !already {
+                        to_add.push((bid as usize, site_mem, 4 * slot_idx as u32, inputs, call_id));
+                        resolved_any = true;
+                    }
+                }
+            }
+            if resolved_any {
+                continue;
+            }
+        }
         let entry_sp_at_call = entry_stack_offset(function, sp_arg_val, sp);
         let aligned_sp_base = entry_sp_at_call
             .is_none()
