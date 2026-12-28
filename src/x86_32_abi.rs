@@ -355,8 +355,8 @@ const SUMMARY_LIMITS: Limits = Limits {
     max_instructions: 4096,
     max_blocks: 512,
 };
-/// Summaries one thread keeps per image.
-const MAX_CACHED: usize = 1 << 16;
+/// Summaries kept per image (large enough for whole-image SCC precomputation).
+const MAX_CACHED: usize = 1 << 18;
 /// Most stack argument words a call is shown with.
 const MAX_STACK_WORDS: u16 = 64;
 
@@ -378,6 +378,141 @@ type SummaryKey = (u64, u32, AnalysisProfile, bool);
 
 thread_local! {
     static CACHE: RefCell<SummaryCache> = RefCell::new(SummaryCache::default());
+}
+
+/// Precompute 32-bit x86 `CalleeStack` summaries bottom-up across the
+/// whole-image call-graph SCCs and populate `image.pe32_summaries()`.
+/// Eliminates the `NESTED_DEPTH = 2` horizon on deep call chains and converges
+/// mutually recursive SCCs before parallel decompilation starts.
+/// Public wrapper that precomputes whole-image 32-bit x86 `CalleeStack`
+/// summaries bottom-up across call-graph SCCs under the current profile.
+pub fn precompute_i386_scc_summaries(image: &Image, graphs: &[(u64, FunctionGraph)]) -> usize {
+    precompute_scc_summaries(image, graphs, AnalysisProfile::I386Outputs025)
+}
+
+pub(crate) fn precompute_scc_summaries(
+    image: &Image,
+    graphs: &[(u64, FunctionGraph)],
+    profile: AnalysisProfile,
+) -> usize {
+    if graphs.is_empty() {
+        return 0;
+    }
+    let tables = i386_table_scope::active();
+    let shared = image.pe32_summaries();
+    let call_graph = crate::decompile::interproc::CallGraph::from_graphs(graphs);
+    let graph_by_addr: HashMap<u64, &FunctionGraph> = graphs.iter().map(|(a, g)| (*a, g)).collect();
+    let imports = pe32_imports(image);
+    let outputs_025 = profile == AnalysisProfile::I386Outputs025;
+    let is_slot = |slot: u64| imports.is_some_and(|index| index.contains_key(&slot));
+    let import_of = |slot: u64| {
+        let import = imports?.get(&slot)?;
+        import_evidence(&import).ok()
+    };
+    let noreturn_slot = |slot: u64| {
+        imports
+            .and_then(|index| index.get(&slot))
+            .is_some_and(|import| noreturn_import(&import))
+    };
+
+    // Seed stack probes and `__security_check_cookie` stubs directly so callers
+    // inside SCCs see them immediately.
+    let mut seeds: HashMap<u64, CalleeStack> = HashMap::new();
+    for (addr, _) in graphs {
+        if image
+            .read_code(*addr, PROBE.len())
+            .is_ok_and(|bytes| is_stack_probe(&bytes))
+        {
+            seeds.insert(
+                *addr,
+                CalleeStack {
+                    probe: true,
+                    pops: Ok(0),
+                    ..CalleeStack::default()
+                },
+            );
+        } else if image.read_code(*addr, 16).is_ok_and(|bytes| {
+            cookie_check(*addr, &bytes, outputs_025).is_some_and(|compared| {
+                !outputs_025
+                    || image
+                        .pe32_security_cookie()
+                        .is_none_or(|cookie| cookie == compared)
+            })
+        }) {
+            seeds.insert(
+                *addr,
+                CalleeStack {
+                    guard: true,
+                    pops: Ok(0),
+                    ecx: true,
+                    ..CalleeStack::default()
+                },
+            );
+        }
+    }
+
+    let solved = call_graph.solve_bottom_up(seeds, 4, |addr, cur| {
+        let graph = graph_by_addr.get(&addr)?;
+        let mut nested_of = |target: u64| -> CalleeStack {
+            if let Some(known) = cur.get(&target) {
+                return known.clone();
+            }
+            if let Some((known, _)) = shared.get(target, NESTED_DEPTH, profile, tables) {
+                return known;
+            }
+            CalleeStack {
+                pops: Err("unknown".to_owned()),
+                ..CalleeStack::default()
+            }
+        };
+        let mut summary = if profile == AnalysisProfile::I386Abi {
+            let rule = ReadRule::for_graphs(profile);
+            summarize_graph(rule, graph, &is_slot, &import_of, &mut nested_of)
+        } else {
+            summarize_with_returns(
+                profile,
+                graph,
+                &is_slot,
+                &import_of,
+                &mut nested_of,
+                &noreturn_slot,
+            )
+        };
+        if summary.pops.is_err() || summary.other.is_some() {
+            summary.straight = straight_code(graph);
+        }
+        if outputs_025 {
+            let (results, taken) = Results::of_callee_with_st0(graph, &mut |_, instruction| {
+                if let Some(slot) = absolute_slot(instruction) {
+                    let leaves = imports
+                        .and_then(|map| map.get(&slot))
+                        .and_then(|import| x86_32_results::left_by_import(&import));
+                    return (leaves, 0);
+                }
+                let direct = instruction.op0_kind() == OpKind::NearBranch32
+                    && instruction.near_branch_target() != instruction.next_ip();
+                if direct {
+                    let nested = nested_of(instruction.near_branch_target());
+                    (nested.leaves, nested.consumes_st0)
+                } else {
+                    (None, 0)
+                }
+            });
+            summary.leaves = results.leaves;
+            summary.taken = taken;
+            summary.consumes_st0 = callee_consumes_st0(graph);
+            if summary.pops.is_ok() && !summary.probe && !summary.guard {
+                summary.kept_regs = callee_kept_regs(graph, &mut nested_of);
+            }
+        }
+        Some(summary)
+    });
+    let mut stored = 0usize;
+    for (addr, summary) in solved {
+        shared.keep((addr, profile, tables), &summary, 0);
+        stored += 1;
+    }
+    stored
 }
 
 /// The callee summaries of one image, for all its threads.
