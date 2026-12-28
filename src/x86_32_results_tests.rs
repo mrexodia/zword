@@ -344,3 +344,27 @@ fn the_words_of_the_evidence_read_back() {
     }
     assert_eq!(Leaves::from_word("eax"), None);
 }
+
+#[test]
+fn st0_consumer_callee_clears_x87_stack_height() {
+    // fldz; call CALLEE (st0-in, e.g. _ftol2_sse); ret -> net x87 height 0, NOT Leaves::St0.
+    let rel = (CALLEE.wrapping_sub(0x401007) as u32).to_le_bytes();
+    let code = [0xd9, 0xee, 0xe8, rel[0], rel[1], rel[2], rel[3], 0xc3];
+    let graph = straight(&code);
+    let (res, _) = Results::of_callee_with_st0(&graph, &mut |_, _| (None, 1));
+    assert_eq!(res.leaves, None);
+    assert!(res.floating.is_empty());
+}
+
+#[test]
+fn pair_callee_followed_by_eax_only_transform_does_not_hand_on_edx() {
+    // call CALLEE (Leaves::Pair); shr eax, 8; and eax, 0x3f; ret -> EDX is dead leftover.
+    let rel = (CALLEE.wrapping_sub(0x401005) as u32).to_le_bytes();
+    let code = [
+        0xe8, rel[0], rel[1], rel[2], rel[3], 0xc1, 0xe8, 0x08, 0x83, 0xe0, 0x3f, 0xc3,
+    ];
+    let graph = straight(&code);
+    let res = Results::of(&graph, &mut |_, _| Some(Leaves::Pair));
+    assert_eq!(res.leaves, None);
+    assert!(res.handed_on.is_empty(), "{:?}", res.handed_on);
+}

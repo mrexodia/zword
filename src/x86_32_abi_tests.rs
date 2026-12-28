@@ -751,6 +751,7 @@ fn plain_cdecl_caller_cleanup_keeps_its_own_basis_and_complete_text() {
                 reads: None,
                 edx_alone: false,
                 extra_regs: 0,
+                kept_regs: 0,
             }),
             ..
         }]
@@ -840,6 +841,7 @@ fn calls_are_modeled_from_callee_evidence_and_checked_against_the_returns() {
             reads: None,
             edx_alone: false,
             extra_regs: 0,
+            kept_regs: 0,
         }
     );
     assert_eq!(*pop, stack_pop(8));
@@ -896,6 +898,7 @@ fn an_indirect_call_the_caller_cleans_up_after_is_cdecl() {
                     reads: None,
                     edx_alone: false,
                     extra_regs: 0,
+                    kept_regs: 0,
                 }),
                 ..
             }]
@@ -978,6 +981,7 @@ fn the_header_names_each_convention_with_its_basis() {
             reads: None,
             edx_alone: false,
             extra_regs: 0,
+            kept_regs: 0,
         }))
     };
     let text = header_conventions(

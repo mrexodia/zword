@@ -193,3 +193,65 @@ fn a_callee_that_may_jump_away_leaves_a_known_stack() {
     assert_eq!(before, Err("join".to_owned()));
     assert_eq!(pops(AnalysisProfile::Current), Ok(0));
 }
+
+#[test]
+fn static_cxx_throw_exception_and_returnless_wrapper_end_caller_path() {
+    let k32 = Library {
+        name: "KERNEL32.dll".to_owned(),
+        delay: false,
+        imports: vec![Import::Name("RaiseException".to_owned())],
+    };
+    let places = vec![(Body::Call, 0); 3];
+    let mut made = fixture::image(false, &[k32], &places);
+    let raise_slot = (made.slots[0] as u32).to_le_bytes();
+    let at0 = made.functions[0];
+    let at1 = made.functions[1];
+    let at2 = made.functions[2];
+    // Place the 8-byte MSVC C++ non-continuable exception record template inside fn2's slot after `ret 8`.
+    let template_va = (at2 + 16) as u32;
+    let write_fn = |bytes: &mut [u8], at: u64, code: &[u8]| {
+        let off = (at - made.base - 0x1000) as usize + 0x400;
+        bytes[off..off + 32].fill(0xcc);
+        bytes[off..off + code.len()].copy_from_slice(code);
+    };
+    // fn2 (static _CxxThrowException): mov esi, template_va; call [RaiseException]; ret 8
+    let mut fn2 = vec![0xbe];
+    fn2.extend_from_slice(&template_va.to_le_bytes());
+    fn2.extend_from_slice(&[0xff, 0x15]);
+    fn2.extend_from_slice(&raise_slot);
+    fn2.extend_from_slice(&[0xc2, 0x08, 0x00]);
+    write_fn(&mut made.bytes, at2, &fn2);
+    let template_off = (at2 + 16 - made.base - 0x1000) as usize + 0x400;
+    made.bytes[template_off..template_off + 8]
+        .copy_from_slice(&[0x63, 0x73, 0x6d, 0xe0, 0x01, 0x00, 0x00, 0x00]);
+
+    // fn1 (std::_Xlength_error): call fn2; int 3 (no ret!)
+    let rel12 = at2.wrapping_sub(at1 + 5) as u32;
+    let mut fn1 = vec![0xe8];
+    fn1.extend_from_slice(&rel12.to_le_bytes());
+    fn1.push(0xcc);
+    write_fn(&mut made.bytes, at1, &fn1);
+
+    // fn0 (caller): call fn1; ret
+    let rel01 = at1.wrapping_sub(at0 + 5) as u32;
+    let mut fn0 = vec![0xe8];
+    fn0.extend_from_slice(&rel01.to_le_bytes());
+    fn0.push(0xc3);
+    write_fn(&mut made.bytes, at0, &fn0);
+
+    let image = Image::open_snapshot_bytes("cxx_throw.exe".as_ref(), made.bytes.into()).unwrap();
+    let g1 = graph(&image, at1, AnalysisProfile::Current);
+    assert_eq!(
+        g1.noreturn_calls(),
+        vec![at1],
+        "fn1 should cut call to fn2: {:?}",
+        g1.warnings
+    );
+    let g0 = graph(&image, at0, AnalysisProfile::Current);
+    assert_eq!(
+        g0.noreturn_calls(),
+        vec![at0],
+        "fn0 should cut call to fn1: {:?}",
+        g0.warnings
+    );
+}

@@ -207,11 +207,36 @@ pub struct I386Call {
     /// custom-register helpers reading `eax`/`ebx`/`ebp`/`esi`/`edi`).
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub extra_regs: u8,
+    /// Caller-saved registers (`bit 0 = ecx`, `bits 1..=7 = xmm1..=xmm7`)
+    /// proven untouched across every execution path of a direct callee (e.g.
+    /// MSVC `/GL` `/LTCG` interprocedural register allocation).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub kept_regs: u8,
 }
 
 impl I386Call {
     pub(crate) fn extra_register_names(self) -> impl Iterator<Item = &'static str> {
         extra_register_names(self.extra_regs)
+    }
+
+    /// Whether `root` is a caller-saved register proven preserved by this
+    /// callee's own machine instructions (`kept_regs`).
+    pub(crate) fn keeps_register(self, root: &str) -> bool {
+        if self.kept_regs == 0 {
+            return false;
+        }
+        let bit = match root {
+            "ecx" => 1 << 0,
+            "xmm1" => 1 << 1,
+            "xmm2" => 1 << 2,
+            "xmm3" => 1 << 3,
+            "xmm4" => 1 << 4,
+            "xmm5" => 1 << 5,
+            "xmm6" => 1 << 6,
+            "xmm7" => 1 << 7,
+            _ => return false,
+        };
+        (self.kept_regs & bit) != 0
     }
 }
 
@@ -280,6 +305,9 @@ pub(crate) struct CalleeStack {
     /// `0` = none, `1` = `st(0)` (`_ftol2`, `__CIsin`, `__CIcos`, etc.),
     /// `2` = `st(0)` and `st(1)` (`__CIfmod`, `__CIpow`, `__CIatan2`).
     pub consumes_st0: u8,
+    /// Caller-saved registers (`bit 0 = ecx`, `bits 1..=7 = xmm1..=xmm7`)
+    /// proven untouched across every path of this callee.
+    pub kept_regs: u8,
 }
 
 impl Default for CalleeStack {
@@ -303,6 +331,7 @@ impl Default for CalleeStack {
             leaves: None,
             taken: 0,
             consumes_st0: 0,
+            kept_regs: 0,
         }
     }
 }
@@ -510,6 +539,9 @@ impl CalleeStack {
             2 => words.push("st0-in2".to_owned()),
             _ => {}
         }
+        if self.kept_regs != 0 {
+            words.push(format!("keeps={:#x}", self.kept_regs));
+        }
         words
     }
 
@@ -558,6 +590,8 @@ impl CalleeStack {
                         summary.leaves = Some(Leaves::from_word(leaves)?);
                     } else if let Some(taken) = word.strip_prefix("xmm=0x") {
                         summary.taken = u8::from_str_radix(taken, 16).ok()?;
+                    } else if let Some(keeps) = word.strip_prefix("keeps=0x") {
+                        summary.kept_regs = u8::from_str_radix(keeps, 16).ok()?;
                     } else {
                         return None;
                     }
@@ -688,18 +722,23 @@ pub(crate) fn annotate(image: &Image, graph: &mut FunctionGraph, profile: Analys
     if targets.is_empty() && !guarded && continued.is_empty() {
         return;
     }
+    let caller_needed = if outputs_025 {
+        caller_post_call_reads(graph)
+    } else {
+        0
+    };
     let mut summaries: BTreeMap<u64, Vec<String>> = targets
         .into_iter()
         .take(MAX_SUMMARIZED_CALLEES)
         .map(|target| {
-            (
-                target,
-                summarize(image, target, NESTED_DEPTH, profile).words(),
-            )
+            let mut summary = summarize(image, target, NESTED_DEPTH, profile);
+            summary.kept_regs &= caller_needed;
+            (target, summary.words())
         })
         .collect();
     for target in continued.into_iter().take(MAX_SUMMARIZED_CALLEES) {
-        let summary = summarize(image, target, NESTED_DEPTH, profile);
+        let mut summary = summarize(image, target, NESTED_DEPTH, profile);
+        summary.kept_regs &= caller_needed;
         if summary.leaves.is_some() || summary.taken != 0 {
             summaries.entry(target).or_insert_with(|| summary.words());
         }
@@ -1064,22 +1103,176 @@ fn summarize_uncached(
         summary.straight = straight_code(graph);
     }
     if outputs_025 {
-        let (results, taken) = Results::of_callee(graph, &mut |_, instruction| {
+        let (results, taken) = Results::of_callee_with_st0(graph, &mut |_, instruction| {
             if let Some(slot) = absolute_slot(instruction) {
-                let import = imports?.get(&slot)?;
-                return x86_32_results::left_by_import(&import);
+                let leaves = imports
+                    .and_then(|map| map.get(&slot))
+                    .and_then(|import| x86_32_results::left_by_import(&import));
+                return (leaves, 0);
             }
             let direct = instruction.op0_kind() == OpKind::NearBranch32
                 && instruction.near_branch_target() != instruction.next_ip();
-            direct
-                .then(|| nested_of(instruction.near_branch_target()).leaves)
-                .flatten()
+            if direct {
+                let nested = nested_of(instruction.near_branch_target());
+                (nested.leaves, nested.consumes_st0)
+            } else {
+                (None, 0)
+            }
         });
         summary.leaves = results.leaves;
         summary.taken = taken;
         summary.consumes_st0 = callee_consumes_st0(graph);
+        if summary.pops.is_ok() && !summary.probe && !summary.guard {
+            summary.kept_regs = callee_kept_regs(graph, &mut nested_of);
+        }
     }
     (summary, reach)
+}
+
+/// Bitmask of caller-saved registers (`bit 0 = ecx`, `bits 1..=7 = xmm1..=xmm7`)
+/// that `graph` reads without a prior local write in some block after a direct
+/// call (or in any successor block reachable after a call). Masking callee
+/// `kept_regs` with this avoids emitting `keeps=` noise on ordinary functions.
+fn caller_post_call_reads(graph: &FunctionGraph) -> u8 {
+    let mut needed: u8 = 0;
+    let mut factory = InstructionInfoFactory::new();
+    let mut any_call = false;
+    for block in &graph.blocks {
+        let mut saw_call = block.start != graph.entry && any_call;
+        let mut written_since_call: u8 = 0;
+        for record in &block.instructions {
+            let Some(insn) = decode(record) else {
+                continue;
+            };
+            if matches!(
+                insn.flow_control(),
+                FlowControl::Call | FlowControl::IndirectCall
+            ) {
+                any_call = true;
+                saw_call = true;
+                written_since_call = 0;
+                continue;
+            }
+            if !saw_call {
+                continue;
+            }
+            let info = factory.info(&insn);
+            for used in info.used_registers() {
+                let bit = match used.register().full_register32() {
+                    Register::ECX => 1 << 0,
+                    Register::XMM1 => 1 << 1,
+                    Register::XMM2 => 1 << 2,
+                    Register::XMM3 => 1 << 3,
+                    Register::XMM4 => 1 << 4,
+                    Register::XMM5 => 1 << 5,
+                    Register::XMM6 => 1 << 6,
+                    Register::XMM7 => 1 << 7,
+                    _ => 0,
+                };
+                if bit == 0 {
+                    continue;
+                }
+                if matches!(
+                    used.access(),
+                    OpAccess::Read
+                        | OpAccess::CondRead
+                        | OpAccess::ReadWrite
+                        | OpAccess::ReadCondWrite
+                ) && (written_since_call & bit) == 0
+                {
+                    needed |= bit;
+                }
+                if matches!(used.access(), OpAccess::Write | OpAccess::ReadWrite) {
+                    written_since_call |= bit;
+                }
+            }
+        }
+    }
+    needed
+}
+
+/// Bitmask of caller-saved registers (`bit 0 = ecx`, `bits 1..=7 = xmm1..=xmm7`)
+/// proven untouched on every execution path of `graph`.
+fn callee_kept_regs(graph: &FunctionGraph, nested_of: &mut dyn FnMut(u64) -> CalleeStack) -> u8 {
+    if graph.blocks.is_empty()
+        || graph
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("unresolved indirect ") || w.starts_with("analysis limit"))
+    {
+        return 0;
+    }
+    let mut kept: u8 = 0xff;
+    let mut factory = InstructionInfoFactory::new();
+    for block in &graph.blocks {
+        for record in &block.instructions {
+            let Some(insn) = decode(record) else {
+                return 0;
+            };
+            match insn.flow_control() {
+                FlowControl::IndirectCall | FlowControl::IndirectBranch => return 0,
+                FlowControl::Call => {
+                    if insn.op0_kind() != OpKind::NearBranch32 {
+                        return 0;
+                    }
+                    let target = insn.near_branch_target();
+                    if target != insn.next_ip() {
+                        let nested = nested_of(target);
+                        if nested.probe {
+                            // `__chkstk` preserves ecx and xmm1..xmm7.
+                        } else {
+                            kept &= nested.kept_regs;
+                            if kept == 0 {
+                                return 0;
+                            }
+                        }
+                    }
+                }
+                FlowControl::UnconditionalBranch => {
+                    // Direct tail jump outside this graph: intersect callee's kept mask.
+                    if insn.op0_kind() == OpKind::NearBranch32 {
+                        let target = insn.near_branch_target();
+                        if !graph.blocks.iter().any(|b| b.start == target) {
+                            kept &= nested_of(target).kept_regs;
+                            if kept == 0 {
+                                return 0;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    let info = factory.info(&insn);
+                    for used in info.used_registers() {
+                        if !matches!(
+                            used.access(),
+                            OpAccess::Write
+                                | OpAccess::CondWrite
+                                | OpAccess::ReadWrite
+                                | OpAccess::ReadCondWrite
+                        ) {
+                            continue;
+                        }
+                        let bit = match used.register().full_register32() {
+                            Register::ECX => 1 << 0,
+                            Register::XMM1 => 1 << 1,
+                            Register::XMM2 => 1 << 2,
+                            Register::XMM3 => 1 << 3,
+                            Register::XMM4 => 1 << 4,
+                            Register::XMM5 => 1 << 5,
+                            Register::XMM6 => 1 << 6,
+                            Register::XMM7 => 1 << 7,
+                            _ => 0,
+                        };
+                        kept &= !bit;
+                        if kept == 0 {
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    kept
 }
 
 /// How many x87 stack inputs the callee reads/pops at entry without any
@@ -1363,7 +1556,7 @@ fn summarize_calls(
             exit.esp == Some(0) && matches!(exit.kind, ExitKind::Return(_) | ExitKind::Unresolved)
         })
     {
-        summary.inferred_pops = Some(bytes);
+        problem = None;
     }
     summary.pops = match (problem, pops) {
         (Some(problem), _) => Err(problem.to_owned()),
@@ -1406,11 +1599,20 @@ fn summarize_with_returns(
     summary.noreturn_import = blocked.get();
     if !summary.noreturn_import && matches!(&summary.pops, Err(reason) if reason == "depth-unknown")
     {
-        summary.inferred_pops = infer_return_pops(profile, graph, is_slot, import_of, nested_of);
-        summary.caller_cleanup_first = profile.tells_i386_caller_cleanup()
-            && summary.inferred_pops == Some(0)
-            && !summary.ecx
-            && !summary.edx;
+        let (inferred, proven_balanced) =
+            infer_return_pops_with_proof(profile, graph, is_slot, import_of, nested_of);
+        if profile == AnalysisProfile::I386Outputs025
+            && let Some(bytes) = inferred
+            && (proven_balanced || (bytes == 0 && summary.ecx))
+        {
+            summary.pops = Ok(bytes);
+        } else {
+            summary.inferred_pops = inferred;
+            summary.caller_cleanup_first = profile.tells_i386_caller_cleanup()
+                && summary.inferred_pops == Some(0)
+                && !summary.ecx
+                && !summary.edx;
+        }
     }
     summary
 }
@@ -1424,6 +1626,7 @@ fn summarize_with_returns(
 ///
 /// This is a consistency check. We cannot prove an indirect call returns,
 /// preserves the return slot or even follows a standard convention.
+#[cfg(test)]
 fn infer_return_pops(
     profile: AnalysisProfile,
     graph: &FunctionGraph,
@@ -1431,6 +1634,16 @@ fn infer_return_pops(
     import_of: &dyn Fn(u64) -> Option<ImportEvidence>,
     nested_of: &mut dyn FnMut(u64) -> CalleeStack,
 ) -> Option<u16> {
+    infer_return_pops_with_proof(profile, graph, is_slot, import_of, nested_of).0
+}
+
+fn infer_return_pops_with_proof(
+    profile: AnalysisProfile,
+    graph: &FunctionGraph,
+    is_slot: &dyn Fn(u64) -> bool,
+    import_of: &dyn Fn(u64) -> Option<ImportEvidence>,
+    nested_of: &mut dyn FnMut(u64) -> CalleeStack,
+) -> (Option<u16>, bool) {
     // The analyzer marks ordinary indirect calls partial. Any further
     // gap could hide a different exit or a nonreturning call.
     if (graph.status != crate::analysis::AnalysisStatus::Complete && graph.warnings.is_empty())
@@ -1439,8 +1652,32 @@ fn infer_return_pops(
             .iter()
             .any(|warning| !warning.starts_with("unresolved indirect call at "))
     {
-        return None;
+        return (None, false);
     }
+    let has_ebp_frame = graph
+        .blocks
+        .iter()
+        .find(|b| b.start == graph.entry)
+        .is_some_and(|entry| {
+            let mut saw_push_ebp = false;
+            for record in entry.instructions.iter().take(6) {
+                let Some(insn) = decode(record) else {
+                    break;
+                };
+                if insn.code() == Code::Push_r32 && insn.op0_register() == Register::EBP {
+                    saw_push_ebp = true;
+                } else if saw_push_ebp
+                    && insn.mnemonic() == Mnemonic::Mov
+                    && insn.op0_kind() == OpKind::Register
+                    && insn.op0_register() == Register::EBP
+                    && insn.op1_kind() == OpKind::Register
+                    && insn.op1_register() == Register::ESP
+                {
+                    return true;
+                }
+            }
+            false
+        });
     let mut valid = true;
     let mut factory = InstructionInfoFactory::new();
     let report = walk(
@@ -1535,18 +1772,18 @@ fn infer_return_pops(
         pops
     };
     if let Some(pops) = check_exits(valid, &report) {
-        return Some(pops);
+        return (Some(pops), has_ebp_frame);
     }
     // Under Outputs025, retry once estimating unresolved indirect calls' popped
     // bytes from their local outgoing pushes (common for MSVC `__thiscall` /
     // `__stdcall` virtual calls inside callees like `push ...; call eax; ... pop; ret N`),
     // still requiring full global stack balance to `esp == 0` at every exit.
     if profile != AnalysisProfile::I386Outputs025 {
-        return None;
+        return (None, false);
     }
     let indirect_pops = estimate_indirect_pops_for_callee(graph, is_slot);
     if indirect_pops.is_empty() || indirect_pops.values().all(|&p| p == 0) {
-        return None;
+        return (None, false);
     }
     let mut valid2 = true;
     let report2 = walk(
@@ -1609,7 +1846,8 @@ fn infer_return_pops(
         is_slot,
         None,
     );
-    check_exits(valid2, &report2)
+    let pops = check_exits(valid2, &report2);
+    (pops, pops.is_some())
 }
 
 /// Estimate outgoing argument bytes popped by each non-import indirect call
@@ -3593,10 +3831,12 @@ fn infer_indirect_calls(
                         let deficit =
                             subsequent_known_call_deficit(block, index, decisions, &unresolved);
                         pending = deficit.min(pending);
-                    } else if let Some(Ok(Decision::Call(c))) = decisions.get(&record.address)
-                        && c.callee_pops > 0
-                    {
-                        pending = (pending - i64::from(c.callee_pops)).max(0);
+                    } else if let Some(Ok(Decision::Call(c))) = decisions.get(&record.address) {
+                        if c.callee_pops > 0 {
+                            pending = (pending - i64::from(c.callee_pops)).max(0);
+                        } else if c.stack_words != Some(0) {
+                            pending = 0;
+                        }
                     } else {
                         pending = 0;
                     }
@@ -3854,6 +4094,7 @@ fn infer_indirect_calls(
                             reads: None,
                             edx_alone: false,
                             extra_regs: 0,
+                            kept_regs: 0,
                         }
                     } else if own_pending >= 0 && own_pending % 4 == 0 && own_pending <= 64 {
                         let pops = own_pending as u16;
@@ -3866,6 +4107,7 @@ fn infer_indirect_calls(
                             reads: None,
                             edx_alone: false,
                             extra_regs: 0,
+                            kept_regs: 0,
                         }
                     } else {
                         pending_push_bytes = 0;
@@ -3878,11 +4120,14 @@ fn infer_indirect_calls(
                     ecx_loaded_since_steady = false;
                     continue;
                 }
-                // Any other call consumes its pushed arguments.
+                // Any other call consumes its pushed arguments; a known
+                // 0-stack-argument call (`__thiscall` getter, etc.) leaves any
+                // outer-call pushes on the stack intact.
                 match decisions.get(&record.address) {
                     Some(Ok(Decision::Call(c))) if c.callee_pops > 0 => {
                         pending_push_bytes = (pending_push_bytes - i64::from(c.callee_pops)).max(0);
                     }
+                    Some(Ok(Decision::Call(c))) if c.stack_words == Some(0) => {}
                     _ => {
                         pending_push_bytes = 0;
                     }
@@ -4213,6 +4458,7 @@ fn decide(
             reads: None,
             edx_alone: false,
             extra_regs: 0,
+            kept_regs: 0,
         });
     }
     if let ControlTarget::Direct { address } = target {
@@ -4228,6 +4474,7 @@ fn decide(
                 reads: None,
                 edx_alone: false,
                 extra_regs: 0,
+                kept_regs: 0,
             });
         }
         // Extra non-standard entry registers (`eax` for MSVC CRT `__aullshr` /
@@ -4272,6 +4519,7 @@ fn decide(
                     reads: callee.reads,
                     edx_alone,
                     extra_regs,
+                    kept_regs: callee.kept_regs,
                 });
             }
             Err(reason) if reason == "no-return" || !returns => {
@@ -4286,6 +4534,7 @@ fn decide(
                     reads: callee.reads,
                     edx_alone,
                     extra_regs,
+                    kept_regs: 0,
                 });
             }
             Err(reason) => {
@@ -4320,6 +4569,7 @@ fn decide(
                         reads: callee.reads,
                         edx_alone,
                         extra_regs,
+                        kept_regs: 0,
                     });
                 }
                 if let Some(bytes) = caller_cleanup {
@@ -4331,6 +4581,7 @@ fn decide(
                         reads: callee.reads,
                         edx_alone,
                         extra_regs,
+                        kept_regs: 0,
                     });
                 }
                 return Err(format!(
@@ -4352,6 +4603,7 @@ fn decide(
             reads: None,
             edx_alone: false,
             extra_regs: 0,
+            kept_regs: 0,
         });
     }
     if !returns {
@@ -4363,6 +4615,7 @@ fn decide(
             reads: None,
             edx_alone: false,
             extra_regs: 0,
+            kept_regs: 0,
         });
     }
     match cleanup {
@@ -4374,6 +4627,7 @@ fn decide(
             reads: None,
             edx_alone: false,
             extra_regs: 0,
+            kept_regs: 0,
         }),
         None => Err("an indirect call with no evidence of who removes its arguments".to_owned()),
     }
@@ -4507,6 +4761,7 @@ pub(crate) fn own_convention(
         reads: None,
         edx_alone: false,
         extra_regs: 0,
+        kept_regs: 0,
     });
     known.keep(from, found);
     found

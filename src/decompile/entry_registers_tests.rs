@@ -884,6 +884,7 @@ fn a_kind_of_i386_does_not_name_its_arguments_twice() {
             reads: None,
             edx_alone: false,
             extra_regs: 0,
+            kept_regs: 0,
         })
     };
     let every = ["eax", "ecx", "edx", "ebx", "ebp", "esi", "edi"];

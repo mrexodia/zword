@@ -1072,7 +1072,163 @@ pub(crate) fn lift_function(graph: &FunctionGraph, blocks: &mut [IrBlock]) -> (u
         }
     }
 
+    elide_dead_push_allocs(graph, blocks);
     (from_partial, from_opaque)
+}
+
+/// MSVC 32-bit code commonly emits `push ecx` (1 byte, shorter than `sub esp, 4`)
+/// purely to reserve a 4-byte outgoing float slot before `fstp dword ptr [esp]`
+/// or `movss dword ptr [esp], xmm0`. When the pushed register is a volatile GPR
+/// (`eax`/`ecx`/`edx`) and `[esp]` is fully overwritten (32+ bits) later in the
+/// same basic block before any control transfer, `esp` modification, address-of
+/// `esp`, or read from `[esp..esp+4]`, the initial memory write is dead and its
+/// register read is spurious (often reading a clobbered `unknown_ecx_<call>`).
+/// Strip the dead store while keeping the exact `esp = esp - 4` decrement.
+fn elide_dead_push_allocs(graph: &FunctionGraph, blocks: &mut [IrBlock]) {
+    let mut factory = iced_x86::InstructionInfoFactory::new();
+    for (block, ir_block) in graph.blocks.iter().zip(blocks.iter_mut()) {
+        if block.instructions.len() != ir_block.instructions.len() {
+            continue;
+        }
+        let n = ir_block.instructions.len();
+        for i in 0..n {
+            let Some(insn) = decode_record(&block.instructions[i]) else {
+                continue;
+            };
+            if insn.code() != iced_x86::Code::Push_r32
+                || !matches!(
+                    insn.op0_register(),
+                    Register::EAX | Register::ECX | Register::EDX
+                )
+            {
+                continue;
+            }
+            if ir_block.instructions[i].status != LiftStatus::Exact {
+                continue;
+            }
+            // Standard `push r32` lifts to `[Write(mem[esp-4], Read(r32)), Write(esp, esp-4)]`.
+            let is_plain_push = matches!(
+                ir_block.instructions[i].effects.as_slice(),
+                [
+                    Effect::Write {
+                        destination: Location::Memory { address, bits: 32 },
+                        value: Value::Read { .. },
+                        ..
+                    },
+                    Effect::Write {
+                        destination: Location::Register { slice },
+                        ..
+                    },
+                ] if slice.root == "esp"
+                    && address.base.as_ref().is_some_and(|b| b.root == "esp")
+                    && address.index.is_none()
+                    && address.segment.is_none()
+                    && address.displacement == -4
+            );
+            if !is_plain_push {
+                continue;
+            }
+            // Scan forward in the same basic block for a full 32/64-bit write
+            // covering our pushed slot `[esp_at_i .. esp_at_i + 4]` (tracking
+            // intervening `push` decrements for 8-byte `push ecx; push ecx;
+            // fstp qword ptr [esp]` sequences) with no intervening control
+            // flow, `esp` escape, or read/partial access overlapping the slot.
+            let mut overwritten = false;
+            let mut slot_offset: i64 = 0; // current offset of our pushed slot from current `esp`
+            for j in (i + 1)..n {
+                if ir_block.instructions[j].status != LiftStatus::Exact {
+                    break;
+                }
+                let Some(later) = decode_record(&block.instructions[j]) else {
+                    break;
+                };
+                if later.flow_control() != iced_x86::FlowControl::Next {
+                    break;
+                }
+                let sp_inc = i64::from(later.stack_pointer_increment());
+                if sp_inc < 0 {
+                    // Intervening `push`: moves `esp` down, so our slot is higher from new `esp`.
+                    slot_offset -= sp_inc;
+                    if slot_offset > 16 {
+                        break;
+                    }
+                    continue;
+                }
+                if sp_inc > 0 {
+                    break;
+                }
+                // Reject `lea reg, [esp+...]` or any explicit register operand using `esp`/`sp`.
+                let esp_explicit = (0..later.op_count()).any(|k| {
+                    later.op_kind(k) == OpKind::Register
+                        && matches!(later.op_register(k), Register::ESP | Register::SP)
+                }) || (later.mnemonic() == Mnemonic::Lea
+                    && (later.memory_base() == Register::ESP
+                        || later.memory_index() == Register::ESP));
+                if esp_explicit {
+                    break;
+                }
+                let info = factory.info(&later);
+                let writes_esp = info.used_registers().iter().any(|r| {
+                    r.register().full_register32() == Register::ESP
+                        && matches!(
+                            r.access(),
+                            iced_x86::OpAccess::Write
+                                | iced_x86::OpAccess::CondWrite
+                                | iced_x86::OpAccess::ReadWrite
+                                | iced_x86::OpAccess::ReadCondWrite
+                        )
+                });
+                if writes_esp {
+                    break;
+                }
+                let mut touched_unsafe = false;
+                let mut writes_slot = false;
+                for mem in info.used_memory() {
+                    if mem.segment() == Register::FS || mem.segment() == Register::GS {
+                        continue;
+                    }
+                    let base = mem.base();
+                    let index = mem.index();
+                    let disp = mem.displacement() as i64;
+                    let sz = mem.memory_size().size() as i64;
+                    let may_overlap = if base == Register::ESP {
+                        index != Register::None
+                            || (disp < slot_offset + 4 && disp + sz.max(1) > slot_offset)
+                    } else {
+                        index == Register::ESP
+                    };
+                    if !may_overlap {
+                        continue;
+                    }
+                    match mem.access() {
+                        iced_x86::OpAccess::Write
+                            if base == Register::ESP
+                                && index == Register::None
+                                && disp <= slot_offset
+                                && disp + sz >= slot_offset + 4 =>
+                        {
+                            writes_slot = true;
+                        }
+                        _ => {
+                            touched_unsafe = true;
+                            break;
+                        }
+                    }
+                }
+                if touched_unsafe {
+                    break;
+                }
+                if writes_slot {
+                    overwritten = true;
+                    break;
+                }
+            }
+            if overwritten {
+                // Keep only `esp = esp - 4`.
+                ir_block.instructions[i].effects.remove(0);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1223,5 +1379,80 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    #[test]
+    fn dead_push_ecx_before_fstp_double_slot_is_elided() {
+        // fldz; push ecx; push ecx; fstp qword ptr [esp]; ret
+        let code: [&[u8]; 5] = [
+            &[0xd9, 0xee],       // fldz
+            &[0x51],             // push ecx
+            &[0x51],             // push ecx
+            &[0xdd, 0x1c, 0x24], // fstp qword ptr [esp]
+            &[0xc3],             // ret
+        ];
+        let mut records = Vec::new();
+        let mut addr = 0x401000u64;
+        for (idx, bytes) in code.iter().enumerate() {
+            let next = addr + bytes.len() as u64;
+            records.push(crate::analysis::InstructionRecord {
+                address: addr,
+                size: bytes.len() as u32,
+                bytes: crate::analysis::RecordBytes::new(bytes),
+                text: String::new(),
+                flow: if idx + 1 == code.len() {
+                    "return".into()
+                } else {
+                    "next".into()
+                },
+                successors: if idx + 1 == code.len() {
+                    smallvec::SmallVec::new()
+                } else {
+                    smallvec::smallvec![next]
+                },
+                thumb_it: None,
+                jump_table: None,
+                go_call: None,
+                pe_import: None,
+                xbe_kernel_import: None,
+            });
+            addr = next;
+        }
+        let graph = FunctionGraph {
+            schema_version: 1,
+            stage: "reachable_disassembly".to_owned(),
+            format: "pe".to_owned(),
+            architecture: "i386".to_owned(),
+            arm_mode: None,
+            entry: 0x401000,
+            limits: crate::analysis::Limits {
+                max_instructions: 64,
+                max_blocks: 8,
+            },
+            status: crate::analysis::AnalysisStatus::Complete,
+            boundary_confidence: crate::analysis::BoundaryConfidence::Verified,
+            instruction_count: records.len(),
+            blocks: vec![crate::analysis::Block {
+                start: 0x401000,
+                instructions: records,
+                successors: Default::default(),
+            }],
+            exception_cleanup: None,
+            call_targets: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let mut blocks = vec![crate::ir::IrBlock {
+            start: 0x401000,
+            instructions: graph.blocks[0]
+                .instructions
+                .iter()
+                .map(|r| crate::ir::lift_i386_record(r, crate::ir::I386_ABI_IR_SCHEMA_VERSION))
+                .collect(),
+            successors: Vec::new(),
+        }];
+        lift_function(&graph, &mut blocks);
+        // Both `push ecx` instructions should drop their dead memory store and keep only `esp = esp - 4`.
+        assert_eq!(blocks[0].instructions[1].effects.len(), 1);
+        assert_eq!(blocks[0].instructions[2].effects.len(), 1);
     }
 }

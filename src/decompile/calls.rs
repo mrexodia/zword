@@ -4057,28 +4057,57 @@ pub(super) fn sp_entry_offset(function: &Function, mut value: ValueId, sp: VarId
 }
 
 /// `value` as an offset from the stack pointer at function entry.
+/// Resolves chained constant `Add`/`Subtract` expressions and uniform-offset
+/// `Op::Phi` nodes (such as MSVC switch tail-merges where every branch reaches
+/// the shared call at the exact same stack depth).
 pub fn entry_stack_offset(function: &Function, value: ValueId, sp: VarId) -> Option<i64> {
-    let value = function.values.get(value as usize)?;
-    let leaf = |id: ValueId| match function.values.get(id as usize).map(|value| &value.op) {
-        Some(Op::LiveIn(var)) if *var == sp => Some(None),
-        Some(Op::Const(constant)) => Some(Some(constant.get())),
-        _ => None,
-    };
+    entry_stack_offset_inner(function, value, sp, 0)
+}
+
+fn entry_stack_offset_inner(function: &Function, id: ValueId, sp: VarId, depth: u8) -> Option<i64> {
+    if depth > 8 {
+        return None;
+    }
+    let value = function.values.get(id as usize)?;
     let signed = |constant: u128| match value.bits {
         64 => Some(constant as u64 as i64),
         32 => Some(i64::from(constant as u32 as i32)),
         _ => None,
     };
+    let const_of = |operand: ValueId| match function.values.get(operand as usize).map(|v| &v.op) {
+        Some(Op::Const(constant)) => signed(constant.get()),
+        _ => None,
+    };
     match &value.op {
         Op::LiveIn(var) if *var == sp => Some(0),
-        Op::Bin(BinaryOp::Add, a, b) => match (leaf(*a)?, leaf(*b)?) {
-            (None, Some(constant)) | (Some(constant), None) => signed(constant),
-            _ => None,
-        },
-        Op::Bin(BinaryOp::Subtract, a, b) => match (leaf(*a)?, leaf(*b)?) {
-            (None, Some(constant)) => signed(constant).and_then(i64::checked_neg),
-            _ => None,
-        },
+        Op::Bin(BinaryOp::Add, a, b) => {
+            if let Some(c) = const_of(*b) {
+                return entry_stack_offset_inner(function, *a, sp, depth + 1)?.checked_add(c);
+            }
+            if let Some(c) = const_of(*a) {
+                return entry_stack_offset_inner(function, *b, sp, depth + 1)?.checked_add(c);
+            }
+            None
+        }
+        Op::Bin(BinaryOp::Subtract, a, b) => {
+            let c = const_of(*b)?;
+            entry_stack_offset_inner(function, *a, sp, depth + 1)?.checked_sub(c)
+        }
+        Op::Phi { inputs, .. } if !inputs.is_empty() && inputs.len() <= 32 => {
+            let mut agreed: Option<i64> = None;
+            for &(_, input) in inputs {
+                if input == id {
+                    continue;
+                }
+                let off = entry_stack_offset_inner(function, input, sp, depth + 1)?;
+                match agreed {
+                    None => agreed = Some(off),
+                    Some(prev) if prev == off => {}
+                    Some(_) => return None,
+                }
+            }
+            agreed
+        }
         _ => None,
     }
 }
