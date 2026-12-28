@@ -561,18 +561,96 @@ pub enum ValueOp {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         exceptions: bool,
     },
-    /// An x87 FPU operation (`Effect::X87Float`) with operands evaluated in
-    /// exact instruction order.
+    /// Canonical, architecture-independent IEEE-754 scalar floating-point
+    /// operation shared across x87, PowerPC, and future scalar FP lifters.
+    /// Hardware-dependent estimates (`fres`/`frsqrte`) and ISA status words
+    /// stay in their architecture-specific variants.
+    Float { op: FloatOp, format: FloatFormat },
+    /// An x87-specific FPU operation (80-bit `tword` or `x87_sw` status word).
     X87Float {
         op: crate::ir::X87FloatOp,
         rhs_kind: crate::ir::X87OperandKind,
     },
-    /// A PowerPC scalar floating-point operation (`Effect::PowerFloat`) with
-    /// its operands evaluated in exact instruction order.
+    /// A PowerPC-specific scalar floating-point operation (hardware estimates
+    /// `fre`/`fres`/`frsqrte` or FPSCR moves).
     PowerFloat {
         op: crate::ir::PowerFloatOp,
         single: bool,
     },
+}
+
+/// Scalar IEEE-754 precision format for [`ValueOp::Float`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum FloatFormat {
+    /// 32-bit IEEE-754 single precision (`float`).
+    F32,
+    /// 64-bit IEEE-754 double precision (`double`).
+    F64,
+    /// PowerPC single-precision arithmetic in a 64-bit FPR: computes in IEEE-754
+    /// double precision, rounds to `f32`, and widens back to `f64`.
+    F32InF64,
+}
+
+/// Canonical architecture-independent IEEE-754 scalar floating-point operator.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum FloatOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Fma,
+    Fms,
+    Fnma,
+    Fnms,
+    Sqrt,
+    Abs,
+    Neg,
+    /// `a >= 0.0 ? c : b` (NaN picks `b`).
+    SelectGeZero,
+    /// Widen 32-bit IEEE-754 `f32` bits to 64-bit IEEE-754 `f64`.
+    WidenF32ToF64,
+    /// Narrow 64-bit IEEE-754 `f64` to 32-bit IEEE-754 `f32` bits.
+    NarrowF64ToF32,
+    /// Round `f64` to `f32` precision and widen back to `f64` (`frsp`).
+    RoundToF32,
+    /// Round `f64` to nearest integral `f64` (ties to even).
+    RoundIntNearest,
+    FromSignedInt {
+        src_bits: u16,
+    },
+    FromUnsignedInt {
+        src_bits: u16,
+    },
+    ToSignedInt {
+        dst_bits: u16,
+        trunc: bool,
+        /// Sign-extend 32-bit signed result to 64 bits (Cell PPU `fctiw[z]`).
+        sign_extend_64: bool,
+    },
+    ToUnsignedInt {
+        dst_bits: u16,
+        trunc: bool,
+    },
+    Sin,
+    Cos,
+    Tan,
+    Atan2,
+    /// `a * 2^trunc(b)` (`fscale`).
+    Scale,
+    /// Truncated remainder `fmod(a, b)` (`fprem`).
+    Rem,
+    /// IEEE-754 round-to-nearest remainder `remainder(a, b)` (`fprem1`).
+    RemNearest,
+    /// `y * log2(x)` (`fyl2x`).
+    Log2Mul,
+    /// `y * log2(x + 1.0)` (`fyl2xp1`).
+    Log2Plus1Mul,
+    /// `2^x - 1.0` (`f2xm1`).
+    Exp2Minus1,
+    /// Canonical IEEE-754 scalar comparison consumed by [`Op::FloatCmp`].
+    Compare,
 }
 
 /// An operation without a first-class `Op`. LDG retains its known input

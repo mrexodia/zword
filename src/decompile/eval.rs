@@ -2587,8 +2587,160 @@ fn value_op(
             op: op @ (PackedBinaryOp::CompareEqual | PackedBinaryOp::AddPairs),
             lane_bits,
         } => packed_compare_add(*op, operands, bits, *lane_bits)?,
+        ValueOp::Float { op, format } => eval_canonical_float(*op, *format, operands, bits)?,
         other => return unmodeled(format!("value intrinsic {other:?}")),
     })
+}
+
+/// Evaluate a canonical `ValueOp::Float` in IEEE-754 arithmetic for HIR
+/// translation validation.
+pub(super) fn eval_canonical_float(
+    op: hir::FloatOp,
+    format: hir::FloatFormat,
+    operands: &[(Scalar, u16)],
+    bits: u16,
+) -> Result<Scalar, Unmodeled> {
+    use hir::{FloatFormat, FloatOp};
+    if operands.iter().any(|(v, _)| v.is_none()) {
+        return Ok(None);
+    }
+    let raw = |i: usize| -> Result<u128, Unmodeled> {
+        operands
+            .get(i)
+            .and_then(|(v, w)| v.map(|x| x & mask(*w)))
+            .ok_or_else(|| Unmodeled(format!("missing float operand {i}")))
+    };
+    let f = |i: usize| -> Result<f64, Unmodeled> { Ok(f64::from_bits(raw(i)? as u64)) };
+    let finish = |v: f64| -> u128 {
+        match format {
+            FloatFormat::F32 => u128::from((v as f32).to_bits()),
+            FloatFormat::F64 => u128::from(v.to_bits()),
+            FloatFormat::F32InF64 => u128::from(f64::from(v as f32).to_bits()),
+        }
+    };
+    let out = match op {
+        FloatOp::Add => finish(f(0)? + f(1)?),
+        FloatOp::Sub => finish(f(0)? - f(1)?),
+        FloatOp::Mul => finish(f(0)? * f(1)?),
+        FloatOp::Div => finish(f(0)? / f(1)?),
+        FloatOp::Fma => finish(f(0)?.mul_add(f(1)?, f(2)?)),
+        FloatOp::Fms => finish(f(0)?.mul_add(f(1)?, -f(2)?)),
+        FloatOp::Fnma => finish(-f(0)?.mul_add(f(1)?, f(2)?)),
+        FloatOp::Fnms => finish(-f(0)?.mul_add(f(1)?, -f(2)?)),
+        FloatOp::Sqrt => finish(f(0)?.sqrt()),
+        FloatOp::Abs => finish(f(0)?.abs()),
+        FloatOp::Neg => finish(-f(0)?),
+        FloatOp::SelectGeZero => {
+            let (a, c, b) = (f(0)?, f(1)?, f(2)?);
+            u128::from((if a >= 0.0 { c } else { b }).to_bits())
+        }
+        FloatOp::WidenF32ToF64 => u128::from(f64::from(f32::from_bits(raw(0)? as u32)).to_bits()),
+        FloatOp::NarrowF64ToF32 => u128::from((f(0)? as f32).to_bits()),
+        FloatOp::RoundToF32 => u128::from(f64::from(f(0)? as f32).to_bits()),
+        FloatOp::RoundIntNearest => u128::from(f(0)?.round_ties_even().to_bits()),
+        FloatOp::FromSignedInt { src_bits } => finish(signed(raw(0)?, src_bits) as f64),
+        FloatOp::FromUnsignedInt { src_bits } => finish((raw(0)? & mask(src_bits)) as f64),
+        FloatOp::ToSignedInt {
+            dst_bits,
+            trunc,
+            sign_extend_64,
+        } => {
+            let r = if trunc {
+                f(0)?.trunc()
+            } else {
+                f(0)?.round_ties_even()
+            };
+            match dst_bits {
+                16 => {
+                    if r.is_nan() || r < f64::from(i16::MIN) || r > f64::from(i16::MAX) {
+                        0x8000u128
+                    } else {
+                        u128::from((r as i16) as u16)
+                    }
+                }
+                32 => {
+                    let i = if r.is_nan() || r <= f64::from(i32::MIN) {
+                        i32::MIN
+                    } else if r >= f64::from(i32::MAX) {
+                        i32::MAX
+                    } else {
+                        r as i32
+                    };
+                    if sign_extend_64 {
+                        u128::from(i64::from(i) as u64)
+                    } else {
+                        u128::from(i as u32)
+                    }
+                }
+                64 => {
+                    let i = if r.is_nan() || r <= (i64::MIN as f64) {
+                        i64::MIN
+                    } else if r >= 9_223_372_036_854_775_808.0 {
+                        i64::MAX
+                    } else {
+                        r as i64
+                    };
+                    u128::from(i as u64)
+                }
+                _ => return unmodeled(format!("float to signed int width {dst_bits}")),
+            }
+        }
+        FloatOp::ToUnsignedInt { dst_bits, trunc } => {
+            let r = if trunc {
+                f(0)?.trunc()
+            } else {
+                f(0)?.round_ties_even()
+            };
+            match dst_bits {
+                32 => {
+                    if r.is_nan() || r <= 0.0 {
+                        0
+                    } else if r >= f64::from(u32::MAX) {
+                        u128::from(u32::MAX)
+                    } else {
+                        u128::from(r as u32)
+                    }
+                }
+                64 => {
+                    if r.is_nan() || r <= 0.0 {
+                        0
+                    } else if r >= 18_446_744_073_709_551_616.0 {
+                        u128::from(u64::MAX)
+                    } else {
+                        u128::from(r as u64)
+                    }
+                }
+                _ => return unmodeled(format!("float to unsigned int width {dst_bits}")),
+            }
+        }
+        FloatOp::Sin => finish(f(0)?.sin()),
+        FloatOp::Cos => finish(f(0)?.cos()),
+        FloatOp::Tan => finish(f(0)?.tan()),
+        FloatOp::Atan2 => finish(f(0)?.atan2(f(1)?)),
+        FloatOp::Scale => finish(f(0)? * 2.0f64.powf(f(1)?.trunc())),
+        FloatOp::Rem => finish(f(0)? % f(1)?),
+        FloatOp::RemNearest => {
+            let (a, b) = (f(0)?, f(1)?);
+            finish(a - (a / b).round_ties_even() * b)
+        }
+        FloatOp::Log2Mul => finish(f(0)? * f(1)?.log2()),
+        FloatOp::Log2Plus1Mul => finish(f(0)? * (f(1)? + 1.0).log2()),
+        FloatOp::Exp2Minus1 => finish(f(0)?.exp2() - 1.0),
+        FloatOp::Compare => {
+            // Encode relation in low 4 bits: bit0=LT, bit1=GT, bit2=EQ, bit3=UN.
+            let (a, b) = (f(0)?, f(1)?);
+            if a.is_nan() || b.is_nan() {
+                0b1000u128
+            } else if a < b {
+                0b0001u128
+            } else if a > b {
+                0b0010u128
+            } else {
+                0b0100u128
+            }
+        }
+    };
+    Ok(Some(out & mask(bits)))
 }
 
 fn aarch64_aes(
@@ -3710,8 +3862,44 @@ impl HirRun<'_> {
                     _ => None,
                 })
             }
-            Op::FloatCmp { .. } => {
-                return Err(Unmodeled("floating-point comparison".into()).into());
+            Op::FloatCmp { pred, compare } => {
+                let is_canonical = match &function.value(*compare).op {
+                    Op::Intrinsic { name, .. } => matches!(
+                        function.intrinsics.get(*name as usize),
+                        Some(IntrinsicDef::Value {
+                            op: hir::ValueOp::Float {
+                                op: hir::FloatOp::Compare,
+                                ..
+                            }
+                        })
+                    ),
+                    _ => false,
+                };
+                if !is_canonical {
+                    return Err(Unmodeled("floating-point comparison".into()).into());
+                }
+                let code = self.int(*compare)?;
+                V::Int(code.map(|bits| {
+                    let lt = (bits & 1) != 0;
+                    let gt = (bits & 2) != 0;
+                    let eq = (bits & 4) != 0;
+                    let un = (bits & 8) != 0;
+                    let hit = match pred {
+                        hir::FloatPred::Oeq => eq,
+                        hir::FloatPred::Une => !eq,
+                        hir::FloatPred::Olt => lt,
+                        hir::FloatPred::Ult => lt || un,
+                        hir::FloatPred::Ole => lt || eq,
+                        hir::FloatPred::Ule => lt || eq || un,
+                        hir::FloatPred::Ogt => gt,
+                        hir::FloatPred::Ugt => gt || un,
+                        hir::FloatPred::Oge => gt || eq,
+                        hir::FloatPred::Uge => gt || eq || un,
+                        hir::FloatPred::Uno => un,
+                        hir::FloatPred::Ord => !un,
+                    };
+                    u128::from(hit)
+                }))
             }
             Op::Select { c, t, f } => {
                 let (t, f) = (self.get(*t)?, self.get(*f)?);

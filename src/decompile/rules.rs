@@ -49,10 +49,12 @@ pub enum Kind {
     And,
     Or,
     Shift,
+    Intrinsic,
+    FloatCmp,
 }
 
 /// One past the index of the last kind.
-pub const KIND_COUNT: usize = Kind::Shift as usize + 1;
+pub const KIND_COUNT: usize = Kind::FloatCmp as usize + 1;
 
 pub fn kind_of(op: &Op) -> Option<Kind> {
     Some(match op {
@@ -86,6 +88,8 @@ pub fn kind_of(op: &Op) -> Option<Kind> {
         Op::Cmp { .. } => Kind::Cmp,
         Op::Select { .. } => Kind::Select,
         Op::Result { .. } => Kind::Result,
+        Op::Intrinsic { .. } => Kind::Intrinsic,
+        Op::FloatCmp { .. } => Kind::FloatCmp,
         _ => return None,
     })
 }
@@ -177,9 +181,13 @@ pub const OR_OR_CONSTANT: RuleId = 106;
 pub const AND_OR_CONSTANT: RuleId = 107;
 pub const OR_AND_ABSORB: RuleId = 108;
 pub const EXTRACT_LOW_BITWISE: RuleId = 109;
+pub const FOLD_FLOAT_CONST: RuleId = 110;
+pub const FLOAT_NEG_NEG: RuleId = 111;
+pub const FLOAT_ABS_ABS: RuleId = 112;
+pub const FOLD_FLOAT_COMPARE: RuleId = 113;
 
 /// One past the largest rule identifier.
-pub const RULE_ID_LIMIT: usize = 110;
+pub const RULE_ID_LIMIT: usize = 114;
 
 macro_rules! rule {
     ($id:ident, $kind:ident, $apply:ident) => {
@@ -297,6 +305,10 @@ pub static RULES: &[Rule] = &[
         condition
     ),
     rule!(BIT_TEST_UPDATE, Result, bit_test_update),
+    rule!(FOLD_FLOAT_CONST, Intrinsic, fold_float_const),
+    rule!(FLOAT_NEG_NEG, Intrinsic, float_neg_neg),
+    rule!(FLOAT_ABS_ABS, Intrinsic, float_abs_abs),
+    rule!(FOLD_FLOAT_COMPARE, FloatCmp, fold_float_compare),
 ];
 
 /// The name of a rule, including the three the driver applies itself.
@@ -2033,7 +2045,10 @@ fn cond_x87_float_compare(
     let compares = matches!(
         cx.intrinsic(name)?,
         IntrinsicDef::Value {
-            op: ValueOp::X87Float {
+            op: ValueOp::Float {
+                op: super::hir::FloatOp::Compare,
+                ..
+            } | ValueOp::X87Float {
                 op: crate::ir::X87FloatOp::CompareFlags,
                 ..
             }
@@ -2404,6 +2419,168 @@ fn bit_test_update(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     };
     let constant = cx.make_const(constant, 64)?;
     Some(Action::Rewrite(Op::Bin(op, before, constant)))
+}
+
+/// Constant-fold deterministic IEEE-754 canonical scalar float operations
+/// (`ValueOp::Float`). Leaves `NarrowF64ToF32` (32-bit float stores) and
+/// `Compare` (consumed by `Op::FloatCmp`) intact so store typing and
+/// comparison folding remain exact.
+fn fold_float_const(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    use super::hir::{FloatOp, ValueOp};
+    let Op::Intrinsic { name, .. } = cx.op(v) else {
+        return None;
+    };
+    let IntrinsicDef::Value {
+        op: ValueOp::Float { op, format },
+    } = *cx.intrinsic(name)?
+    else {
+        return None;
+    };
+    if matches!(op, FloatOp::NarrowF64ToF32 | FloatOp::Compare) {
+        return None;
+    }
+    let args = cx.intrinsic_args(v)?;
+    let mut vals = Vec::with_capacity(args.len());
+    for a in args {
+        let a = cx.find(a);
+        let c = cx.constant(a)?;
+        vals.push((Some(c), cx.bits(a)));
+    }
+    let folded = super::eval::eval_canonical_float(op, format, &vals, cx.bits(v)).ok()??;
+    Some(Action::Rewrite(Op::constant(folded)))
+}
+
+/// `-(-x) == x` in IEEE-754 floating-point (exact for all bit patterns,
+/// including NaNs and signed zeros).
+fn float_neg_neg(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    use super::hir::{FloatOp, ValueOp};
+    let Op::Intrinsic { name, .. } = cx.op(v) else {
+        return None;
+    };
+    let IntrinsicDef::Value {
+        op: ValueOp::Float {
+            op: FloatOp::Neg,
+            format,
+        },
+    } = *cx.intrinsic(name)?
+    else {
+        return None;
+    };
+    let [inner] = cx.intrinsic_args(v)?[..] else {
+        return None;
+    };
+    let inner = cx.find(inner);
+    let Op::Intrinsic { name: iname, .. } = cx.op(inner) else {
+        return None;
+    };
+    let IntrinsicDef::Value {
+        op: ValueOp::Float {
+            op: FloatOp::Neg,
+            format: ifmt,
+        },
+    } = *cx.intrinsic(iname)?
+    else {
+        return None;
+    };
+    if format != ifmt {
+        return None;
+    }
+    let [orig] = cx.intrinsic_args(inner)?[..] else {
+        return None;
+    };
+    let orig = cx.find(orig);
+    (cx.bits(orig) == cx.bits(v)).then_some(Action::Forward(orig))
+}
+
+/// `fabs(fabs(x)) == fabs(x)` in IEEE-754 floating-point (exact for all bit
+/// patterns, including NaNs).
+fn float_abs_abs(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    use super::hir::{FloatOp, ValueOp};
+    let Op::Intrinsic { name, .. } = cx.op(v) else {
+        return None;
+    };
+    let IntrinsicDef::Value {
+        op: ValueOp::Float {
+            op: FloatOp::Abs,
+            format,
+        },
+    } = *cx.intrinsic(name)?
+    else {
+        return None;
+    };
+    let [inner] = cx.intrinsic_args(v)?[..] else {
+        return None;
+    };
+    let inner = cx.find(inner);
+    let Op::Intrinsic { name: iname, .. } = cx.op(inner) else {
+        return None;
+    };
+    let IntrinsicDef::Value {
+        op: ValueOp::Float {
+            op: FloatOp::Abs,
+            format: ifmt,
+        },
+    } = *cx.intrinsic(iname)?
+    else {
+        return None;
+    };
+    if format != ifmt {
+        return None;
+    }
+    (cx.bits(inner) == cx.bits(v)).then_some(Action::Forward(inner))
+}
+
+/// Constant-fold `Op::FloatCmp` when both operands of its canonical
+/// `FloatOp::Compare` source are constants (respecting IEEE-754 NaN ordering).
+fn fold_float_compare(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    use super::hir::{FloatOp, ValueOp};
+    let Op::FloatCmp { pred, compare } = cx.op(v) else {
+        return None;
+    };
+    let compare = cx.find(compare);
+    let Op::Intrinsic { name, .. } = cx.op(compare) else {
+        return None;
+    };
+    let IntrinsicDef::Value {
+        op: ValueOp::Float {
+            op: FloatOp::Compare,
+            format,
+        },
+    } = *cx.intrinsic(name)?
+    else {
+        return None;
+    };
+    let [a, b] = cx.intrinsic_args(compare)?[..] else {
+        return None;
+    };
+    let (a, b) = (cx.find(a), cx.find(b));
+    let (ca, cb) = (cx.constant(a)?, cx.constant(b)?);
+    let code = super::eval::eval_canonical_float(
+        FloatOp::Compare,
+        format,
+        &[(Some(ca), cx.bits(a)), (Some(cb), cx.bits(b))],
+        32,
+    )
+    .ok()??;
+    let lt = (code & 1) != 0;
+    let gt = (code & 2) != 0;
+    let eq = (code & 4) != 0;
+    let un = (code & 8) != 0;
+    let hit = match pred {
+        FloatPred::Oeq => eq,
+        FloatPred::Une => !eq,
+        FloatPred::Olt => lt,
+        FloatPred::Ult => lt || un,
+        FloatPred::Ole => lt || eq,
+        FloatPred::Ule => lt || eq || un,
+        FloatPred::Ogt => gt,
+        FloatPred::Ugt => gt || un,
+        FloatPred::Oge => gt || eq,
+        FloatPred::Uge => gt || eq || un,
+        FloatPred::Uno => un,
+        FloatPred::Ord => !un,
+    };
+    Some(Action::Rewrite(Op::constant(u128::from(hit))))
 }
 
 #[cfg(test)]

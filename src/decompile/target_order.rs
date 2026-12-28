@@ -46,6 +46,30 @@ pub(super) fn applies(architecture: &str) -> bool {
     )
 }
 
+/// If `id` is an inline memory load of `bits` in the target's byte order
+/// (unwrapping a whole-value `ByteSwap` on big-endian targets), return its
+/// address operand.
+pub(crate) fn unwrap_load_address(
+    function: &Function,
+    id: ValueId,
+    bits: u16,
+    convention: Option<CallConvention>,
+    has_var: impl Fn(ValueId) -> bool,
+) -> Option<ValueId> {
+    let inner = if bits > 8 && big_endian_memory(convention) {
+        whole_byte_swap(function, id).filter(|&v| !has_var(v))?
+    } else {
+        id
+    };
+    if has_var(inner) {
+        return None;
+    }
+    match function.value(inner).op {
+        Op::Load { addr, .. } if function.value(inner).bits == bits => Some(addr),
+        _ => None,
+    }
+}
+
 /// The swap a store writes, when it writes one.
 fn stored_swap(function: &Function, store: ValueId) -> Option<ValueId> {
     match function.value(store).op {
