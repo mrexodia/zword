@@ -3508,33 +3508,23 @@ impl CalleeNames {
     pub fn infer_stripped_summaries(&mut self, graphs: &[(u64, crate::analysis::FunctionGraph)]) {
         use std::collections::HashMap;
 
-        // Pass 1: Local callee-side parameter live-ins (`r3..r10`, `f1..f8`)
-        // over each function's CFG, seeded with any existing DWARF prototypes.
-        let mut param_masks: HashMap<u64, (u16, u8, bool)> = HashMap::with_capacity(graphs.len());
+        // Solve callee-side parameter live-ins (`r3..r10`, `f1..f8`) to a
+        // bottom-up fixed point over the whole-program call-graph SCCs, seeded
+        // with authoritative DWARF prototypes. Handles arbitrary-depth
+        // forwarding chains and mutually recursive SCCs in O(V + E).
+        let graph_by_addr: HashMap<u64, &crate::analysis::FunctionGraph> =
+            graphs.iter().map(|(a, g)| (*a, g)).collect();
+        let mut seeds: HashMap<u64, (u16, u8, bool)> =
+            HashMap::with_capacity(self.dwarf_prototypes.len());
         for (&addr, summary) in &self.dwarf_prototypes {
-            param_masks.insert(addr, (summary.gpr_mask, summary.float_mask, false));
+            seeds.insert(addr, (summary.gpr_mask, summary.float_mask, false));
         }
-        for (addr, graph) in graphs {
-            if param_masks.contains_key(addr) {
-                continue;
-            }
-            if let Some(info) = ppc_callee_param_reads(graph, &self.power_save_millicode, None) {
-                param_masks.insert(*addr, info);
-            }
-        }
-        // Pass 2: One bottom-up interprocedural pass propagating direct `bl` /
-        // tail `b` callee parameter masks into callers that forward arguments.
-        let pass1_masks = param_masks.clone();
-        for (addr, graph) in graphs {
-            if self.dwarf_prototypes.contains_key(addr) {
-                continue;
-            }
-            if let Some(info) =
-                ppc_callee_param_reads(graph, &self.power_save_millicode, Some(&pass1_masks))
-            {
-                param_masks.insert(*addr, info);
-            }
-        }
+        let call_graph = super::interproc::CallGraph::from_graphs(graphs);
+        let save_millicode = &self.power_save_millicode;
+        let param_masks = call_graph.solve_bottom_up(seeds, 6, |addr, cur| {
+            let graph = graph_by_addr.get(&addr)?;
+            ppc_callee_param_reads(graph, save_millicode, Some(cur))
+        });
 
         // Pass 3: Caller-side return-register liveness after every direct
         // `bl target` call across all functions.
