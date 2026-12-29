@@ -24,8 +24,8 @@ pub const SSA_SCHEMA_VERSION: u32 = 8;
 const MAX_BLOCKS: usize = 4_096;
 const MAX_INSTRUCTIONS: usize = 65_536;
 const MAX_EFFECTS: usize = 131_072;
-const MAX_VARIABLES: usize = 128;
-const MAX_STATE_CELLS: usize = 500_000;
+const MAX_VARIABLES: usize = 256;
+const MAX_STATE_CELLS: usize = 2_000_000;
 const MAX_EXPRESSION_NODES: usize = 256;
 const MAX_TOTAL_EXPRESSION_NODES: usize = 1_000_000;
 
@@ -235,7 +235,7 @@ pub fn lift_function_to_ssa_fast(
     known_starts: Option<&std::collections::BTreeSet<u64>>,
     scratch: &mut crate::analysis::FastCfgScratch,
 ) -> anyhow::Result<FastSsaResult> {
-    let cfg = crate::analysis::analyze_cfg_fast_with_scratch(
+    match crate::analysis::analyze_cfg_fast_or_graph_with_scratch(
         image,
         entry,
         limits,
@@ -243,8 +243,27 @@ pub fn lift_function_to_ssa_fast(
         None,
         known_starts,
         scratch,
-    )?;
-    Ok(lift_fast_cfg_to_ssa(image, &cfg, limits))
+    )? {
+        crate::analysis::FastCfgOrGraph::Fast(cfg) => Ok(lift_fast_cfg_to_ssa(image, &cfg, limits)),
+        crate::analysis::FastCfgOrGraph::Full(graph) => {
+            let ir =
+                crate::ir::lift_function_for_profile(&graph, crate::decompile::profile::current());
+            let ir_exact_count = ir.exact_count;
+            let ir_partial_count = ir.partial_count;
+            let ir_opaque_count = ir.opaque_count;
+            let ssa = build_ssa(&ir);
+            let status = ssa.status;
+            Ok(FastSsaResult {
+                entry: graph.entry,
+                status,
+                ir_exact_count,
+                ir_partial_count,
+                ir_opaque_count,
+                ir,
+                ssa,
+            })
+        }
+    }
 }
 
 pub fn build_ssa(ir: &FunctionIr) -> FunctionSsa {

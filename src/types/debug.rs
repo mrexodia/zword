@@ -703,6 +703,121 @@ fn max_expansion(stored: usize) -> u64 {
         .saturating_add(65_536)
 }
 
+/// Embedded ELF DWARF function symbols and compile-unit groupings extracted via
+/// zword's bounded [`dwarf::read`] parser.
+#[derive(Debug, Default)]
+pub(crate) struct ElfDwarfEmbedderInfo {
+    pub function_symbols: std::collections::BTreeMap<u64, String>,
+    pub function_compile_units: std::collections::BTreeMap<u64, u32>,
+}
+
+/// Reads ELF embedded DWARF `DW_TAG_subprogram` function names and
+/// `DW_TAG_compile_unit` groupings keyed by entry VA directly through zword's
+/// bounded [`dwarf::read`] parser. Returns empty maps immediately when
+/// `.debug_info` is absent or empty.
+pub(crate) fn read_elf_dwarf_embedder_info<'a, R: object::read::ReadRef<'a>>(
+    data: R,
+) -> ElfDwarfEmbedderInfo {
+    let mut out = ElfDwarfEmbedderInfo::default();
+    let Ok(file) = object::File::parse(data) else {
+        return out;
+    };
+    let has_debug_info = file
+        .section_by_name(".debug_info")
+        .is_some_and(|s| s.size() > 0 && s.kind() != object::SectionKind::UninitializedData);
+    if !has_debug_info {
+        return out;
+    }
+    let arch = match file.architecture() {
+        object::Architecture::X86_64 => dwarf::Arch::X86_64,
+        object::Architecture::I386 => dwarf::Arch::X86,
+        object::Architecture::Aarch64 => dwarf::Arch::Aarch64,
+        object::Architecture::Arm => dwarf::Arch::Arm,
+        object::Architecture::PowerPc64 => dwarf::Arch::PowerPc64,
+        object::Architecture::PowerPc => dwarf::Arch::PowerPc32,
+        _ => dwarf::Arch::Other,
+    };
+    let little_endian = file.is_little_endian();
+    let mut section_bufs: HashMap<&'static str, std::borrow::Cow<'a, [u8]>> = HashMap::new();
+    let mut total = 0_u64;
+    let mut problems = Vec::new();
+    for name in DWARF_SECTIONS {
+        let Some(section) = file.section_by_name(name) else {
+            continue;
+        };
+        let Ok(compressed) = section.compressed_data() else {
+            continue;
+        };
+        let is_compressed = compressed.format != object::CompressionFormat::None;
+        if !admit_section(
+            name,
+            is_compressed,
+            compressed.data.len() as u64,
+            compressed.uncompressed_size,
+            &mut total,
+            &mut problems,
+        ) {
+            continue;
+        }
+        if is_compressed && compressed.uncompressed_size > max_expansion(compressed.data.len()) {
+            continue;
+        }
+        if let Ok(decompressed) = compressed.decompress() {
+            section_bufs.insert(name, decompressed);
+        }
+    }
+    if !section_bufs.contains_key(".debug_info") {
+        return out;
+    }
+    let get = |name: &str| section_bufs.get(name).map(|d| &**d);
+    let sections = dwarf::Sections {
+        info: get(".debug_info"),
+        abbrev: get(".debug_abbrev"),
+        str: get(".debug_str"),
+        line_str: get(".debug_line_str"),
+        str_offsets: get(".debug_str_offsets"),
+        addr: get(".debug_addr"),
+        ranges: get(".debug_ranges"),
+        rnglists: get(".debug_rnglists"),
+        loc: get(".debug_loc"),
+        types: get(".debug_types"),
+        line: get(".debug_line"),
+        ..dwarf::Sections::default()
+    };
+    let limits = DebugLimits {
+        max_records: 16_000_000,
+        ..DebugLimits::default()
+    };
+    let info = dwarf::read(&sections, little_endian, arch, &limits);
+    let mut cu_ids: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+    for func in info.functions {
+        if func.low == 0 {
+            continue;
+        }
+        let addr = if arch == dwarf::Arch::Arm {
+            func.low & !1
+        } else {
+            func.low
+        };
+        let chosen = func
+            .linkage_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(func.name.as_str());
+        if !chosen.is_empty() {
+            out.function_symbols
+                .entry(addr)
+                .or_insert_with(|| chosen.to_owned());
+        }
+        if let Some(cu) = func.compile_unit.as_deref().filter(|s| !s.is_empty()) {
+            let next_id = u32::try_from(cu_ids.len()).unwrap_or(u32::MAX);
+            let id = *cu_ids.entry(cu.to_owned()).or_insert(next_id);
+            out.function_compile_units.entry(addr).or_insert(id);
+        }
+    }
+    out
+}
+
 /// The import of one debug file, ready to write.
 struct Import {
     edits: Vec<Edit>,
