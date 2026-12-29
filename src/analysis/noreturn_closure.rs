@@ -650,7 +650,22 @@ impl Search<'_> {
                 .blocks
                 .iter()
                 .flat_map(|block| &block.instructions)
-                .filter(|record| record.flow == "call" && stays_in_isa(self.isa, record))
+                .filter(|record| {
+                    if record.flow == "call" {
+                        stays_in_isa(self.isa, record)
+                    } else if record.flow == "branch" && !record.successors.is_empty() {
+                        // External tail-call branch cut at a symbol/function boundary.
+                        record.successors.iter().all(|succ| {
+                            traversal
+                                .graph
+                                .blocks
+                                .binary_search_by_key(succ, |b| b.start)
+                                .is_err()
+                        })
+                    } else {
+                        false
+                    }
+                })
                 .filter_map(|record| called_function(self.image, self.isa, record)),
         );
         self.callees[start..].sort_unstable();
@@ -1150,6 +1165,21 @@ fn returns_whatever_its_callees_do(
                 "indirect_call" | "branch" if ends(block, index) => {
                     ended = true;
                     break;
+                }
+                // External tail-call branch (target outside this graph's blocks):
+                // behaves like a tail call to `callee` rather than an unknown escape.
+                "branch"
+                    if !record.successors.is_empty()
+                        && record.successors.iter().all(|s| block_at(*s).is_none()) =>
+                {
+                    match direct_record_target(isa, record) {
+                        Some(callee) if returns(record, callee) => return true,
+                        Some(_) => {
+                            ended = true;
+                            break;
+                        }
+                        None => return true,
+                    }
                 }
                 "next" | "indirect_call" | "conditional_branch" | "branch" => {}
                 // One that a condition can pass over ends no path.

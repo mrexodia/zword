@@ -19,12 +19,15 @@
 
 use crate::analysis::{FunctionGraph, InstructionRecord};
 use crate::image::Image;
+use std::collections::{BTreeMap, HashMap};
+
 use crate::ir::decode_hex_into;
-use crate::jump_table::{Dispatch, JumpTableEntry, JumpTableEvidence};
+use crate::jump_table::{Dispatch, JumpTableEntry, JumpTableEvidence, ReentryGuardEvidence};
 use crate::power::{Insn, Op, Variant, decode::decode as decode_words};
 
 const MAX_ENTRIES: u64 = 512;
 const MAX_SETUP: usize = 12;
+const MAX_ALIAS_ROUNDS: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RegVal {
@@ -45,6 +48,193 @@ enum RegVal {
     },
 }
 
+/// Alias relation `reg == origin & low_bits(width)` where `width >= 32`
+/// indicates an exact low-32-bit copy (`mr`, `ori r,s,0`, `clrldi r,s,32`,
+/// `extsw`) and `0 < width < 32` indicates a low-bit mask (`clrlwi`/`clrldi`).
+type AliasMap = [Option<(u8, u8)>; 32];
+
+fn step_alias_record(variant: Variant, record: &InstructionRecord, aliases: &mut AliasMap) {
+    let Some((word, insn)) = decode(record, variant) else {
+        *aliases = [None; 32];
+        return;
+    };
+    let op = word >> 26;
+    let rt = ((word >> 21) & 31) as usize;
+    let ra = ((word >> 16) & 31) as usize;
+    let rb = ((word >> 11) & 31) as usize;
+
+    let invalidate = |aliases: &mut AliasMap, written: usize| {
+        aliases[written] = None;
+        for slot in aliases.iter_mut() {
+            if let Some((orig, _)) = *slot
+                && usize::from(orig) == written
+            {
+                *slot = None;
+            }
+        }
+    };
+
+    // Calls clobber volatile GPRs (r0, r3..=r12).
+    if record.flow == "call" || record.flow == "indirect_call" {
+        invalidate(aliases, 0);
+        for reg in 3..=12 {
+            invalidate(aliases, reg);
+        }
+        return;
+    }
+
+    match op {
+        // `ori ra, rs, 0` (`mr`-equivalent)
+        24 if (word & 0xffff) == 0 => {
+            if ra != rt {
+                let src = aliases[rt].unwrap_or((rt as u8, 64));
+                invalidate(aliases, ra);
+                if usize::from(src.0) != ra {
+                    aliases[ra] = Some(src);
+                }
+            }
+        }
+        // `rlwinm ra, rs, 0, mb, 31` (`clrlwi ra, rs, mb`)
+        21 => {
+            let sh = ((word >> 11) & 31) as u8;
+            let mb = ((word >> 6) & 31) as u8;
+            let me = ((word >> 1) & 31) as u8;
+            if sh == 0 && me == 31 {
+                let width = 32u8.saturating_sub(mb);
+                let src = if width > 0 {
+                    match aliases[rt] {
+                        Some((orig, w)) if usize::from(orig) != ra => Some((orig, w.min(width))),
+                        _ if ra != rt => Some((rt as u8, width)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                invalidate(aliases, ra);
+                aliases[ra] = src;
+            } else {
+                invalidate(aliases, ra);
+            }
+        }
+        // `rldicl ra, rs, 0, mb` (`clrldi ra, rs, mb`)
+        30 => {
+            let sh = (((word >> 11) & 31) | (((word >> 1) & 1) << 5)) as u8;
+            let xo3 = (word >> 2) & 7;
+            if sh == 0 && xo3 == 0 {
+                let mb = (((word >> 6) & 31) | (((word >> 5) & 1) << 5)) as u8;
+                let width = 64u8.saturating_sub(mb);
+                let src = if width > 0 {
+                    match aliases[rt] {
+                        Some((orig, w)) if usize::from(orig) != ra => Some((orig, w.min(width))),
+                        _ if ra != rt => Some((rt as u8, width)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                invalidate(aliases, ra);
+                aliases[ra] = src;
+            } else {
+                invalidate(aliases, ra);
+            }
+        }
+        31 => {
+            let xo = (word >> 1) & 0x3ff;
+            // `mr ra, rs` (`or ra, rs, rs`) or `extsw ra, rs`
+            if (xo == 444 && rt == rb) || xo == 986 {
+                let width = if xo == 986 { 32 } else { 64 };
+                if ra != rt {
+                    let src = match aliases[rt] {
+                        Some((orig, w)) if usize::from(orig) != ra => Some((orig, w.min(width))),
+                        _ => Some((rt as u8, width)),
+                    };
+                    invalidate(aliases, ra);
+                    aliases[ra] = src;
+                }
+            } else if let Some(Op::R(dst)) = insn.operands().first() {
+                invalidate(aliases, usize::from(*dst));
+            }
+        }
+        // GPR-writing immediates / loads (stores do not write GPRs; update forms write ra too).
+        7 | 8 | 12..=15 | 32 | 34 | 40 | 42 | 58 => invalidate(aliases, rt),
+        33 | 35 | 41 | 43 => {
+            invalidate(aliases, rt);
+            if ra != 0 {
+                invalidate(aliases, ra);
+            }
+        }
+        24..=29 => invalidate(aliases, ra),
+        37 | 39 | 45 | 47 | 53 | 55 => {
+            if ra != 0 {
+                invalidate(aliases, ra);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Forward CFG fixed-point computing dominating register aliases at each block
+/// entry. Soundly intersects across predecessors at join points.
+fn compute_block_entry_aliases(graph: &FunctionGraph, variant: Variant) -> HashMap<u64, AliasMap> {
+    let mut entry_states: HashMap<u64, AliasMap> = HashMap::with_capacity(graph.blocks.len());
+    entry_states.insert(graph.entry, [None; 32]);
+    let block_index: HashMap<u64, usize> = graph
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.start, i))
+        .collect();
+    let mut visits = vec![0usize; graph.blocks.len()];
+    let mut worklist = vec![graph.entry];
+    while let Some(start) = worklist.pop() {
+        let Some(&bi) = block_index.get(&start) else {
+            continue;
+        };
+        if visits[bi] >= MAX_ALIAS_ROUNDS {
+            continue;
+        }
+        visits[bi] += 1;
+        let mut state = entry_states.get(&start).copied().unwrap_or([None; 32]);
+        let block = &graph.blocks[bi];
+        for record in &block.instructions {
+            step_alias_record(variant, record, &mut state);
+        }
+        for &succ in &block.successors {
+            if !block_index.contains_key(&succ) {
+                continue;
+            }
+            match entry_states.get_mut(&succ) {
+                None => {
+                    entry_states.insert(succ, state);
+                    worklist.push(succ);
+                }
+                Some(existing) => {
+                    let mut changed = false;
+                    for i in 0..32 {
+                        if existing[i] != state[i] && existing[i].is_some() {
+                            existing[i] = None;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        worklist.push(succ);
+                    }
+                }
+            }
+        }
+    }
+    entry_states
+}
+
+struct GuardCandidate {
+    guard: GuardInfo,
+    chain: Vec<u64>,
+    jump_address: u64,
+    table: u64,
+    table_file_offset: u64,
+    entries: Vec<JumpTableEntry>,
+}
+
 pub(crate) fn infer_all(image: &Image, graph: &FunctionGraph) -> Vec<Dispatch> {
     let Some(variant) = Variant::for_architecture(&image.info.architecture) else {
         return Vec::new();
@@ -52,12 +242,202 @@ pub(crate) fn infer_all(image: &Image, graph: &FunctionGraph) -> Vec<Dispatch> {
     if image.info.format != "elf" {
         return Vec::new();
     }
+    let has_bctr = graph.blocks.iter().any(|block| {
+        block
+            .instructions
+            .last()
+            .is_some_and(|record| record.flow == "indirect_branch")
+    });
+    if !has_bctr {
+        return Vec::new();
+    }
     let toc = image.power_toc();
-    graph
-        .blocks
-        .iter()
-        .filter_map(|block| infer_from_guard(image, graph, variant, toc, &block.instructions))
-        .collect()
+    let entry_aliases = compute_block_entry_aliases(graph, variant);
+
+    let mut by_jump: BTreeMap<u64, Vec<GuardCandidate>> = BTreeMap::new();
+    for block in &graph.blocks {
+        let init_aliases = entry_aliases
+            .get(&block.start)
+            .copied()
+            .unwrap_or([None; 32]);
+        if let Some(cand) = infer_candidate(
+            image,
+            graph,
+            variant,
+            toc,
+            &block.instructions,
+            init_aliases,
+        ) {
+            by_jump.entry(cand.jump_address).or_default().push(cand);
+        }
+    }
+
+    let mut incoming: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
+    for block in &graph.blocks {
+        let Some(last) = block.instructions.last() else {
+            continue;
+        };
+        for &succ in &block.successors {
+            incoming
+                .entry(succ)
+                .or_default()
+                .push((block.start, last.address));
+        }
+    }
+
+    let mut out = Vec::new();
+    for (jump_address, cands) in by_jump {
+        let Some(first) = cands.first() else {
+            continue;
+        };
+        if cands.len() == 1 {
+            let protected_start = *first.chain.first().unwrap_or(&jump_address);
+            let mut reentry_guards = Vec::new();
+            if first.guard.dispatch_start != protected_start
+                && let Some(bridge) = graph
+                    .blocks
+                    .iter()
+                    .find(|b| b.start == first.guard.dispatch_start)
+                && bridge.instructions.len() == 1
+                && bridge.instructions[0].flow == "branch"
+                && bridge.successors.as_slice() == [protected_start]
+                && incoming.get(&bridge.start).is_some_and(|preds| {
+                    preds
+                        .iter()
+                        .all(|&(_, ea)| ea == first.guard.branch_address)
+                })
+            {
+                reentry_guards.push(ReentryGuardEvidence {
+                    compare_address: first.guard.compare_address,
+                    guard_address: first.guard.branch_address,
+                    bridge_start: bridge.instructions[0].address,
+                    reentry_address: protected_start,
+                });
+            }
+            out.push(Dispatch {
+                jump_address,
+                protected_start,
+                compare_address: first.guard.branch_address,
+                evidence: JumpTableEvidence {
+                    encoding: "power_table_relative_i32".to_owned(),
+                    selector: format!("r{}", first.guard.selector),
+                    guard_address: first.guard.branch_address,
+                    alternate_guard_address: None,
+                    reentry_guards,
+                    default_address: first.guard.default_address,
+                    table_address: first.table,
+                    table_file_offset: first.table_file_offset,
+                    target_base: None,
+                    index_remap: None,
+                    selector_proof: None,
+                    entries: first.entries.clone(),
+                    assumptions: Vec::new(),
+                },
+            });
+            continue;
+        }
+
+        let matching: Vec<&GuardCandidate> = cands
+            .iter()
+            .filter(|c| c.table == first.table && c.entries.len() == first.entries.len())
+            .collect();
+        let Some(&merge_start) = first
+            .chain
+            .iter()
+            .find(|&&blk| matching.iter().all(|c| c.chain.contains(&blk)))
+        else {
+            continue;
+        };
+
+        let mut reentry_guards = Vec::new();
+        let mut alternate_guard_address = None;
+        let preds = incoming.get(&merge_start).map(Vec::as_slice).unwrap_or(&[]);
+        let mut all_verified = !preds.is_empty();
+        for &(pred_start, pred_last_ea) in preds {
+            let mut proved_by = None;
+            for cand in &matching {
+                if pred_last_ea == cand.guard.branch_address {
+                    proved_by = Some(*cand);
+                    break;
+                }
+                let in_prefix = cand
+                    .chain
+                    .iter()
+                    .take_while(|&&b| b != merge_start)
+                    .any(|&b| b == pred_start)
+                    || pred_start == cand.guard.dispatch_start;
+                if in_prefix {
+                    let mut cur = pred_start;
+                    let mut ok = false;
+                    for _ in 0..4 {
+                        let Some(ps) = incoming.get(&cur) else {
+                            break;
+                        };
+                        if ps.len() == 1 && ps[0].1 == cand.guard.branch_address {
+                            ok = true;
+                            break;
+                        }
+                        if ps.len() == 1
+                            && (cand.chain.contains(&ps[0].0)
+                                || ps[0].0 == cand.guard.dispatch_start)
+                        {
+                            cur = ps[0].0;
+                        } else {
+                            break;
+                        }
+                    }
+                    if ok {
+                        proved_by = Some(*cand);
+                        break;
+                    }
+                }
+            }
+            if let Some(cand) = proved_by {
+                if pred_last_ea != first.guard.branch_address {
+                    if alternate_guard_address.is_none()
+                        && cand.guard.branch_address != first.guard.branch_address
+                        && pred_last_ea == cand.guard.branch_address
+                    {
+                        alternate_guard_address = Some(cand.guard.branch_address);
+                    } else {
+                        reentry_guards.push(ReentryGuardEvidence {
+                            compare_address: cand.guard.compare_address,
+                            guard_address: cand.guard.branch_address,
+                            bridge_start: pred_last_ea,
+                            reentry_address: merge_start,
+                        });
+                    }
+                }
+            } else {
+                all_verified = false;
+                break;
+            }
+        }
+        if !all_verified {
+            continue;
+        }
+        out.push(Dispatch {
+            jump_address,
+            protected_start: merge_start,
+            compare_address: first.guard.branch_address,
+            evidence: JumpTableEvidence {
+                encoding: "power_table_relative_i32".to_owned(),
+                selector: format!("r{}", first.guard.selector),
+                guard_address: first.guard.branch_address,
+                alternate_guard_address,
+                reentry_guards,
+                default_address: first.guard.default_address,
+                table_address: first.table,
+                table_file_offset: first.table_file_offset,
+                target_base: None,
+                index_remap: None,
+                selector_proof: None,
+                entries: first.entries.clone(),
+                assumptions: Vec::new(),
+            },
+        });
+    }
+    out
 }
 
 fn decode(record: &InstructionRecord, variant: Variant) -> Option<(u32, Insn)> {
@@ -284,6 +664,7 @@ fn step_reg_state(
             };
         }
         // `rldic` / `rldicr` / `rldicl` (op 30): SNC emits `rldic rIdx, rSel, 2, 30` (xo=2, sh=2)
+        // and GCC/Havok emits `sldi rIdx, rSel, 2` (`rldicr`, xo=1, sh=2).
         30 => {
             let sh = (((word >> 11) & 31) | (((word >> 1) & 1) << 5)) as u8;
             let xo3 = (word >> 2) & 7;
@@ -349,112 +730,114 @@ fn step_reg_state(
     Some(())
 }
 
+/// Follow a linear chain of setup blocks from `start` (skipping an optional
+/// 1-instruction unconditional `branch` bridge and stepping across block splits
+/// caused by another guard merging mid-setup, up to `MAX_SETUP` instructions)
+/// until reaching a block ending in `bctr`.
+fn collect_dispatch_chain<'a>(
+    graph: &'a FunctionGraph,
+    variant: Variant,
+    start: u64,
+) -> Option<(Vec<u64>, Vec<&'a InstructionRecord>, &'a InstructionRecord)> {
+    let find_block = |addr: u64| graph.blocks.iter().find(|block| block.start == addr);
+    let mut cur = find_block(start)?;
+    // Skip an optional 1-instruction unconditional `b dispatch` bridge.
+    if cur.instructions.len() == 1
+        && cur.instructions[0].flow == "branch"
+        && cur.successors.len() == 1
+    {
+        cur = find_block(cur.successors[0])?;
+    }
+
+    let mut chain = Vec::with_capacity(3);
+    let mut setup: Vec<&'a InstructionRecord> = Vec::with_capacity(MAX_SETUP);
+    for _ in 0..4 {
+        if chain.contains(&cur.start) {
+            return None;
+        }
+        chain.push(cur.start);
+        let [body @ .., last] = cur.instructions.as_slice() else {
+            return None;
+        };
+        if last.flow == "indirect_branch" {
+            let (jword, jinsn) = decode(last, variant)?;
+            if jinsn.mnemonic != "bctr" || jword != 0x4e80_0420 {
+                return None;
+            }
+            setup.extend(body.iter());
+            if setup.is_empty() || setup.len() > MAX_SETUP {
+                return None;
+            }
+            return Some((chain, setup, last));
+        }
+        // Only follow straight-line fallthrough or unconditional `b` into the
+        // next setup block (e.g. two guards converging at `lwzx r0, r9, r11`).
+        if !matches!(last.flow.as_str(), "next" | "branch") || cur.successors.len() != 1 {
+            return None;
+        }
+        setup.extend(body.iter());
+        if last.flow == "next" {
+            setup.push(last);
+        }
+        if setup.len() > MAX_SETUP {
+            return None;
+        }
+        cur = find_block(cur.successors[0])?;
+    }
+    None
+}
+
 /// Inspect a guard block ending in a conditional branch after an unsigned
 /// immediate compare (`cmplwi` / `cmpldi`) on `crF`.
-fn infer_from_guard(
+fn infer_candidate(
     image: &Image,
     graph: &FunctionGraph,
     variant: Variant,
     toc: Option<u64>,
     instructions: &[InstructionRecord],
-) -> Option<Dispatch> {
+    mut aliases: AliasMap,
+) -> Option<GuardCandidate> {
     let guard = parse_guard(variant, instructions)?;
-    // Resolve an optional 1-instruction unconditional jump bridge (`b dispatch`)
-    // between the guard branch and the dispatch block.
-    let resolve_dispatch = |start: u64| -> Option<&crate::analysis::Block> {
-        let block = graph.blocks.iter().find(|block| block.start == start)?;
-        if block.instructions.len() == 1
-            && block.instructions[0].flow == "jump"
-            && block.successors.len() == 1
-        {
-            graph
-                .blocks
-                .iter()
-                .find(|next| next.start == block.successors[0])
-        } else {
-            Some(block)
-        }
-    };
-    let dispatch = resolve_dispatch(guard.dispatch_start)?;
-    let dispatch_start = dispatch.start;
-    let [setup @ .., jump_record] = dispatch.instructions.as_slice() else {
-        return None;
-    };
-    if setup.is_empty() || setup.len() > MAX_SETUP {
-        return None;
-    }
-    let (jword, jinsn) = decode(jump_record, variant)?;
-    if jinsn.mnemonic != "bctr" || jword != 0x4e80_0420 {
-        return None;
+    let (chain, setup, jump_record) = collect_dispatch_chain(graph, variant, guard.dispatch_start)?;
+
+    let before = &instructions[..instructions.len() - 1];
+    // Advance block-entry dominating aliases up to `cmplwi`.
+    for record in &before[..guard.compare_index] {
+        step_alias_record(variant, record, &mut aliases);
     }
 
     let mut regs = [RegVal::Unknown; 32];
-    regs[usize::from(guard.selector)] = RegVal::Selector;
+    let sel = usize::from(guard.selector);
+    regs[sel] = RegVal::Selector;
 
-    // Look backwards before `cmplwi` for an alias of `guard.selector`
-    // (`clrlwi rCmp, rOrig, mb`, `clrldi rCmp, rOrig, mb`, or `mr rCmp, rOrig`)
-    // where `rOrig` stays unmodified up to `cmplwi`.
-    let before = &instructions[..instructions.len() - 1];
-    let mut clobbered = [false; 32];
-    for record in before[..guard.compare_index].iter().rev() {
-        let (word, insn) = decode(record, variant)?;
-        let op = word >> 26;
-        let rt = ((word >> 21) & 31) as usize;
-        let ra = ((word >> 16) & 31) as usize;
-        let rb = ((word >> 11) & 31) as usize;
-        if op == 21 && ra == usize::from(guard.selector) {
-            let sh = ((word >> 11) & 31) as u8;
-            let mb = ((word >> 6) & 31) as u8;
-            let me = ((word >> 1) & 31) as u8;
-            if sh == 0 && me == 31 && !clobbered[rt] {
-                let width = 32u8.saturating_sub(mb);
-                if width > 0 {
-                    regs[rt] = if width == 32 {
-                        RegVal::Selector
-                    } else {
-                        RegVal::SelectorMasked(width)
-                    };
-                }
-            }
-            break;
-        }
-        if op == 30 && ra == usize::from(guard.selector) {
-            let sh = (((word >> 11) & 31) | (((word >> 1) & 1) << 5)) as u8;
-            let xo3 = (word >> 2) & 7;
-            if sh == 0 && xo3 == 0 && !clobbered[rt] {
-                let mb = (((word >> 6) & 31) | (((word >> 5) & 1) << 5)) as u8;
-                let width = 64u8.saturating_sub(mb);
-                if width > 0 {
-                    regs[rt] = if width >= 32 {
-                        RegVal::Selector
-                    } else {
-                        RegVal::SelectorMasked(width)
-                    };
-                }
-            }
-            break;
-        }
-        if op == 31 && ((word >> 1) & 0x3ff) == 444 && rt == rb && ra == usize::from(guard.selector)
+    // Seed aliases of `guard.selector` proven by dominating CFG dataflow:
+    //   - Any `x` with `aliases[x] == (sel, w)` where `w >= 32` holds the exact
+    //     low 32 bits of `sel` (`RegVal::Selector`).
+    //   - If `aliases[sel] == (orig, w)`:
+    //       * `w >= 32` -> `orig` and all `w2 >= 32` aliases of `orig` are `Selector`.
+    //       * `0 < w < 32` -> `orig` is `SelectorMasked(w)` (`clrlwi`/`clrldi`).
+    for (r, slot) in aliases.iter().enumerate() {
+        if let Some((orig, w)) = *slot
+            && usize::from(orig) == sel
+            && w >= 32
         {
-            if !clobbered[rt] {
-                regs[rt] = RegVal::Selector;
-            }
-            break;
+            regs[r] = RegVal::Selector;
         }
-        // Track writes so we don't alias a register that was overwritten
-        // between its definition and `cmplwi`.
-        match op {
-            14 | 15 | 32..=35 | 40..=43 | 58 => clobbered[rt] = true,
-            21 | 24..=30 => clobbered[ra] = true,
-            31 => {
-                if let Some(Op::R(dst)) = insn.operands().first() {
-                    clobbered[usize::from(*dst)] = true;
+    }
+    if let Some((orig, w)) = aliases[sel] {
+        let orig_idx = usize::from(orig);
+        if w >= 32 {
+            regs[orig_idx] = RegVal::Selector;
+            for (r, slot) in aliases.iter().enumerate() {
+                if let Some((o2, w2)) = *slot
+                    && usize::from(o2) == orig_idx
+                    && w2 >= 32
+                {
+                    regs[r] = RegVal::Selector;
                 }
             }
-            _ => {}
-        }
-        if clobbered[usize::from(guard.selector)] {
-            break;
+        } else if w > 0 {
+            regs[orig_idx] = RegVal::SelectorMasked(w);
         }
     }
 
@@ -464,7 +847,7 @@ fn infer_from_guard(
     for record in &before[guard.compare_index + 1..] {
         step_reg_state(image, variant, toc, record, &mut regs, &mut ctr)?;
     }
-    for record in setup {
+    for record in &setup {
         step_reg_state(image, variant, toc, record, &mut regs, &mut ctr)?;
     }
 
@@ -474,13 +857,26 @@ fn infer_from_guard(
     let dispatch_end = jump_record
         .address
         .checked_add(u64::from(jump_record.size))?;
+    let dispatch_ranges: Vec<std::ops::Range<u64>> = chain
+        .iter()
+        .filter_map(|&start| {
+            let blk = graph.blocks.iter().find(|b| b.start == start)?;
+            let end = blk
+                .instructions
+                .last()
+                .and_then(|r| r.address.checked_add(u64::from(r.size)))
+                .unwrap_or(start);
+            Some(start..end)
+        })
+        .collect();
     let valid_destination = |target: u64| {
         target.is_multiple_of(4)
             && target < variant.address_space_end()
             && image.is_executable_address(target)
             && target != guard.branch_address
             && target != guard.compare_address
-            && !(dispatch_start..dispatch_end).contains(&target)
+            && target != dispatch_end
+            && !dispatch_ranges.iter().any(|r| r.contains(&target))
     };
     let table_bytes_len = (guard.count as usize).checked_mul(4)?;
     let (table_file_offset, bytes) = image.read_static_jump_table(table, table_bytes_len).ok()?;
@@ -503,36 +899,12 @@ fn infer_from_guard(
         });
     }
 
-    // Check if another block in the same function is a second matching guard
-    // entering `dispatch_start` directly or through a 1-instruction `b` bridge.
-    let alternate_guard_address = graph.blocks.iter().find_map(|other| {
-        let alt = parse_guard(variant, &other.instructions)?;
-        let alt_dispatch = resolve_dispatch(alt.dispatch_start)?.start;
-        (alt.branch_address != guard.branch_address
-            && alt_dispatch == dispatch_start
-            && alt.selector == guard.selector
-            && alt.count <= guard.count)
-            .then_some(alt.branch_address)
-    });
-
-    Some(Dispatch {
+    Some(GuardCandidate {
+        guard,
+        chain,
         jump_address: jump_record.address,
-        protected_start: dispatch_start,
-        compare_address: guard.branch_address,
-        evidence: JumpTableEvidence {
-            encoding: "power_table_relative_i32".to_owned(),
-            selector: format!("r{}", guard.selector),
-            guard_address: guard.branch_address,
-            alternate_guard_address,
-            reentry_guards: Vec::new(),
-            default_address: guard.default_address,
-            table_address: table,
-            table_file_offset,
-            target_base: None,
-            index_remap: None,
-            selector_proof: None,
-            entries,
-            assumptions: Vec::new(),
-        },
+        table,
+        table_file_offset,
+        entries,
     })
 }

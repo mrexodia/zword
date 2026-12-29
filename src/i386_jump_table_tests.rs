@@ -349,14 +349,14 @@ fn a_table_that_the_loader_or_the_program_may_change_is_not_followed() {
 
 #[test]
 fn a_bound_past_the_limit_is_not_followed() {
-    // `cmp eax, 0x200` admits 513 values.
-    let mut before = vec![0x8b, 0x44, 0x24, 4, 0x3d, 0, 2, 0, 0];
+    // `cmp eax, 0x800` admits 2049 values.
+    let mut before = vec![0x8b, 0x44, 0x24, 4, 0x3d, 0, 8, 0, 0];
     default_if(&mut before, 0x77);
     jump(&mut before);
     assert_eq!(
         refusal(&Plain::with(before).graph()),
         format!(
-            "its bound admits 513 values, more than the 512 words read of the table at \
+            "its bound admits 2049 values, more than the 2048 words read of the table at \
              0x{TABLE:x}"
         )
     );
