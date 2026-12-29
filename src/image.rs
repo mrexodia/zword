@@ -165,6 +165,10 @@ pub struct EmbedderMetadata {
     pub exports: Vec<String>,
     /// Recovered function symbol names keyed by virtual address (Thumb bit cleared).
     pub function_symbols: BTreeMap<u64, String>,
+    /// PowerPC64 / PS3 Cell PPU TOC base address (`r2`) from `.opd`, when present.
+    pub toc_base: Option<u64>,
+    /// DWARF `DW_TAG_compile_unit` group IDs keyed by function entry VA.
+    pub function_compile_units: BTreeMap<u64, u32>,
 }
 
 /// Tables read from the image the first time an analysis asks for them, each
@@ -1464,7 +1468,10 @@ impl Image {
     pub fn embedder_metadata(&self) -> EmbedderMetadata {
         const EXPORT_LIMIT: usize = 65_536;
         const SYMBOL_LIMIT: usize = 262_144;
-        let mut meta = EmbedderMetadata::default();
+        let mut meta = EmbedderMetadata {
+            toc_base: self.power_toc(),
+            ..EmbedderMetadata::default()
+        };
         let mut import_set = BTreeSet::new();
         let mut export_set = BTreeSet::new();
 
@@ -1556,6 +1563,22 @@ impl Image {
                         }
                     }
                 }
+                let dwarf_info = if let Some(owned) = self.owned_bytes() {
+                    crate::types::debug::read_elf_dwarf_embedder_info(owned.as_ref())
+                } else if let Ok(cloned) = self
+                    .file
+                    .lock()
+                    .and_then(|f| f.try_clone().map_err(|_| std::sync::PoisonError::new(f)))
+                {
+                    let cache = object::read::ReadCache::new(cloned);
+                    crate::types::debug::read_elf_dwarf_embedder_info(&cache)
+                } else {
+                    crate::types::debug::ElfDwarfEmbedderInfo::default()
+                };
+                for (addr, name) in dwarf_info.function_symbols {
+                    meta.function_symbols.entry(addr).or_insert(name);
+                }
+                meta.function_compile_units = dwarf_info.function_compile_units;
             }
             "macho" => {
                 for (&slot_va, slot) in self.import_slots() {

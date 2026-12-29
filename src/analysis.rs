@@ -3218,6 +3218,16 @@ pub fn analyze_cfg_fast(
     )
 }
 
+/// Result of [`analyze_cfg_fast_or_graph_with_scratch`]: either the lightweight
+/// [`FastFunctionCfg`] or a full [`FunctionGraph`] when indirect-branch / switch
+/// refinement was triggered (allowing SSA lifting to consume the full graph directly
+/// without losing `jump_table`, `pe_import`, `thumb_it`, or `go_call` metadata).
+#[derive(Debug, Clone)]
+pub enum FastCfgOrGraph {
+    Fast(FastFunctionCfg),
+    Full(FunctionGraph),
+}
+
 /// Same as [`analyze_cfg_fast`], reusing caller-owned heap buffers in `scratch`
 /// across functions to eliminate per-function hash-table/queue allocations and
 /// using a 1-slot segment fast cache for executable byte lookups.
@@ -3230,6 +3240,38 @@ pub fn analyze_cfg_fast_with_scratch(
     known_starts: Option<&BTreeSet<u64>>,
     scratch: &mut FastCfgScratch,
 ) -> Result<FastFunctionCfg> {
+    match analyze_cfg_fast_or_graph_with_scratch(
+        image,
+        entry,
+        limits,
+        x86_cache,
+        inferred_arm_mode,
+        known_starts,
+        scratch,
+    )? {
+        FastCfgOrGraph::Fast(cfg) => Ok(cfg),
+        FastCfgOrGraph::Full(graph) => {
+            let base_isa = InstructionSet::for_image(image).unwrap_or(InstructionSet::X86);
+            let isa = match graph.arm_mode {
+                Some(mode) if base_isa.arm_mode().is_some() => InstructionSet::Arm32(mode),
+                _ => base_isa,
+            };
+            Ok(fast_cfg_from_graph(graph, isa, known_starts))
+        }
+    }
+}
+
+/// Same as [`analyze_cfg_fast_with_scratch`], returning the full refined
+/// [`FunctionGraph`] directly when switch/jump-table escalation fires.
+pub fn analyze_cfg_fast_or_graph_with_scratch(
+    image: &Image,
+    entry: u64,
+    limits: Limits,
+    x86_cache: Option<&crate::discovery::DecodedX86Cache>,
+    inferred_arm_mode: Option<ArmMode>,
+    known_starts: Option<&BTreeSet<u64>>,
+    scratch: &mut FastCfgScratch,
+) -> Result<FastCfgOrGraph> {
     if limits.max_instructions == 0 || limits.max_blocks == 0 {
         bail!("analysis limits must be positive");
     }
@@ -3555,7 +3597,7 @@ pub fn analyze_cfg_fast_with_scratch(
             .iter()
             .any(|b| b.instructions.iter().any(|rec| rec.jump_table.is_some()))
     {
-        return Ok(fast_cfg_from_graph(refined, isa, known_starts));
+        return Ok(FastCfgOrGraph::Full(refined));
     }
 
     // Assemble deterministically ordered basic blocks from `scratch.nodes`.
@@ -3592,7 +3634,7 @@ pub fn analyze_cfg_fast_with_scratch(
     scratch.call_targets.sort_unstable();
     scratch.call_targets.dedup();
     let instruction_count = blocks.iter().map(|b| b.instructions.len()).sum();
-    Ok(FastFunctionCfg {
+    Ok(FastCfgOrGraph::Fast(FastFunctionCfg {
         entry,
         arm_mode: isa.arm_mode(),
         status: if partial {
@@ -3609,7 +3651,7 @@ pub fn analyze_cfg_fast_with_scratch(
         has_noreturn_cut,
         has_tail_jump_cut,
         has_invalid_insn,
-    })
+    }))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
