@@ -165,30 +165,47 @@ fn candidates<'a>(
         let jump = decode(record).filter(|jump| jump.code() == Code::Jmp_rm32)?;
         let (ways, factory) =
             tools.get_or_insert_with(|| (WaysIn::of(graph), InstructionInfoFactory::new()));
-        // Only position-independent code jumps to an address it has computed.
+        // Only position-independent code jumps to an address it has computed;
+        // for PE32, compute cross-block constants lazily only when the local
+        // pass finds no bound (e.g. register-held bounds like `lea ecx, [ebx+3]`
+        // defined in a dominating block).
         if starts.is_none() && image.info.format == "elf" && jump.op0_kind() == OpKind::Register {
             starts = Some(flow::Starts::of(image, graph, factory));
         }
         let nothing = flow::Starts::default();
-        let starts = starts.as_ref().unwrap_or(&nothing);
-        let mut bounded = |way| bounded(image, way, block, &jump, starts, factory);
-        let found = match ways.leading_to(graph, block)[..] {
-            [] => bounded(None).map(Ok),
-            [way] => bounded(Some(way)).map(Ok),
-            ref ways => match bounded(None) {
-                Some(found) => Some(Ok(found)),
-                None => on_every_way(block, ways, bounded),
-            },
+        let leading = ways.leading_to(graph, block);
+        let try_resolve = |active_starts: &flow::Starts,
+                           factory: &mut InstructionInfoFactory|
+         -> Option<Result<Bounded, String>> {
+            match leading.as_slice() {
+                [] => bounded(image, None, block, &jump, active_starts, factory).map(Ok),
+                [way] if !way.unconditional => {
+                    bounded(image, Some(*way), block, &jump, active_starts, factory).map(Ok)
+                }
+                ways => match bounded(image, None, block, &jump, active_starts, factory) {
+                    Some(found) => Some(Ok(found)),
+                    None => on_every_way(image, block, &jump, ways, active_starts, factory),
+                },
+            }
+        };
+        let found = match try_resolve(starts.as_ref().unwrap_or(&nothing), factory) {
+            Some(found) => Some(found),
+            None if starts.is_none() => {
+                starts = Some(flow::Starts::of(image, graph, factory));
+                try_resolve(starts.as_ref().unwrap_or(&nothing), factory)
+            }
+            None => None,
         }?;
+        let active_starts = starts.as_ref().unwrap_or(&nothing);
         let read = found.and_then(|found| {
-            if finished && !starts.returns && found.rests & 1 << ESP != 0 {
+            if finished && !active_starts.returns && found.rests & 1 << ESP != 0 {
                 return Err(
                     "the base of its table comes from the frame, and no return of the \
                      function shows that its calls leave esp as it was"
                         .to_owned(),
                 );
             }
-            found.read(image, graph, &starts.words)
+            found.read(image, graph, &active_starts.words)
         });
         Some(read.map_err(|reason| Refusal {
             jump_address: jump.ip(),
@@ -225,22 +242,36 @@ struct Bounded {
 }
 
 /// The dispatch of a block that several ways lead to: each has a comparison
-/// of its own that lets the same values through to the same words.
+/// of its own that lets the same values through to the same words, or sets
+/// the selector to a constant index within the guarded table's range (e.g.
+/// `xor ecx, ecx; jmp dispatch` bypassing a `cmp ecx, N; ja default` guard).
 fn on_every_way<'a>(
+    image: &Image,
     block: &Block,
+    jump: &Instruction,
     ways: &[WayIn<'a>],
-    mut bounded: impl FnMut(Option<WayIn<'a>>) -> Option<Bounded>,
+    starts: &flow::Starts,
+    factory: &mut InstructionInfoFactory,
 ) -> Option<Result<Bounded, String>> {
-    let (&first, others) = ways.split_first()?;
     // A branch whose two ways both lead to the jump bounds nothing.
-    let mut guarded = |way| {
-        let found = bounded(Some(way))?;
-        let (branch, default) = found.guard?;
-        (default != block.start).then_some((found, branch))
-    };
-    let (mut found, _) = guarded(first)?;
-    for &way in others {
-        let (other, branch) = guarded(way)?;
+    let mut guarded_ways: Vec<(Bounded, u64)> = Vec::new();
+    let mut constant_ways: Vec<WayIn<'a>> = Vec::new();
+    for &way in ways {
+        if !way.unconditional
+            && let Some(found) = bounded(image, Some(way), block, jump, starts, factory)
+            && let Some((branch, default)) = found.guard
+            && default != block.start
+        {
+            guarded_ways.push((found, branch));
+        } else if way.unconditional {
+            constant_ways.push(way);
+        } else {
+            return None;
+        }
+    }
+    let mut guarded_iter = guarded_ways.into_iter();
+    let (mut found, _) = guarded_iter.next()?;
+    for (other, branch) in guarded_iter {
         if (&other.selector, other.words, other.bytes, other.base)
             != (&found.selector, found.words, found.bytes, found.base)
         {
@@ -262,7 +293,97 @@ fn on_every_way<'a>(
             reentry_address: block.start,
         });
     }
+    for way in constant_ways {
+        if way.before.start > block.start {
+            return None;
+        }
+        let (rests, reread) = constant_way_in_bounds(
+            image,
+            way,
+            block,
+            jump,
+            starts,
+            factory,
+            found.words,
+            found.bytes,
+            found.base,
+            found.count,
+        )?;
+        let last_addr = way.before.instructions.last()?.address;
+        found.rests |= rests;
+        found.reread |= reread;
+        found.others.push(ReentryGuardEvidence {
+            compare_address: way.before.start,
+            guard_address: last_addr,
+            bridge_start: last_addr,
+            reentry_address: block.start,
+        });
+    }
     Some(Ok(found))
+}
+
+/// Checks whether a predecessor block entering `block` evaluates `jump`'s table
+/// lookup to a constant in-bounds row (`0 <= index < count`) of the guarded
+/// table `(expected_words, expected_bytes, expected_base)`.
+#[allow(clippy::too_many_arguments)]
+fn constant_way_in_bounds(
+    image: &Image,
+    way: WayIn<'_>,
+    block: &Block,
+    jump: &Instruction,
+    starts: &flow::Starts,
+    factory: &mut InstructionInfoFactory,
+    expected_words: u32,
+    expected_bytes: Option<u32>,
+    expected_base: Option<u32>,
+    count: u64,
+) -> Option<(u32, bool)> {
+    if block.instructions.len() > MAX_DISPATCH_INSTRUCTIONS {
+        return None;
+    }
+    let mut values = Values::starting(starts.at(way.before), &starts.words);
+    for record in &way.before.instructions {
+        values.step(image, decode(record).as_ref(), factory);
+    }
+    for record in &block.instructions[..block.instructions.len() - 1] {
+        values.step(image, decode(record).as_ref(), factory);
+    }
+    let target = values.operand(jump, 0)?;
+    let (Definition::Load { address, bytes: 4 }, 1) = (values.definition(target), target.scale)
+    else {
+        return None;
+    };
+    let base = (target.add != 0).then_some(target.add);
+    if base != expected_base {
+        return None;
+    }
+    if let Some(expected_map) = expected_bytes {
+        // Remapped table: `movzx reg, byte ptr [idx + map]; jmp [reg*4 + words]`.
+        if address.scale != 4 || address.add != expected_words {
+            return None;
+        }
+        let Definition::Load {
+            address: byte_addr,
+            bytes: 1,
+        } = values.definition(address)
+        else {
+            return None;
+        };
+        let slot = byte_addr.value()?;
+        let index = u64::from(slot.wrapping_sub(expected_map));
+        if index >= count {
+            return None;
+        }
+        let rests = target.rests | address.rests | byte_addr.rests;
+        return Some((rests, false));
+    }
+    let slot = address.value()?;
+    let delta = slot.wrapping_sub(expected_words);
+    if delta % 4 != 0 || u64::from(delta / 4) >= count {
+        return None;
+    }
+    let rests = target.rests | address.rests;
+    Some((rests, false))
 }
 
 /// A block that leads to the start of another.
@@ -271,6 +392,8 @@ struct WayIn<'a> {
     before: &'a Block,
     /// Through the taken branch at its end, not by running into the other.
     taken: bool,
+    /// Through an unconditional direct jump at its end.
+    unconditional: bool,
 }
 
 /// Which blocks of a graph lead to a start, by index. The entry has no row,
@@ -310,8 +433,32 @@ impl<'a> WayIn<'a> {
     fn between(before: &'a Block, block: &Block) -> Option<Self> {
         let last = before.instructions.last()?;
         let taken = last.address.checked_add(u64::from(last.size)) != Some(block.start);
-        let leads = !taken || conditional_branch(last)?.near_branch_target() == block.start;
-        leads.then_some(Self { before, taken })
+        if !taken {
+            return Some(Self {
+                before,
+                taken: false,
+                unconditional: false,
+            });
+        }
+        if conditional_branch(last).is_some_and(|branch| branch.near_branch_target() == block.start)
+        {
+            return Some(Self {
+                before,
+                taken: true,
+                unconditional: false,
+            });
+        }
+        decode(last)
+            .filter(|jmp| {
+                jmp.flow_control() == FlowControl::UnconditionalBranch
+                    && jmp.op0_kind() == OpKind::NearBranch32
+                    && jmp.near_branch_target() == block.start
+            })
+            .map(|_| Self {
+                before,
+                taken: true,
+                unconditional: true,
+            })
     }
 }
 
@@ -329,7 +476,7 @@ fn bounded(
     let first = way.map_or(block, |way| way.before);
     let mut values = Values::starting(starts.at(first), &starts.words);
     let mut guard = None;
-    if let Some(WayIn { before, taken }) = way {
+    if let Some(WayIn { before, taken, .. }) = way {
         let test = test_of(&before.instructions);
         for (index, record) in before.instructions.iter().enumerate() {
             let instruction = decode(record);

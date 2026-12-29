@@ -1941,11 +1941,36 @@ fn discover_core_with_cache(
     }
     if limits.max_scan_bytes > 0
         && image.info.format == "pe"
-        && isa == InstructionSet::X86
+        && isa == InstructionSet::X86_32
+        && !overlaps
+    {
+        state.scan_pe32_data_pointers();
+        state.traverse();
+    }
+    if limits.max_scan_bytes > 0
+        && image.info.format == "pe"
+        && matches!(isa, InstructionSet::X86 | InstructionSet::X86_32)
         && !overlaps
     {
         state.seed_tail_jumps();
         state.traverse();
+    }
+    // After the main gap scan and traversal decode newly discovered PE32
+    // functions, re-check the starts of remaining gaps for zero-padding
+    // 16-byte-aligned functions and back-to-back IAT thunks sitting directly
+    // behind a newly decoded function exit.
+    if limits.max_scan_bytes > 0
+        && image.info.format == "pe"
+        && isa == InstructionSet::X86_32
+        && !overlaps
+    {
+        for _ in 0..3 {
+            let gaps = unexplored(&ranges, &state.decoded);
+            if !state.seed_pe32_exit_starts(&gaps) {
+                break;
+            }
+            state.traverse();
+        }
     }
     // v134 discovery of an ARM32 ELF: a direct branch that leaves the
     // function it lies in starts a function at its target, in its own mode.
@@ -4288,12 +4313,143 @@ impl Traversal<'_> {
         }
     }
 
-    /// Whether the decoded x86-64 instruction that ends at `end` is a return,
-    /// a direct unconditional jump, or a jump through a RIP-relative memory
-    /// slot (a thunk or tail call through a constant pointer): the last
+    /// Seed functions from 32-bit code pointers (vtables, callbacks, static
+    /// dispatch tables) stored in readable non-executable sections of a PE32
+    /// i386 image. Requires the target to be a valid non-interior code start
+    /// at a function boundary (16-byte aligned, preceded by `0xCC` padding, or
+    /// immediately following a decoded function exit).
+    fn scan_pe32_data_pointers(&mut self) {
+        let mut scanned = 0_usize;
+        for index in 0..self.image.info.segments.len() {
+            let segment = &self.image.info.segments[index];
+            if segment.executable || !segment.readable {
+                continue;
+            }
+            let (base, backed) = (segment.address, segment.file_size.min(segment.memory_size));
+            let mut delta = 0_u64;
+            while delta + 4 <= backed {
+                if scanned >= self.limits.max_scan_bytes {
+                    self.warnings.insert("data pointer scan limit reached");
+                    return;
+                }
+                let budget = self.limits.max_scan_bytes - scanned;
+                let window = (backed - delta).min(WINDOW_BYTES as u64).min(budget as u64) as usize;
+                let usable = window & !3;
+                if usable < 4 {
+                    break;
+                }
+                let Ok(bytes) = self.image.read_mapped_bytes(base + delta, usable) else {
+                    break;
+                };
+                for (index, chunk) in bytes.bytes.chunks_exact(4).enumerate() {
+                    let slot = base + delta + (index as u64) * 4;
+                    let target =
+                        u64::from(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                    if !self.is_code_address(target)
+                        || self.candidates.contains_key(&target)
+                        || self.decoded.is_interior(target)
+                    {
+                        continue;
+                    }
+                    let preceded_by_cc = target
+                        .checked_sub(1)
+                        .and_then(|prev| self.image.read_code(prev, 1).ok())
+                        .is_some_and(|b| b.first() == Some(&0xcc));
+                    let at_boundary =
+                        target.is_multiple_of(16) || preceded_by_cc || self.ends_with_exit(target);
+                    if !at_boundary || self.padding_only_run(target) {
+                        continue;
+                    }
+                    if self.candidates.len() == self.limits.max_candidates {
+                        self.warnings.insert("candidate limit reached");
+                        return;
+                    }
+                    self.candidate(
+                        target,
+                        CandidateConfidence::Inferred,
+                        CandidateEvidence::DataPointer { slot },
+                    );
+                }
+                delta += usable as u64;
+                scanned += usable;
+            }
+        }
+    }
+
+    /// Seed PE32 functions that begin directly at a remaining gap's start (with
+    /// zero padding) right behind a decoded function exit, plus any packed
+    /// 6-byte `FF 25 <iat_slot>` import thunks starting there.
+    fn seed_pe32_exit_starts(&mut self, gaps: &[ExecutableRange]) -> bool {
+        let before = self.candidates.len();
+        for gap in gaps {
+            let mut address = gap.start;
+            if !self.ends_with_exit(address) {
+                continue;
+            }
+            // Seed any packed back-to-back IAT thunks starting at `gap.start`.
+            let mut seeded_thunk = false;
+            while address + 6 <= gap.end {
+                let Ok(bytes) = self.image.read_code(address, 6) else {
+                    break;
+                };
+                if !bytes.starts_with(&[0xff, 0x25]) {
+                    break;
+                }
+                let slot = u64::from(u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]));
+                let is_import = self
+                    .image
+                    .pe32_import_index()
+                    .is_some_and(|imports| imports.contains_key(&slot));
+                if !is_import {
+                    break;
+                }
+                if self.candidates.len() == self.limits.max_candidates {
+                    return self.candidates.len() > before;
+                }
+                self.candidate(
+                    address,
+                    CandidateConfidence::Inferred,
+                    CandidateEvidence::PeImportThunk { slot },
+                );
+                seeded_thunk = true;
+                address += 6;
+            }
+            if seeded_thunk {
+                continue;
+            }
+            // Zero-padding 16-byte-aligned function directly after a decoded exit.
+            if address.is_multiple_of(16)
+                && !self.candidates.contains_key(&address)
+                && !self.padding_only_run(address)
+                && self
+                    .image
+                    .read_code(address, 2)
+                    .is_ok_and(|b| b.first() != Some(&0xcc) && b.first() != Some(&0x90))
+            {
+                if self.candidates.len() == self.limits.max_candidates {
+                    return self.candidates.len() > before;
+                }
+                self.candidate(
+                    address,
+                    CandidateConfidence::Speculative,
+                    CandidateEvidence::PaddingAlignedStart,
+                );
+            }
+        }
+        self.candidates.len() > before
+    }
+
+    /// Whether the decoded x86/x86-64 instruction that ends at `end` is a return,
+    /// a direct unconditional jump, or a jump through a constant import/RIP-relative
+    /// memory slot (a thunk or tail call through a constant pointer): the last
     /// instruction of a function. A register jump is not one: it can be a
     /// dispatch the traversal did not resolve.
     fn ends_with_exit(&self, end: u64) -> bool {
+        let bitness = if self.isa == InstructionSet::X86_32 {
+            32
+        } else {
+            64
+        };
         (1..=15_u64).any(|length| {
             let Some(start) = end.checked_sub(length) else {
                 return false;
@@ -4305,7 +4461,7 @@ impl Traversal<'_> {
                 return false;
             };
             let instruction =
-                iced_x86::Decoder::with_ip(64, &bytes, start, iced_x86::DecoderOptions::NONE)
+                iced_x86::Decoder::with_ip(bitness, &bytes, start, iced_x86::DecoderOptions::NONE)
                     .decode();
             !instruction.is_invalid()
                 && instruction.len() as u64 == length
@@ -4313,11 +4469,14 @@ impl Traversal<'_> {
                     || (instruction.flow_control() == FlowControl::UnconditionalBranch
                         && instruction.is_jmp_short_or_near())
                     || (instruction.code() == iced_x86::Code::Jmp_rm64
-                        && instruction.is_ip_rel_memory_operand()))
+                        && instruction.is_ip_rel_memory_operand())
+                    || (instruction.code() == iced_x86::Code::Jmp_rm32
+                        && instruction.memory_base() == iced_x86::Register::None
+                        && instruction.memory_index() == iced_x86::Register::None))
         })
     }
 
-    /// Whether the x86-64 bytes at `address` are alignment padding rather
+    /// Whether the x86/x86-64 bytes at `address` are alignment padding rather
     /// than the start of a function: INT3, zero fill (`add [rax], al`) or an
     /// undecodable byte, possibly after NOPs, or NOPs (the two-byte
     /// hot-patch `xchg ax, ax` among them) followed only by a return. Such
@@ -4326,6 +4485,11 @@ impl Traversal<'_> {
     /// bytes that remain.
     fn padding_only_run(&self, address: u64) -> bool {
         const MAX_PADDING_BYTES: usize = 32;
+        let bitness = if self.isa == InstructionSet::X86_32 {
+            32
+        } else {
+            64
+        };
         let Some(bytes) = [MAX_PADDING_BYTES, 16, 8, 4, 2]
             .into_iter()
             .find_map(|length| self.image.read_code(address, length).ok())
@@ -4333,7 +4497,7 @@ impl Traversal<'_> {
             return false;
         };
         let mut decoder =
-            iced_x86::Decoder::with_ip(64, &bytes, address, iced_x86::DecoderOptions::NONE);
+            iced_x86::Decoder::with_ip(bitness, &bytes, address, iced_x86::DecoderOptions::NONE);
         let mut offset = 0_usize;
         let mut nops = 0_usize;
         while offset < bytes.len() {
@@ -4452,8 +4616,12 @@ impl Traversal<'_> {
             let mut last_endbr = None;
             let mut last_hotpatch = None;
             let mut last_frame = None;
-            // Consecutive INT3 padding bytes seen just before the cursor.
+            // Consecutive padding bytes seen just before the cursor (`cc_padding`
+            // counts `0xCC` INT3 bytes specifically; `padding` includes `0x90`
+            // NOPs on PE32).
             let mut padding = 0_usize;
+            let mut cc_padding = 0_usize;
+            let mut after_import_thunk_end: Option<u64> = None;
             let pe_padding = matches!(self.isa, InstructionSet::X86 | InstructionSet::X86_32)
                 && self.image.info.format == "pe";
             while cursor < gap.end {
@@ -4501,11 +4669,15 @@ impl Traversal<'_> {
                     let had_pe_padding = if pe_padding {
                         // MSVC pads between functions with `0xCC` (INT3); GCC/MinGW/Clang
                         // x86-32 PEs pad between 16-byte-aligned functions with `0x90` (NOP).
-                        let is_pad_byte = suffix.first() == Some(&0xcc)
+                        let is_cc = suffix.first() == Some(&0xcc);
+                        let is_pad_byte = is_cc
                             || (self.isa == InstructionSet::X86_32
                                 && suffix.first() == Some(&0x90));
                         if is_pad_byte {
                             padding += 1;
+                            if is_cc {
+                                cc_padding += 1;
+                            }
                             false
                         } else {
                             // MSVC pads between functions with INT3 up to the
@@ -4541,8 +4713,14 @@ impl Traversal<'_> {
                                 || suffix.starts_with(&[0x66, 0x0f, 0x1f])
                                 || suffix.starts_with(&[0x66, 0x66]);
                             // An import thunk: one jump through an import
-                            // address table row, after padding.
-                            if padding >= 1
+                            // address table row, after padding, at the start of
+                            // a gap behind a decoded exit, or packed directly
+                            // behind another import thunk (MSVC emits 6-byte
+                            // `FF 25 <slot>` IAT thunks back-to-back).
+                            let thunk_ok = padding >= 1
+                                || after_import_thunk_end == Some(address)
+                                || (address == gap.start && self.ends_with_exit(gap.start));
+                            if thunk_ok
                                 && suffix.len() >= 6
                                 && suffix.starts_with(&[0xff, 0x25])
                                 && let Some(slot) = if self.isa == InstructionSet::X86_32 {
@@ -4556,8 +4734,16 @@ impl Traversal<'_> {
                                         ])))
                                     })
                                 }
-                                && matches!(self.image.pe_import_index(),
-                                    Ok(Some(imports)) if imports.contains_key(&slot))
+                                && if self.isa == InstructionSet::X86_32 {
+                                    self.image
+                                        .pe32_import_index()
+                                        .is_some_and(|imports| imports.contains_key(&slot))
+                                } else {
+                                    matches!(
+                                        self.image.pe_import_index(),
+                                        Ok(Some(imports)) if imports.contains_key(&slot)
+                                    )
+                                }
                             {
                                 self.candidate(
                                     address,
@@ -4565,6 +4751,8 @@ impl Traversal<'_> {
                                     CandidateEvidence::PeImportThunk { slot },
                                 );
                                 padding = 0;
+                                cc_padding = 0;
+                                after_import_thunk_end = address.checked_add(6);
                                 continue;
                             }
                             // Padding that opens a gap must follow a
@@ -4592,9 +4780,18 @@ impl Traversal<'_> {
                             } else {
                                 address.is_multiple_of(4) || funclet
                             };
+                            // On PE32, a single `0xCC` byte before a 16-byte
+                            // boundary or a zero-padding 16-byte boundary right
+                            // behind a decoded exit (`ret`/`ret N`/`jmp`) also
+                            // opens the next MSVC function.
+                            let pe32_exit_aligned = self.isa == InstructionSet::X86_32
+                                && aligned_ok
+                                && ((address == gap.start && ends_function)
+                                    || (cc_padding >= 1 && (!leading || ends_function)));
                             if !nop
                                 && ((padding >= 1 && ends_function)
-                                    || (padding >= 2 && aligned_ok && (!leading || ends_function)))
+                                    || (padding >= 2 && aligned_ok && (!leading || ends_function))
+                                    || pe32_exit_aligned)
                                 && !(self.strict_padding && self.padding_only_run(address))
                             {
                                 self.candidate(
@@ -4606,6 +4803,7 @@ impl Traversal<'_> {
                             let had_pad = padding >= 1
                                 || (address == gap.start && self.ends_with_exit(gap.start));
                             padding = 0;
+                            cc_padding = 0;
                             had_pad
                         }
                     } else {

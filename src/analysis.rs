@@ -7381,7 +7381,8 @@ fn fragment_exits(image: &Image, graph: &FunctionGraph, isa: InstructionSet) -> 
 /// jump is a tail call, with the stack as at entry, is for the decompiler
 /// to show; it leaves the jump unrecovered otherwise.
 fn tail_jumps(image: &Image, graph: &FunctionGraph, isa: InstructionSet) -> Vec<(u64, String)> {
-    if isa != InstructionSet::X86 && !settles_later_elf_calls(image) {
+    let pe_i386 = isa == InstructionSet::X86_32 && image.info.format == "pe";
+    if isa != InstructionSet::X86 && !pe_i386 && !settles_later_elf_calls(image) {
         return Vec::new();
     }
     let extents = declared_extents(image);
@@ -7456,7 +7457,14 @@ fn select_tail_jumps_to(
             .unwrap_or(u64::MAX);
         start..end
     };
-    let own = range_of(graph.entry);
+    // When `graph.entry` has no declared extent (e.g. PE leaf or PE32 without
+    // `.pdata`), `range_of` would span `entry..u64::MAX` and suppress every
+    // upward tail jump (`target > entry`). Keep `own` empty in that case.
+    let own = if extents.contains_key(&graph.entry) {
+        range_of(graph.entry)
+    } else {
+        graph.entry..graph.entry
+    };
     // A PE leaf function has no exception-directory row. When this
     // function has none either, a jump target that starts 16-byte aligned
     // right after int3 padding is taken as another leaf function's start:
@@ -7502,7 +7510,11 @@ fn select_tail_jumps_to(
         {
             continue;
         }
-        let range = range_of(declared.map_or(target, |(start, _)| start));
+        let range = if let Some((start, _)) = declared {
+            range_of(start)
+        } else {
+            target..target.saturating_add(1)
+        };
         let entered_otherwise = records().any(|other| {
             other.successors.contains(&target)
                 && other.flow != "branch"
@@ -8184,6 +8196,32 @@ fn noreturn_calls_by(
                             true,
                         ))
                     })
+                }
+                // A direct unconditional branch to a target outside this graph's
+                // blocks (e.g. cut at a symbol/function boundary) is a tail call:
+                // if its callee never returns on its own, the branch ends this path.
+                "branch" => {
+                    let external = record.successors.iter().all(|succ| {
+                        graph
+                            .blocks
+                            .binary_search_by_key(succ, |b| b.start)
+                            .is_err()
+                    });
+                    if external {
+                        called_function(image, isa, record).and_then(|target| {
+                            let (reason, needs_call_site) = target_evidence(target, record)?;
+                            (!needs_call_site).then(|| {
+                                (
+                                    format!(
+                                        "{NORETURN_WARNING_PREFIX}tail call at 0x{address:x} to 0x{target:x}: {reason}"
+                                    ),
+                                    true,
+                                )
+                            })
+                        })
+                    } else {
+                        None
+                    }
                 }
                 _ => None,
             };
@@ -9507,63 +9545,69 @@ fn examine_no_return(
                 .is_some_and(|ends| ends.explains(&graph.blocks, warning))
     });
     let closed = graph.blocks.iter().all(|block| {
-        block.successors.iter().all(|successor| {
-            graph
-                .blocks
-                .binary_search_by_key(successor, |block| block.start)
-                .is_ok()
-        }) && block.instructions.iter().all(|record| {
-            if ends
-                .as_ref()
-                .is_some_and(|ends| ends.ends_path(block, record))
-                || is_dos_exit(image, record)
-            {
-                return true;
-            }
-            match record.flow.as_str() {
-                "next" | "call" | "indirect_call" | "conditional_branch" | "branch" => true,
-                // UD2 and INT 29h (__fastfail) on x86; UDF and BRK #1 on
-                // AArch64. A breakpoint can be continued and proves nothing.
-                "trap" => match isa {
-                    InstructionSet::X86 | InstructionSet::X86_32 | InstructionSet::X86_16 => {
-                        matches!(&*record.bytes.as_str(), "0f0b" | "cd29")
-                    }
-                    InstructionSet::Aarch64 => {
-                        record.bytes == "200020d4" || record.bytes.as_str().ends_with("0000")
-                    }
-                    InstructionSet::Arm32(mode) => {
-                        let mut buffer = [0; 15];
-                        record_bytes(record, &mut buffer)
-                            .is_some_and(|bytes| is_arm32_trap(image, mode, bytes))
-                    }
-                    // A MIPS `break` can be continued by its handler.
-                    InstructionSet::MipsI
-                    | InstructionSet::R5900
-                    | InstructionSet::Cell(_)
-                    | InstructionSet::Sparc(_) => false,
-                    // `break` stops the core only under a debugger.
-                    InstructionSet::Avr => false,
-                    // `ill` and `ill.n` (illegal by definition).
-                    InstructionSet::Xtensa => {
-                        matches!(&*record.bytes.as_str(), "000000" | "6df0")
-                    }
-                    InstructionSet::Mips(_) => false,
-                    // `illegal` (0x4afc) takes the illegal-instruction
-                    // exception by definition; a handler may resume.
-                    InstructionSet::M68k(_) => false,
-                    // UNIMP (C.UNIMP, or CSRRW zero, cycle, zero) is
-                    // illegal by definition; EBREAK can be continued.
-                    InstructionSet::Riscv(_) => {
-                        matches!(&*record.bytes.as_str(), "0000" | "731000c0")
-                    }
-                    // `trap` (tw 31,0,0) in either byte order.
-                    InstructionSet::Power(_) => {
-                        matches!(&*record.bytes.as_str(), "7fe00008" | "0800e07f")
-                    }
-                },
-                _ => false,
-            }
-        })
+        let ends_at_noreturn_tail = block
+            .instructions
+            .last()
+            .is_some_and(|r| r.flow == "branch" && noreturn.contains_key(&r.address));
+        (ends_at_noreturn_tail
+            || block.successors.iter().all(|successor| {
+                graph
+                    .blocks
+                    .binary_search_by_key(successor, |block| block.start)
+                    .is_ok()
+            }))
+            && block.instructions.iter().all(|record| {
+                if ends
+                    .as_ref()
+                    .is_some_and(|ends| ends.ends_path(block, record))
+                    || is_dos_exit(image, record)
+                {
+                    return true;
+                }
+                match record.flow.as_str() {
+                    "next" | "call" | "indirect_call" | "conditional_branch" | "branch" => true,
+                    // UD2 and INT 29h (__fastfail) on x86; UDF and BRK #1 on
+                    // AArch64. A breakpoint can be continued and proves nothing.
+                    "trap" => match isa {
+                        InstructionSet::X86 | InstructionSet::X86_32 | InstructionSet::X86_16 => {
+                            matches!(&*record.bytes.as_str(), "0f0b" | "cd29")
+                        }
+                        InstructionSet::Aarch64 => {
+                            record.bytes == "200020d4" || record.bytes.as_str().ends_with("0000")
+                        }
+                        InstructionSet::Arm32(mode) => {
+                            let mut buffer = [0; 15];
+                            record_bytes(record, &mut buffer)
+                                .is_some_and(|bytes| is_arm32_trap(image, mode, bytes))
+                        }
+                        // A MIPS `break` can be continued by its handler.
+                        InstructionSet::MipsI
+                        | InstructionSet::R5900
+                        | InstructionSet::Cell(_)
+                        | InstructionSet::Sparc(_) => false,
+                        // `break` stops the core only under a debugger.
+                        InstructionSet::Avr => false,
+                        // `ill` and `ill.n` (illegal by definition).
+                        InstructionSet::Xtensa => {
+                            matches!(&*record.bytes.as_str(), "000000" | "6df0")
+                        }
+                        InstructionSet::Mips(_) => false,
+                        // `illegal` (0x4afc) takes the illegal-instruction
+                        // exception by definition; a handler may resume.
+                        InstructionSet::M68k(_) => false,
+                        // UNIMP (C.UNIMP, or CSRRW zero, cycle, zero) is
+                        // illegal by definition; EBREAK can be continued.
+                        InstructionSet::Riscv(_) => {
+                            matches!(&*record.bytes.as_str(), "0000" | "731000c0")
+                        }
+                        // `trap` (tw 31,0,0) in either byte order.
+                        InstructionSet::Power(_) => {
+                            matches!(&*record.bytes.as_str(), "7fe00008" | "0800e07f")
+                        }
+                    },
+                    _ => false,
+                }
+            })
     });
     // Most functions examined return. How strong a proof would be is of no
     // use for them.
@@ -9592,7 +9636,7 @@ fn examine_no_return(
             .blocks
             .iter()
             .flat_map(|block| &block.instructions)
-            .filter(|record| matches!(record.flow.as_str(), "call" | "indirect_call"))
+            .filter(|record| matches!(record.flow.as_str(), "call" | "indirect_call" | "branch"))
             .map(|record| record.address)
             .collect();
         strengths.retain(|(address, ..)| reached.contains(address));
@@ -9797,7 +9841,7 @@ fn verified_dispatch(
             alt_guard.successors.iter().copied().find_map(|succ| {
                 let bridge = graph.blocks.iter().find(|b| b.start == succ)?;
                 if bridge.instructions.len() == 1
-                    && bridge.instructions[0].flow == "jump"
+                    && bridge.instructions[0].flow == "branch"
                     && bridge.successors.as_slice() == [dispatch.protected_start]
                 {
                     let only_alt = graph.blocks.iter().all(|pred| {
@@ -9828,9 +9872,14 @@ fn verified_dispatch(
         }
         for record in &block.instructions {
             for &target in &record.successors {
+                let verified_power_reentry = dispatch.evidence.encoding.starts_with("power_")
+                    && dispatch.evidence.reentry_guards.iter().any(|rg| {
+                        rg.bridge_start == record.address && rg.reentry_address == target
+                    });
                 if !protected.contains(&target)
                     || alternate_entry == Some((record.address, target))
                     || alternate_bridge == Some((record.address, target))
+                    || verified_power_reentry
                     || (record.address == dispatch.evidence.guard_address
                         && target == dispatch.protected_start)
                     || ((record.address == graph.entry
