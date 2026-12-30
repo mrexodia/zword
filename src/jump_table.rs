@@ -254,7 +254,9 @@ pub(crate) fn infer_all(
         let masked: Vec<Dispatch> = graph
             .blocks
             .iter()
-            .filter_map(|block| general::infer_masked(image, facts, block, pe_profile))
+            .filter_map(|block| {
+                general::infer_masked(image, facts, block, pe_profile, forms.scheduled_masked)
+            })
             .filter(|table| {
                 !found
                     .iter()
@@ -339,6 +341,9 @@ pub(crate) struct DispatchForms {
     /// no guard (`general::infer_masked`): PE x64 (one-function commands and
     /// sweep v138).
     pub masked: bool,
+    /// Current PE analysis also follows a computed target across scheduled
+    /// straight-line instructions. Saved sweep profiles keep the short window.
+    pub scheduled_masked: bool,
     /// A guarded table whose row is a shifted or masked copy of the value
     /// the guard bounds, checked value by value (`shifted::infer`, GCC's
     /// `switch (x >> 3)`): ELF x86-64 and PE x64 under

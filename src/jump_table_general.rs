@@ -956,6 +956,7 @@ pub(super) fn infer_masked(
     facts: &Facts,
     block: &crate::analysis::Block,
     pe_profile: PeSwitchProfile,
+    scheduled: bool,
 ) -> Option<Dispatch> {
     let format = image.info.format.as_str();
     let last = block.instructions.len().checked_sub(1)?;
@@ -965,15 +966,21 @@ pub(super) fn infer_masked(
     {
         return None;
     }
-    // The masks before the jump, nearest first, within a dispatch's length.
-    (last.saturating_sub(MAX_DISPATCH_INSTRUCTIONS)..last)
+    // Clang can schedule dozens of loads/spills between ADD and JMP. Bound
+    // the extra search to masked PE dispatches, not every guarded block.
+    let window = if scheduled {
+        64
+    } else {
+        MAX_DISPATCH_INSTRUCTIONS
+    };
+    (last.saturating_sub(window)..last)
         .rev()
         .find_map(|position| {
             let record = &block.instructions[position];
             let mask = decode_any(record).filter(|_| plain(record))?;
             let count = masked_count(&mask)?;
             masked_dispatch(
-                image, facts, format, block, position, &mask, count, pe_profile,
+                image, facts, format, block, position, &mask, count, pe_profile, scheduled,
             )
         })
 }
@@ -1017,6 +1024,7 @@ fn masked_dispatch(
     mask: &Instruction,
     count: u64,
     pe_profile: PeSwitchProfile,
+    scheduled: bool,
 ) -> Option<Dispatch> {
     let selector = mask.op0_register();
     let index = gpr(selector)?;
@@ -1050,6 +1058,7 @@ fn masked_dispatch(
         registers,
         pe_profile,
         false,
+        scheduled,
     )?;
     if remap_address.is_some() || table_address % u64::from(row_bytes) != 0 {
         return None;
@@ -1270,6 +1279,7 @@ fn evaluate_dispatch(
         registers,
         pe_profile,
         unoptimized,
+        false,
     )
 }
 
@@ -1285,11 +1295,20 @@ fn evaluate_records(
     mut registers: [Abstract; 16],
     pe_profile: PeSwitchProfile,
     unoptimized: bool,
+    scheduled: bool,
 ) -> Option<EvaluatedDispatch> {
     let mut expected = start;
     let [setup @ .., jump_record] = records else {
         return None;
     };
+    let jump = super::decode_jump(jump_record)?;
+    let target =
+        if scheduled && jump.code() == Code::Jmp_rm64 && jump.op0_kind() == OpKind::Register {
+            gpr(jump.op0_register())
+        } else {
+            None
+        };
+    let mut effects = None;
     for (position, record) in setup.iter().enumerate() {
         if record.address != expected {
             return None;
@@ -1309,6 +1328,29 @@ fn evaluate_records(
         if !plain(record) {
             return None;
         }
+        // Once the final register holds a proved address, the selector and
+        // base are dead. Only the jump register must survive to the branch.
+        // Include implicit, partial and conditional writes to any alias.
+        if let Some(target) = target
+            && matches!(registers[target], Abstract::Target { .. })
+        {
+            let effects = effects.get_or_insert_with(InstructionInfoFactory::new);
+            if effects
+                .info(&instruction)
+                .used_registers()
+                .iter()
+                .any(|used| {
+                    gpr(used.register()) == Some(target)
+                        && !matches!(
+                            used.access(),
+                            OpAccess::Read | OpAccess::CondRead | OpAccess::None
+                        )
+                })
+            {
+                return None;
+            }
+            continue;
+        }
         step(
             &instruction,
             compare,
@@ -1323,7 +1365,6 @@ fn evaluate_records(
     if jump_record.address != expected {
         return None;
     }
-    let jump = super::decode_jump(jump_record)?;
     let (table_address, row_bytes, signed, base, remap_address) = match jump.code() {
         Code::Jmp_rm64 if jump.op0_kind() == OpKind::Register => {
             match registers[gpr(jump.op0_register())?] {

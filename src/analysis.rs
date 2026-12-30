@@ -3455,6 +3455,11 @@ pub fn analyze_cfg_fast_or_graph_with_scratch(
         return Ok(FastCfgOrGraph::Full(refined));
     }
 
+    // No table was proved. The fast walk stopped at the jump, even when
+    // refinement failed or was skipped. Do not certify that prefix as a
+    // complete function. Indirect calls still have their fallthrough edge.
+    partial |= has_indirect_branch;
+
     // Assemble deterministically ordered basic blocks from `scratch.nodes`.
     scratch.sorted_addrs.extend(scratch.nodes.keys().copied());
     scratch.sorted_addrs.sort_unstable();
@@ -4727,6 +4732,7 @@ fn analyze_whole_function(
     // `PeAnySizeDirectory`, and callee reads as `PrePeUnwindInCode`, so
     // their graphs keep the tables they were made with.
     let unoptimized_dispatch = crate::jump_table::DispatchForms {
+        scheduled_masked: unguarded_tables && image.info.format == "pe",
         clamped: clamped_tables,
         legacy_shifted_immediates,
         unguarded: intel_macho_tables
@@ -4891,6 +4897,7 @@ pub(crate) fn dispatch_forms(
     crate::jump_table::DispatchForms {
         unoptimized: elf || pe || intel_macho,
         masked: pe,
+        scheduled_masked: false,
         shifted: intel_macho || matches!(profile, AnalysisProfile::Current) && (elf || pe),
         legacy_shifted_immediates: false,
         clamped: false,
@@ -14711,6 +14718,56 @@ pub(crate) mod pe_dispatch_forms_tests {
             assert!(table_at(&graph, 0x1_8000_1013).is_none(), "{name}");
             assert_ne!(graph.status, AnalysisStatus::Complete, "{name}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fast_cfg_follows_a_scheduled_switch_but_rejects_a_clobbered_target() -> Result<()> {
+        // Keep the fixture's mask and table load. Clang schedules independent
+        // work after computing RCX, reusing the table base register RDX.
+        let mut bytes = MASKED.to_vec();
+        let jump = bytes
+            .windows(5)
+            .position(|w| w == [0x48, 1, 0xd1, 0xff, 0xe1])
+            .unwrap()
+            + 3;
+        let table = bytes
+            .windows(8)
+            .position(|w| w == [0x15, 0xf0, 0xff, 0xff, 0x2d, 0xf0, 0xff, 0xff])
+            .unwrap();
+        for pair in bytes[jump..jump + 24].chunks_exact_mut(2) {
+            pair.copy_from_slice(&[0x89, 0xc2]); // mov edx, eax
+        }
+        bytes[jump + 24..jump + 28].copy_from_slice(&[0xff, 0xe1, 0xc3, 0xc3]);
+        for i in 0..8 {
+            let at = table + 4 * i;
+            let offset = -0x1000_i32 + 0x2d + (i % 2) as i32;
+            bytes[at..at + 4].copy_from_slice(&offset.to_le_bytes());
+        }
+        let recover = |bytes: &[u8]| {
+            let image = Image::open_snapshot_bytes("scheduled.dll".as_ref(), bytes.into())?;
+            analyze_cfg_fast(&image, ENTRY, LIMITS, None, None, None)
+        };
+        let cfg = recover(&bytes)?;
+        assert_eq!(cfg.status, AnalysisStatus::Complete);
+        assert_eq!(cfg.resolved_jump_tables, 1);
+        assert_eq!(
+            cfg.blocks[0].successors.as_slice(),
+            [ENTRY + 0x2d, ENTRY + 0x2e]
+        );
+        assert_eq!(
+            cfg.blocks
+                .iter()
+                .filter(|b| b.instructions.last().unwrap().flow == FastFlow::Return)
+                .count(),
+            2
+        );
+
+        bytes[jump + 1] = 0xc1; // mov ecx, eax also overwrites RCX
+        let cfg = recover(&bytes)?;
+        assert_eq!(cfg.status, AnalysisStatus::Partial);
+        assert_eq!(cfg.resolved_jump_tables, 0);
+        assert!(cfg.blocks[0].successors.is_empty());
         Ok(())
     }
 
