@@ -152,6 +152,15 @@ pub struct PeCliDirectory {
     pub size: u32,
 }
 
+/// Compact ISA-neutral function signature hint recovered from DWARF or PDB debug info.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EmbedderFunctionSignature {
+    /// Number of declared parameters (including `this` when present), if known.
+    pub param_count: Option<u8>,
+    /// Coarse return-type category: `0 = Unknown`, `1 = Void`, `2 = IntOrPtr`, `3 = Float`.
+    pub return_kind: u8,
+}
+
 /// Single-pass container metadata exposed for embedders from [`Image`]'s cached
 /// tables (imports, exports, import slots, ELF/PE/Mach-O function symbols, and
 /// Go `.gopclntab` symbols).
@@ -167,8 +176,10 @@ pub struct EmbedderMetadata {
     pub function_symbols: BTreeMap<u64, String>,
     /// PowerPC64 / PS3 Cell PPU TOC base address (`r2`) from `.opd`, when present.
     pub toc_base: Option<u64>,
-    /// DWARF `DW_TAG_compile_unit` group IDs keyed by function entry VA.
+    /// DWARF `DW_TAG_compile_unit` / PDB `.obj` module group IDs keyed by function entry VA.
     pub function_compile_units: BTreeMap<u64, u32>,
+    /// Coarse function signature hints (arity + return category) from DWARF/PDB keyed by entry VA.
+    pub function_signatures: BTreeMap<u64, EmbedderFunctionSignature>,
 }
 
 /// Tables read from the image the first time an analysis asks for them, each
@@ -1511,6 +1522,7 @@ impl Image {
                     meta.function_symbols.entry(addr).or_insert(name);
                 }
                 meta.function_compile_units = dwarf_info.function_compile_units;
+                meta.function_signatures = dwarf_info.function_signatures;
             }
             "macho" => {
                 for (&slot_va, slot) in self.import_slots() {
@@ -1612,6 +1624,9 @@ impl Image {
         }
         for (addr, cu_id) in pdb_info.function_compile_units {
             meta.function_compile_units.entry(addr).or_insert(cu_id);
+        }
+        for (addr, sig) in pdb_info.function_signatures {
+            meta.function_signatures.entry(addr).or_insert(sig);
         }
         Ok((meta, pdb_info.identity_warning))
     }
