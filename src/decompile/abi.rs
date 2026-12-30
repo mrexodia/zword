@@ -1785,8 +1785,10 @@ fn riscv_lp64d(model: &AbiModel, shape: &CallShape<'_>) -> Assignment {
 /// the 64-bit ABIs every argument also takes a parameter-save doubleword,
 /// so a floating-point argument consumes the next integer register slot.
 fn power(model: &AbiModel, shape: &CallShape<'_>) -> Assignment {
-    let width = model.data_model.pointer_bytes();
-    let wide = width == 8;
+    // Cell PPU ILP32 has 32-bit pointers but 64-bit GPRs and a 64-bit shadowed
+    // parameter save area (matching `float_arguments::Order::Shadowed`).
+    let wide = model.data_model.pointer_bytes() == 8 || model.id == AbiId::CellPpuIlp32;
+    let width: u8 = if wide { 8 } else { 4 };
     let scalar = |kind: &ParamKind| match kind {
         ParamKind::Integer { bytes } => (1..=width).contains(bytes),
         ParamKind::Float { bytes: 4 | 8 } => true,

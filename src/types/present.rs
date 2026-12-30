@@ -6532,7 +6532,11 @@ impl Context<'_> {
                 start = start.min(edit.start);
             }
             // A line that is left out ([`Context::home_edits`]) has room.
-            if let Some(edit) = edits[at + 1].iter_mut().find(|edit| edit.start < start) {
+            // Never overwrite non-empty whole-line `"post"` rewrites that start at column 0.
+            if let Some(edit) = edits[at + 1]
+                .iter_mut()
+                .find(|edit| edit.start < start && edit.kind == "home")
+            {
                 edit.text = format!("{}{}", &first.text[..start], declared.trim_end());
                 return;
             }
@@ -11464,9 +11468,15 @@ impl Context<'_> {
         let (line_scopes, line_opens_block) = compute_line_scopes(lines);
         self.line_scopes = line_scopes;
 
-        // Track block-level writes: (slot_start, block_id, union_name) -> Vec<(line_idx, arm_name)>
-        let mut slot_writes: HashMap<(i64, usize, String), Vec<(usize, String)>> = HashMap::new();
-        let mut var_writes: HashMap<(String, usize, String), Vec<(usize, String)>> = HashMap::new();
+        // Track block-level writes deterministically: (slot_start, block_id, union_name) -> Vec<(line_idx, arm_name)>
+        let mut slot_writes: std::collections::BTreeMap<
+            (i64, usize, String),
+            Vec<(usize, String)>,
+        > = std::collections::BTreeMap::new();
+        let mut var_writes: std::collections::BTreeMap<
+            (String, usize, String),
+            Vec<(usize, String)>,
+        > = std::collections::BTreeMap::new();
         // Active `switch` tracking: switch_block_id -> (var_ident, Vec<TaggedUnionSpec>)
         let mut switch_targets: HashMap<usize, (String, Vec<TaggedUnionSpec>)> = HashMap::new();
         // Active `case` arm per switch_block_id: (var_ident, HashMap<union_name, arm_name>)
@@ -13318,11 +13328,31 @@ fn rewrite_call_args_with_sig(
             }
         }
 
-        // 2. Variadic format-string argument capping when arguments were inferred.
+        // 2. Variadic format-string argument capping only for known format-like
+        // functions or prototypes whose last fixed parameter is a format string
+        // (never cap non-format variadics like `open("/dev/x", flags, mode)` or `execl`).
+        let is_format_variadic = {
+            let lower = callee_name
+                .rsplit("::")
+                .next()
+                .unwrap_or(callee_name)
+                .trim_start_matches('_')
+                .to_ascii_lowercase();
+            let name_is_fmt = lower.contains("printf")
+                || lower.contains("scanf")
+                || lower.contains("print")
+                || lower.contains("format")
+                || lower == "syslog";
+            let last_param_is_fmt = sig.params.last().is_some_and(|(pname, _)| {
+                let p = pname.trim_start_matches('_').to_ascii_lowercase();
+                p == "fmt" || p == "format" || p.ends_with("fmt") || p.ends_with("format")
+            });
+            name_is_fmt || last_param_is_fmt
+        };
         let inferred_after = text[close + 1..]
             .trim_start()
             .starts_with("/* arguments inferred */");
-        if sig.variadic && inferred_after && !sig.params.is_empty() {
+        if sig.variadic && is_format_variadic && inferred_after && !sig.params.is_empty() {
             let fixed_count = sig.params.len() + usize::from(has_hidden_ret);
             if new_args.len() > fixed_count {
                 // Find the last fixed string literal parameter (typically the format string).

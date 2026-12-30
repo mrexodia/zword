@@ -7162,14 +7162,43 @@ impl Image {
     /// `.gcc_except_table` / `PT_GNU_EH_FRAME` unwind tables (no C++ exception
     /// landing pads can catch a noreturn call inside such an image).
     pub(crate) fn cell_ppu_without_unwind_tables(&self) -> bool {
-        self.info.format == "elf"
-            && self.info.architecture == crate::power::CELL_PPU_ARCHITECTURE
-            && self.elf_metadata.unwind_headers.is_empty()
-            && !self
-                .info
-                .segments
-                .iter()
-                .any(|s| matches!(s.name.as_deref(), Some(".eh_frame" | ".gcc_except_table")))
+        if self.info.format != "elf"
+            || self.info.architecture != crate::power::CELL_PPU_ARCHITECTURE
+            || !self.elf_metadata.unwind_headers.is_empty()
+        {
+            return false;
+        }
+        // ELF program headers never carry section names; inspect the actual ELF section
+        // table (failing closed if a section table exists and cannot be read).
+        if let Some(owned) = self.owned_bytes() {
+            if let Ok(object) = object::File::parse(owned.as_ref()) {
+                return !object.sections().any(|s| {
+                    matches!(
+                        s.name_bytes().ok(),
+                        Some(b".eh_frame" | b".gcc_except_table")
+                    )
+                });
+            }
+            return !self.elf_metadata.linked_sections;
+        }
+        let Ok(file) = self.file.lock() else {
+            return false;
+        };
+        let Ok(cloned) = file.try_clone() else {
+            return false;
+        };
+        drop(file);
+        let cache = object::read::ReadCache::new(cloned);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        match object::File::parse(&bounded) {
+            Ok(object) => !object.sections().any(|s| {
+                matches!(
+                    s.name_bytes().ok(),
+                    Some(b".eh_frame" | b".gcc_except_table")
+                )
+            }),
+            Err(_) => !self.elf_metadata.linked_sections,
+        }
     }
 
     pub(crate) fn pe_x64_handler_cover(&self) -> Option<&crate::unwind_fragments::PeHandlerCover> {

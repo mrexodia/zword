@@ -1647,10 +1647,18 @@ fn effect_access(
             }
             access.writes = writes_from(writes);
         }
+        Effect::Aarch64Divide {
+            destination,
+            dividend,
+            divisor,
+            ..
+        } => {
+            value_reads([dividend, &**divisor], &mut access.reads, remaining_nodes)?;
+            access.writes = Writes::One(register(&destination.root));
+        }
+        Effect::Aarch64Trap { .. } => {}
         Effect::Aarch64PointerAuth { .. }
         | Effect::Aarch64LoadTag { .. }
-        | Effect::Aarch64Trap { .. }
-        | Effect::Aarch64Divide { .. }
         | Effect::Aarch64ConditionalCompare { .. }
         | Effect::Aarch64CompareAndSwap { .. }
         | Effect::Aarch64StoreExclusive { .. }

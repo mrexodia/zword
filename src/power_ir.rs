@@ -2553,7 +2553,8 @@ impl Lifter {
                 } else {
                     PackedBinaryOp::Subtract
                 };
-                let lane_bits = match m.as_bytes()[4] {
+                // Mnemonic shape is `vadd{u}{b|h|w}m` / `vsub{u}{b|h|w}m`; lane width is byte 5.
+                let lane_bits = match m.as_bytes()[5] {
                     b'b' => 8,
                     b'h' => 16,
                     _ => 32,
@@ -3107,7 +3108,7 @@ impl Lifter {
             }
             "lvx" | "lvxl" | "lvebx" | "lvehx" | "lvewx" | "lvlx" | "lvlxl" | "lvrx" | "lvrxl"
             | "lvsl" | "lvsr" => {
-                let addr = self.bin(BinaryOp::Add, self.read_or_zero(a), self.read(b));
+                let raw_addr = self.bin(BinaryOp::Add, self.read_or_zero(a), self.read(b));
                 let mem_bits = match m {
                     "lvebx" => 8,
                     "lvehx" => 16,
@@ -3115,7 +3116,7 @@ impl Lifter {
                     _ => 128,
                 };
                 let operands = if matches!(m, "lvsl" | "lvsr") {
-                    vec![addr]
+                    vec![raw_addr]
                 } else if mem_bits < 128 {
                     vec![self.load(self.indexed(a, b), mem_bits, false)]
                 } else {
@@ -3124,17 +3125,29 @@ impl Lifter {
                         bits: mem_bits,
                     })]
                 };
-                exact(vec![Effect::PowerVector {
+                // `lvx`/`lvxl` force 16-byte EA alignment (`EA & ~15`) in hardware,
+                // which `EffectiveAddress` cannot represent; mark those `Partial`.
+                let effect = Effect::PowerVector {
                     op: m.to_owned(),
                     operands,
                     destination: Some(slice(VRS[usize::from(t)], 0, 128)),
                     writes_memory: false,
                     cr6: false,
-                }])
+                };
+                if matches!(m, "lvx" | "lvxl") {
+                    partial(vec![effect])
+                } else {
+                    exact(vec![effect])
+                }
             }
             "stvx" | "stvxl" | "stvebx" | "stvehx" | "stvewx" | "stvlx" | "stvlxl" | "stvrx"
             | "stvrxl" => {
-                let addr = self.bin(BinaryOp::Add, self.read_or_zero(a), self.read(b));
+                let raw_addr = self.bin(BinaryOp::Add, self.read_or_zero(a), self.read(b));
+                let addr = if matches!(m, "stvx" | "stvxl") {
+                    self.bin(BinaryOp::And, raw_addr, self.c(!0xf_u64))
+                } else {
+                    raw_addr
+                };
                 let src = read_loc(reg(VRS[usize::from(t)], 0, 128));
                 exact(vec![Effect::PowerVector {
                     op: m.to_owned(),
