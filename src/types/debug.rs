@@ -703,12 +703,87 @@ fn max_expansion(stored: usize) -> u64 {
         .saturating_add(65_536)
 }
 
+/// Coarse return-type classification for [`crate::image::EmbedderFunctionSignature`].
+/// `0 = Unknown`, `1 = Void`, `2 = IntOrPtr`, `3 = Float`.
+fn classify_ty_return_kind(ty: &Ty) -> u8 {
+    match ty {
+        Ty::Void => 1,
+        Ty::Qualified { ty, .. } => classify_ty_return_kind(ty),
+        Ty::Base { encoding, .. } => match encoding {
+            super::model::Encoding::Float => 3,
+            super::model::Encoding::Other => 0,
+            _ => 2,
+        },
+        Ty::Pointer { .. } | Ty::Array { .. } | Ty::Function(_) => 2,
+        Ty::Named {
+            kind: DefKind::Enum,
+            ..
+        } => 2,
+        Ty::Named { .. } | Ty::Unknown { .. } => 0,
+    }
+}
+
+fn summarize_signature(
+    sig: &super::model::Signature,
+    param_fallback: usize,
+) -> Option<crate::image::EmbedderFunctionSignature> {
+    let return_kind = sig.ret.as_ref().map_or(0, classify_ty_return_kind);
+    let raw_params = if !sig.params.is_empty() {
+        Some(sig.params.len())
+    } else if param_fallback > 0 {
+        Some(param_fallback)
+    } else if sig.ret.is_some() {
+        Some(0)
+    } else {
+        None
+    };
+    let param_count = raw_params.and_then(|n| u8::try_from(n).ok());
+    if return_kind == 0 && param_count.is_none() {
+        None
+    } else {
+        Some(crate::image::EmbedderFunctionSignature {
+            param_count,
+            return_kind,
+        })
+    }
+}
+
+/// Returns true for internal branch/auto-generated labels that IDA's PDB
+/// exporter emits into `S_PUB32` public records (not real function entries).
+fn is_non_function_pdb_public(name: &str) -> bool {
+    name.starts_with("loc_")
+        || name.starts_with("locret_")
+        || name.starts_with("def_")
+        || name.starts_with("jpt_")
+        || name.starts_with("sub_")
+        || name.starts_with("nullsub_")
+        || name.starts_with("j_sub_")
+        || name.starts_with("SEH_")
+        || name.starts_with("$LN")
+        || name.starts_with("__$")
+        || name.starts_with("??_C@")
+        || name.starts_with("unk_")
+        || name.starts_with("off_")
+        || name.starts_with("byte_")
+        || name.starts_with("word_")
+        || name.starts_with("dword_")
+        || name.starts_with("qword_")
+        || name.starts_with("stru_")
+        || name.starts_with("asc_")
+        || name.starts_with("a")
+            && name.len() > 8
+            && name[1..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && name.contains("_0")
+}
+
 /// Embedded ELF DWARF function symbols and compile-unit groupings extracted via
 /// zword's bounded [`dwarf::read`] parser.
 #[derive(Debug, Default)]
 pub(crate) struct ElfDwarfEmbedderInfo {
     pub function_symbols: std::collections::BTreeMap<u64, String>,
     pub function_compile_units: std::collections::BTreeMap<u64, u32>,
+    pub function_signatures:
+        std::collections::BTreeMap<u64, crate::image::EmbedderFunctionSignature>,
 }
 
 /// Reads ELF embedded DWARF `DW_TAG_subprogram` function names and
@@ -814,6 +889,9 @@ pub(crate) fn read_elf_dwarf_embedder_info<'a, R: object::read::ReadRef<'a>>(
             let id = *cu_ids.entry(cu.to_owned()).or_insert(next_id);
             out.function_compile_units.entry(addr).or_insert(id);
         }
+        if let Some(sig) = summarize_signature(&func.signature, func.params.len()) {
+            out.function_signatures.entry(addr).or_insert(sig);
+        }
     }
     out
 }
@@ -824,6 +902,8 @@ pub(crate) fn read_elf_dwarf_embedder_info<'a, R: object::read::ReadRef<'a>>(
 pub(crate) struct PePdbEmbedderInfo {
     pub function_symbols: std::collections::BTreeMap<u64, String>,
     pub function_compile_units: std::collections::BTreeMap<u64, u32>,
+    pub function_signatures:
+        std::collections::BTreeMap<u64, crate::image::EmbedderFunctionSignature>,
     pub identity_warning: Option<String>,
 }
 
@@ -933,14 +1013,27 @@ pub(crate) fn read_pe_pdb_embedder_info<'a, R: object::read::ReadRef<'a>>(
             let id = *cu_ids.entry(cu.to_owned()).or_insert(next_id);
             out.function_compile_units.entry(func.low).or_insert(id);
         }
+        if let Some(sig) = summarize_signature(&func.signature, func.params.len()) {
+            out.function_signatures.entry(func.low).or_insert(sig);
+        }
     }
     for pub_fn in info.public_functions {
-        if pub_fn.address == 0 || pub_fn.name.is_empty() {
+        if pub_fn.address == 0
+            || pub_fn.name.is_empty()
+            || is_non_function_pdb_public(&pub_fn.name)
+        {
             continue;
         }
         out.function_symbols
             .entry(pub_fn.address)
             .or_insert(pub_fn.name);
+        if let Some(sig) = pub_fn
+            .signature
+            .as_ref()
+            .and_then(|s| summarize_signature(s, 0))
+        {
+            out.function_signatures.entry(pub_fn.address).or_insert(sig);
+        }
     }
     Ok(out)
 }
