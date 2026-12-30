@@ -3427,10 +3427,29 @@ impl Printer<'_> {
         let (sym, prec) = match pred {
             Oeq => ("==", EQUAL),
             Une => ("!=", EQUAL),
-            Olt | Ult => ("<", RELATION),
-            Ole | Ule => ("<=", RELATION),
-            Ogt | Ugt => (">", RELATION),
-            Oge | Uge => (">=", RELATION),
+            Olt => ("<", RELATION),
+            Ole => ("<=", RELATION),
+            Ogt => (">", RELATION),
+            Oge => (">=", RELATION),
+            Ult | Ule | Ugt | Uge => {
+                // Unordered predicates are true on NaN; `!(a <opp> b)` preserves IEEE-754
+                // NaN semantics without printing ordered `<`/`<=`/`>`/`>=` directly.
+                let opp = match pred {
+                    Ult => ">=",
+                    Ule => ">",
+                    Ugt => "<=",
+                    Uge => "<",
+                    _ => unreachable!(),
+                };
+                line.text.push_str("!(");
+                self.power_float_arg(line, *a, RELATION);
+                line.text.push(' ');
+                line.text.push_str(opp);
+                line.text.push(' ');
+                self.power_float_arg(line, *b, RELATION + 1);
+                line.text.push(')');
+                return true;
+            }
             Uno => {
                 let parens = LOGICAL < min;
                 if parens {

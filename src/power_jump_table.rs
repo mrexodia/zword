@@ -725,6 +725,27 @@ fn step_reg_state(
         32..=35 | 40..=43 | 58 => {
             regs[rt] = RegVal::Unknown;
         }
+        // `lmw`: loads `rT..=r31`.
+        46 => {
+            for r in &mut regs[rt..] {
+                *r = RegVal::Unknown;
+            }
+        }
+        // `bl`: calls clobber volatile GPRs `r0, r3..=r12` and `ctr`.
+        18 if (word & 1) != 0 => {
+            regs[0] = RegVal::Unknown;
+            for r in &mut regs[3..=12] {
+                *r = RegVal::Unknown;
+            }
+            *ctr = RegVal::Unknown;
+        }
+        // Conservative default: any unhandled non-store, non-branch opcode that
+        // writes a GPR clears its destination register so we never assume stale state.
+        op if !matches!(op, 16 | 17 | 18 | 19 | 36..=39 | 44 | 45 | 47 | 52..=55 | 62) => {
+            if let Some(Op::R(dst)) = insn.operands().first() {
+                regs[usize::from(*dst)] = RegVal::Unknown;
+            }
+        }
         _ => {}
     }
     Some(())

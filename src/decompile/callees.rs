@@ -3426,7 +3426,9 @@ impl CalleeNames {
                     }
                 } else if is_agg(resolved, &defs) {
                     let sz = agg_size(resolved, &defs).unwrap_or(8);
-                    let cnt = (sz as usize).max(1).div_ceil(8);
+                    // Only the first 8 GPR slots exist; cap loop iterations to avoid
+                    // DoS on crafted `DW_AT_byte_size` near `u64::MAX`.
+                    let cnt = (sz.min(64) as usize).max(1).div_ceil(8);
                     for k in 0..cnt {
                         if slots + k < 8 {
                             gpr_mask |= 1u16 << (slots + k);
@@ -3435,7 +3437,7 @@ impl CalleeNames {
                             }
                         }
                     }
-                    slots += cnt;
+                    slots = slots.saturating_add(cnt);
                 } else if matches!(
                     resolved,
                     Ty::Base {
@@ -5218,7 +5220,9 @@ fn ppc_callee_param_reads(
                     {
                         gg |= (tg as u8) & !kg;
                         gf |= tf & !kf;
-                    } else if b_idx == entry_idx && gg == 0 && gf == 0 {
+                    } else if kg != 0xff || kf != 0xff {
+                        // Any unkilled argument register may be forwarded into the
+                        // unknown callee; mark summary incomplete rather than exact.
                         is_tail_forwarder = true;
                     }
                     kg = 0xff;
@@ -5242,7 +5246,7 @@ fn ppc_callee_param_reads(
             if op == 19 {
                 let xo = (word >> 1) & 0x3ff;
                 if xo == 528 {
-                    if b_idx == entry_idx && gg == 0 && gf == 0 {
+                    if kg != 0xff || kf != 0xff {
                         is_tail_forwarder = true;
                     }
                     kg = 0xff;
@@ -5252,6 +5256,9 @@ fn ppc_callee_param_reads(
                 continue;
             }
             if op == 17 {
+                if kg != 0xff || kf != 0xff {
+                    is_tail_forwarder = true;
+                }
                 kg = 0xff;
                 kf = 0xff;
                 break;

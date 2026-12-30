@@ -5025,7 +5025,10 @@ fn parse_line_files(sec: &[u8], offset: usize, le: bool, comp_dir: Option<&str>)
     }
     r.pos += std_ops;
 
+    const MAX_LINE_PATH_BYTES: usize = 4096;
+    const MAX_LINE_TOTAL_BYTES: usize = 4 * 1024 * 1024;
     let mut dirs: Vec<String> = Vec::new();
+    let mut dir_bytes: usize = 0;
     while r.pos < header_end {
         let Ok(bytes) = r.cstr() else {
             return Vec::new();
@@ -5034,7 +5037,14 @@ fn parse_line_files(sec: &[u8], offset: usize, le: bool, comp_dir: Option<&str>)
             break;
         }
         if dirs.len() < MAX_LINE_FILES {
-            dirs.push(String::from_utf8_lossy(bytes).into_owned());
+            let capped = &bytes[..bytes.len().min(MAX_LINE_PATH_BYTES)];
+            if dir_bytes.saturating_add(capped.len()) <= MAX_LINE_TOTAL_BYTES {
+                let s = String::from_utf8_lossy(capped).into_owned();
+                dir_bytes = dir_bytes.saturating_add(s.len());
+                dirs.push(s);
+            } else {
+                dirs.push(String::new());
+            }
         }
     }
 
@@ -5047,6 +5057,7 @@ fn parse_line_files(sec: &[u8], offset: usize, le: bool, comp_dir: Option<&str>)
                 && matches!(p.as_bytes()[2], b'/' | b'\\'))
     };
     let mut files: Vec<String> = Vec::new();
+    let mut total_file_bytes: usize = 0;
     while r.pos < header_end && files.len() < MAX_LINE_FILES {
         let Ok(bytes) = r.cstr() else {
             break;
@@ -5060,12 +5071,13 @@ fn parse_line_files(sec: &[u8], offset: usize, le: bool, comp_dir: Option<&str>)
         if r.uleb().is_err() || r.uleb().is_err() {
             break;
         }
-        let name = String::from_utf8_lossy(bytes);
+        let capped = &bytes[..bytes.len().min(MAX_LINE_PATH_BYTES)];
+        let name = String::from_utf8_lossy(capped);
         let full = if is_abs(&name) {
             name.into_owned()
         } else {
             let dir = if dir_idx == 0 {
-                comp_dir
+                comp_dir.map(|d| &d[..d.len().min(MAX_LINE_PATH_BYTES)])
             } else {
                 dirs.get(dir_idx as usize - 1).map(String::as_str)
             };
@@ -5081,6 +5093,10 @@ fn parse_line_files(sec: &[u8], offset: usize, le: bool, comp_dir: Option<&str>)
                 _ => name.into_owned(),
             }
         };
+        if total_file_bytes.saturating_add(full.len()) > MAX_LINE_TOTAL_BYTES {
+            break;
+        }
+        total_file_bytes = total_file_bytes.saturating_add(full.len());
         files.push(full);
     }
     files

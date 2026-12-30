@@ -522,28 +522,17 @@ fn ppc_scratch_r3_void(function: &hir::Function) -> bool {
         if !summary::returned_value(function, var, ret_val) {
             continue;
         }
-        let is_scratch_op = matches!(
-            function.value(ret_val).op,
-            Op::Const(_) | Op::Load { .. } | Op::Bin(crate::ir::BinaryOp::Add, ..) | Op::Ext { .. }
-        );
-        if !is_scratch_op {
+        let is_scratch_const = matches!(function.value(ret_val).op, Op::Const(_));
+        if !is_scratch_const {
             return false;
         }
-        // Check whether `ret_val` is consumed internally as a store value,
-        // store address (directly or via `ret_val + offset` / cast), or a
-        // guard comparison whose fallthrough/branch reaches this return.
-        let addr_uses = |a: hir::ValueId| -> bool {
-            if a == ret_val {
-                return true;
-            }
-            match function.value(a).op {
-                Op::Bin(crate::ir::BinaryOp::Add, x, y) => x == ret_val || y == ret_val,
-                Op::Ext { v, .. } | Op::Extract { v, .. } => v == ret_val,
-                _ => false,
-            }
-        };
+        // Only treat `r3` as dead scratch when it holds an immediate constant
+        // written directly as the value of an `Op::Store` in the return block
+        // (e.g. `li r3, 0; stb r3, off(r31); blr`). Do NOT drop loaded pointers
+        // or computed values used as store bases (`Foo* p = m_p; p->used = 1; return p;`).
+        let addr_uses = |a: hir::ValueId| -> bool { a == ret_val };
         let consumed_by_store = block.body.iter().any(|&id| match function.value(id).op {
-            Op::Store { addr, v, .. } => addr_uses(addr) || v == ret_val || addr_uses(v),
+            Op::Store { v, .. } => v == ret_val,
             _ => false,
         });
         // Also recognize early-out guard checks (`if (r3 == 0) return;` or
@@ -866,13 +855,21 @@ pub fn analyze_and_decompile_parallel(
                     if idx >= entries.len() {
                         break;
                     }
-                    let res = crate::analysis::analyze_function_no_text(
-                        image,
-                        entries[idx],
-                        limits,
-                        None,
-                    )
-                    .map(|graph| run_owned(graph, context).decompilation);
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        crate::analysis::analyze_function_no_text(image, entries[idx], limits, None)
+                            .map(|graph| run_owned(graph, context).decompilation)
+                    }))
+                    .unwrap_or_else(|payload| {
+                        let msg = payload
+                            .downcast_ref::<&str>()
+                            .copied()
+                            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                            .unwrap_or("unknown panic");
+                        Err(anyhow::anyhow!(
+                            "analyze_and_decompile worker panicked at 0x{:x}: {msg}",
+                            entries[idx]
+                        ))
+                    });
                     local.push((idx, res));
                 }
                 local

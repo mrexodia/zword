@@ -1485,40 +1485,22 @@ pub(in crate::decompile) fn import_tail_calls(function: &mut Function) -> u32 {
     converted
 }
 
-/// Whether `target` is an indirect tail-call function-pointer load at `esp == 0`:
-/// - a C++ virtual-method slot (`*(vtable + off)` where `vtable = *obj`), or
-/// - a function-pointer table entry (`*(table_va + idx * 4)` or `*(ptr_va)`).
+/// Whether `target` is an indirect tail-call C++ virtual-method slot load at `esp == 0`
+/// (`*(vtable + off)` where `vtable = *obj`). Indexed constant-table loads
+/// (`*(const_va + idx * 4)`) are excluded because they are indistinguishable from
+/// unrecovered switch jump-table dispatches.
 fn is_vtable_tail_target(function: &Function, target: ValueId) -> bool {
     let Some(Op::Load { addr, .. }) = function.values.get(target as usize).map(|v| &v.op) else {
         return false;
     };
     let (base, disp) = split_base_offset(function, *addr);
-    if disp >= 0
+    disp >= 0
         && disp % 4 == 0
         && disp <= 0x2000
         && matches!(
             function.values.get(base as usize).map(|v| &v.op),
             Some(Op::Load { .. } | Op::LiveIn(_) | Op::Phi { .. } | Op::CallResult { .. })
         )
-    {
-        return true;
-    }
-    // Function-pointer table dispatch: `*(const_va + idx * 4)` or `*(const_va)`.
-    if disp >= 0x1_0000 && disp % 4 == 0 {
-        return match function.values.get(base as usize).map(|v| &v.op) {
-            Some(Op::Const(_)) => true,
-            Some(Op::Bin(crate::ir::BinaryOp::ShiftLeft, _, shift)) => matches!(
-                function.values.get(*shift as usize).map(|v| &v.op),
-                Some(Op::Const(c)) if c.get() == 2
-            ),
-            Some(Op::Bin(crate::ir::BinaryOp::Multiply, _, scale)) => matches!(
-                function.values.get(*scale as usize).map(|v| &v.op),
-                Some(Op::Const(c)) if c.get() == 4
-            ),
-            _ => false,
-        };
-    }
-    false
 }
 
 /// Whether `call` is a tail call of [`import_tail_calls`] whose import takes

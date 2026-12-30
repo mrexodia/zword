@@ -772,7 +772,9 @@ fn is_non_function_pdb_public(name: &str) -> bool {
         || name.starts_with("asc_")
         || name.starts_with("a")
             && name.len() > 8
-            && name[1..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && name[1..]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
             && name.contains("_0")
 }
 
@@ -1018,9 +1020,7 @@ pub(crate) fn read_pe_pdb_embedder_info<'a, R: object::read::ReadRef<'a>>(
         }
     }
     for pub_fn in info.public_functions {
-        if pub_fn.address == 0
-            || pub_fn.name.is_empty()
-            || is_non_function_pdb_public(&pub_fn.name)
+        if pub_fn.address == 0 || pub_fn.name.is_empty() || is_non_function_pdb_public(&pub_fn.name)
         {
             continue;
         }

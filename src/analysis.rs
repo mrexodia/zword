@@ -19,6 +19,8 @@ use crate::thumb_it::{ThumbItState, ThumbItStep};
 
 #[path = "analysis_arm_unapplied.rs"]
 mod arm_unapplied;
+#[path = "analysis_pe_tail.rs"]
+mod pe_tail;
 #[path = "analysis_wiiu.rs"]
 mod wiiu;
 
@@ -3198,6 +3200,9 @@ fn fast_cfg_from_graph(
 /// - Automatically escalates non-thunk functions with indirect branches to
 ///   [`analyze_function_no_text`] so `zword`'s full jump-table / switch-table
 ///   and noreturn refinement recovers all case blocks without rendering text.
+/// - Distinguishes verified PE x64 import and virtual tail exits from
+///   unresolved jumps. A tail exit has no local successor; its callee is not
+///   invented. Other unresolved transfers leave the fast CFG partial.
 pub fn analyze_cfg_fast(
     image: &Image,
     entry: u64,
@@ -3340,6 +3345,7 @@ pub fn analyze_cfg_fast_or_graph_with_scratch(
     let mut has_noreturn_cut = false;
     let mut has_tail_jump_cut = false;
     let mut has_invalid_insn = false;
+    let mut has_thumb_it = false;
     let arm32_profile = if image.info.format == "elf" {
         DecodeProfile::System
     } else {
@@ -3385,21 +3391,27 @@ pub fn analyze_cfg_fast_or_graph_with_scratch(
                 break 'work;
             }
 
-            let (size, flow_opt, direct_target, is_far_jmp) = if x86_bits != 0 {
+            let (size, flow_opt, direct_target, is_far_jmp, is_returning_syscall) = if x86_bits != 0
+            {
                 if let Some(cached) = x86_cache.and_then(|c| c.get(cursor)) {
                     let insn = &cached.instruction;
                     if insn.is_invalid() {
-                        (0usize, None, None, false)
+                        (0usize, None, None, false, false)
                     } else {
                         let fc = insn.flow_control();
-                        let tgt = matches!(
-                            fc,
-                            FlowControl::Call
-                                | FlowControl::ConditionalBranch
-                                | FlowControl::UnconditionalBranch
-                        )
-                        .then(|| insn.near_branch_target());
-                        (insn.len(), Some(fc), tgt, insn.is_jmp_far())
+                        let is_sys = matches!(
+                            insn.mnemonic(),
+                            iced_x86::Mnemonic::Syscall | iced_x86::Mnemonic::Sysenter
+                        );
+                        let is_int2e =
+                            insn.mnemonic() == iced_x86::Mnemonic::Int && insn.immediate8() == 0x2e;
+                        let tgt =
+                            (matches!(
+                                fc,
+                                FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch
+                            ) || (fc == FlowControl::Call && !is_sys && !insn.is_call_far()))
+                            .then(|| insn.near_branch_target());
+                        (insn.len(), Some(fc), tgt, insn.is_jmp_far(), is_int2e)
                     }
                 } else {
                     let fallback_buf;
@@ -3422,17 +3434,22 @@ pub fn analyze_cfg_fast_or_graph_with_scratch(
                     let mut dec = Decoder::with_ip(x86_bits, slice, cursor, DecoderOptions::NONE);
                     let insn = dec.decode();
                     if insn.is_invalid() || insn.len() == 0 || insn.len() > slice.len() {
-                        (0usize, None, None, false)
+                        (0usize, None, None, false, false)
                     } else {
                         let fc = insn.flow_control();
-                        let tgt = matches!(
-                            fc,
-                            FlowControl::Call
-                                | FlowControl::ConditionalBranch
-                                | FlowControl::UnconditionalBranch
-                        )
-                        .then(|| insn.near_branch_target());
-                        (insn.len(), Some(fc), tgt, insn.is_jmp_far())
+                        let is_sys = matches!(
+                            insn.mnemonic(),
+                            iced_x86::Mnemonic::Syscall | iced_x86::Mnemonic::Sysenter
+                        );
+                        let is_int2e =
+                            insn.mnemonic() == iced_x86::Mnemonic::Int && insn.immediate8() == 0x2e;
+                        let tgt =
+                            (matches!(
+                                fc,
+                                FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch
+                            ) || (fc == FlowControl::Call && !is_sys && !insn.is_call_far()))
+                            .then(|| insn.near_branch_target());
+                        (insn.len(), Some(fc), tgt, insn.is_jmp_far(), is_int2e)
                     }
                 }
             } else {
@@ -3459,17 +3476,32 @@ pub fn analyze_cfg_fast_or_graph_with_scratch(
                 let decoded = dec.decode();
                 let len = decoded.len();
                 if len == 0 || len > slice.len() {
-                    (0usize, None, None, false)
+                    (0usize, None, None, false, false)
                 } else {
                     let mut fc = decoded.flow();
                     if isa == InstructionSet::Arm32(ArmMode::Thumb) {
                         match thumb_it.step(cursor, &slice[..len], fc) {
-                            ThumbItStep::Instruction { flow, .. } => fc = flow,
+                            ThumbItStep::Instruction {
+                                flow,
+                                slot,
+                                it_start,
+                            } => {
+                                if it_start || slot.is_some() {
+                                    has_thumb_it = true;
+                                }
+                                fc = flow;
+                            }
                             ThumbItStep::Invalid => fc = None,
                         }
                     }
+                    let insn_bytes = &slice[..len];
+                    let is_svc = (matches!(isa, InstructionSet::Arm32(_))
+                        && arm32_elf_current::is_svc(isa, insn_bytes))
+                        || (isa == InstructionSet::Aarch64
+                            && (insn_bytes == linux_syscalls::SVC_0
+                                || insn_bytes == darwin_syscalls::SVC_0X80));
                     let tgt = decoded.direct_target(cursor);
-                    (len, fc, tgt, false)
+                    (len, fc, tgt, false, is_svc)
                 }
             };
 
@@ -3541,7 +3573,12 @@ pub fn analyze_cfg_fast_or_graph_with_scratch(
                     stop = true;
                     FastFlow::Return
                 }
+                FlowControl::Interrupt | FlowControl::Exception if is_returning_syscall => {
+                    successors.push(next);
+                    FastFlow::Next
+                }
                 _ => {
+                    partial = true;
                     stop = true;
                     FastFlow::Trap
                 }
@@ -3584,26 +3621,39 @@ pub fn analyze_cfg_fast_or_graph_with_scratch(
         }
     }
 
-    // Escalate non-thunk functions containing indirect branches (switches /
-    // jump tables) to `zword`'s full textless refinement pipeline so switch
-    // case blocks are recovered accurately without paying refinement cost on
-    // simple functions or 1-2 instruction import thunks.
-    if has_indirect_branch
-        && scratch.nodes.len() >= 3
-        && image.info.format != "raw_region"
+    // Escalate Thumb functions containing IT predication blocks to the full
+    // textless pipeline so `thumb_it` metadata is preserved for IR/SSA lifting.
+    if has_thumb_it
         && let Ok(refined) = analyze_function_no_text(image, entry, limits, isa.arm_mode())
-        && refined
-            .blocks
-            .iter()
-            .any(|b| b.instructions.iter().any(|rec| rec.jump_table.is_some()))
     {
         return Ok(FastCfgOrGraph::Full(refined));
     }
 
-    // No table was proved. The fast walk stopped at the jump, even when
-    // refinement failed or was skipped. Do not certify that prefix as a
-    // complete function. Indirect calls still have their fallthrough edge.
-    partial |= has_indirect_branch;
+    // Escalate non-thunk functions containing indirect branches (switches /
+    // jump tables) to `zword`'s full textless refinement pipeline so switch
+    // case blocks are recovered accurately without paying refinement cost on
+    // simple functions or 1-2 instruction import thunks.
+    let mut unresolved = has_indirect_branch;
+    if has_indirect_branch
+        && scratch.nodes.len() >= 3
+        && image.info.format != "raw_region"
+        && let Ok(refined) = analyze_function_no_text(image, entry, limits, isa.arm_mode())
+    {
+        if refined
+            .blocks
+            .iter()
+            .any(|b| b.instructions.iter().any(|rec| rec.jump_table.is_some()))
+        {
+            return Ok(FastCfgOrGraph::Full(refined));
+        }
+        if !partial && pe_tail::all_exits(image, &refined, scratch) {
+            has_tail_jump_cut = true;
+            unresolved = false;
+        }
+    }
+
+    // Never clear a prior budget, decoding or traversal failure.
+    partial |= unresolved;
 
     // Assemble deterministically ordered basic blocks from `scratch.nodes`.
     scratch.sorted_addrs.extend(scratch.nodes.keys().copied());
@@ -7710,7 +7760,7 @@ fn x86_stack_offsets(
             continue;
         };
         for record in &graph.blocks[at].instructions {
-            if record.flow == "branch" {
+            if matches!(record.flow.as_str(), "branch" | "indirect_branch") {
                 match state[SP] {
                     Some(offset) => offsets.insert(record.address, offset),
                     None => offsets.remove(&record.address),
