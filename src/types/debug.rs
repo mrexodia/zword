@@ -818,6 +818,133 @@ pub(crate) fn read_elf_dwarf_embedder_info<'a, R: object::read::ReadRef<'a>>(
     out
 }
 
+/// PE PDB function symbols and module/compile-unit groupings extracted via
+/// zword's bounded [`pdb::read`] parser.
+#[derive(Debug, Default)]
+pub(crate) struct PePdbEmbedderInfo {
+    pub function_symbols: std::collections::BTreeMap<u64, String>,
+    pub function_compile_units: std::collections::BTreeMap<u64, u32>,
+    pub identity_warning: Option<String>,
+}
+
+/// Extracts the safe filename component of a PE's CodeView RSDS PDB path
+/// (never returning directory traversals or path separators).
+pub(crate) fn pe_codeview_pdb_name<'a, R: object::read::ReadRef<'a>>(data: R) -> Option<String> {
+    let file = object::File::parse(data).ok()?;
+    let info = file.pdb_info().ok()??;
+    let raw = std::str::from_utf8(info.path()).ok()?;
+    let name = raw.rsplit(['/', '\\']).next()?.trim();
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+/// Reads PE PDB function procedures (`S_GPROC32`/`S_LPROC32`), public code
+/// symbols (`S_PUB32`), and DBI module compile-unit groupings keyed by entry
+/// VA directly through zword's bounded [`pdb::read`] parser.
+///
+/// When `verify_identity` is `true`, the PDB's GUID and age must match the
+/// PE's CodeView RSDS record; mismatches return `Err(reason)` so stale
+/// auto-discovered sibling PDBs are never applied. When `false`, identity
+/// mismatches are recorded in `identity_warning` and parsing proceeds.
+pub(crate) fn read_pe_pdb_embedder_info<'a, R: object::read::ReadRef<'a>>(
+    pe_data: R,
+    pdb_bytes: &[u8],
+    image_base_override: Option<u64>,
+    verify_identity: bool,
+) -> std::result::Result<PePdbEmbedderInfo, String> {
+    if pdb_bytes.len() as u64 > MAX_PDB_FILE_BYTES {
+        return Err(format!(
+            "PDB is {} bytes; exceeds MAX_PDB_FILE_BYTES ({MAX_PDB_FILE_BYTES})",
+            pdb_bytes.len()
+        ));
+    }
+    let file = object::File::parse(pe_data).map_err(|e| format!("PE parse failed: {e}"))?;
+    let mut binary_id = DebugIdentity::default();
+    if let Ok(Some(cv)) = file.pdb_info() {
+        binary_id.pdb_guid = Some(cv.guid());
+        binary_id.pdb_age = Some(cv.age());
+    }
+    let pdb_id = pdb::identity(pdb_bytes)?;
+    let mut identity_warning = None;
+    if let Err(reason) = matches(&binary_id, &pdb_id, "pdb") {
+        if verify_identity {
+            return Err(reason);
+        }
+        identity_warning = Some(reason);
+    }
+
+    let base = image_base_override
+        .filter(|&b| b != 0)
+        .unwrap_or_else(|| file.relative_address_base());
+    let layout = pdb::PeLayout {
+        image_base: base,
+        sections: file
+            .sections()
+            .map(|section| {
+                (
+                    section.address().saturating_sub(base) as u32,
+                    section.size() as u32,
+                )
+            })
+            .collect(),
+    };
+    let machine = match file.architecture() {
+        object::Architecture::X86_64 => pdb::Machine::X64,
+        object::Architecture::I386 => pdb::Machine::X86,
+        object::Architecture::Aarch64 => pdb::Machine::Arm64,
+        _ => pdb::Machine::Other,
+    };
+    let limits = DebugLimits {
+        max_items: 2_000_000,
+        max_records: 16_000_000,
+        ..DebugLimits::default()
+    };
+    let info = pdb::read(pdb_bytes, Some(&layout), machine, &limits);
+    if info.functions.is_empty()
+        && info.public_functions.is_empty()
+        && let Some(first_problem) = info.problems.first()
+    {
+        return Err(first_problem.clone());
+    }
+
+    let mut out = PePdbEmbedderInfo {
+        identity_warning,
+        ..PePdbEmbedderInfo::default()
+    };
+    let mut cu_ids: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+    for func in info.functions {
+        if func.low == 0 {
+            continue;
+        }
+        let chosen = func
+            .linkage_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(func.name.as_str());
+        if !chosen.is_empty() {
+            out.function_symbols
+                .entry(func.low)
+                .or_insert_with(|| chosen.to_owned());
+        }
+        if let Some(cu) = func.compile_unit.as_deref().filter(|s| !s.is_empty()) {
+            let next_id = u32::try_from(cu_ids.len()).unwrap_or(u32::MAX);
+            let id = *cu_ids.entry(cu.to_owned()).or_insert(next_id);
+            out.function_compile_units.entry(func.low).or_insert(id);
+        }
+    }
+    for pub_fn in info.public_functions {
+        if pub_fn.address == 0 || pub_fn.name.is_empty() {
+            continue;
+        }
+        out.function_symbols
+            .entry(pub_fn.address)
+            .or_insert(pub_fn.name);
+    }
+    Ok(out)
+}
+
 /// The import of one debug file, ready to write.
 struct Import {
     edits: Vec<Edit>,

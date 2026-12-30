@@ -1542,6 +1542,80 @@ impl Image {
         meta
     }
 
+    /// Returns the safe filename component of a PE image's CodeView RSDS PDB
+    /// path, if present. Never returns path separators or traversal segments.
+    #[must_use]
+    pub fn pe_codeview_pdb_name(&self) -> Option<String> {
+        if self.info.format != "pe" {
+            return None;
+        }
+        if let Some(owned) = self.owned_bytes() {
+            crate::types::debug::pe_codeview_pdb_name(owned.as_ref())
+        } else if let Ok(cloned) = self
+            .file
+            .lock()
+            .and_then(|f| f.try_clone().map_err(|_| std::sync::PoisonError::new(f)))
+        {
+            let cache = object::read::ReadCache::new(cloned);
+            crate::types::debug::pe_codeview_pdb_name(&cache)
+        } else {
+            None
+        }
+    }
+
+    /// Builds [`EmbedderMetadata`] enriched with PE PDB function symbols and
+    /// module compile-unit groupings read via zword's bounded PDB parser.
+    ///
+    /// Returns `(metadata, optional_identity_warning)` on success. When
+    /// `verify_identity` is `true`, a GUID/age mismatch with the PE's CodeView
+    /// RSDS record returns `Err(reason)`.
+    pub fn embedder_metadata_with_pdb(
+        &self,
+        pdb_bytes: &[u8],
+        image_base_override: Option<u64>,
+        verify_identity: bool,
+    ) -> std::result::Result<(EmbedderMetadata, Option<String>), String> {
+        let mut meta = self.embedder_metadata();
+        if self.info.format != "pe" {
+            return Ok((meta, None));
+        }
+        let base_override = image_base_override;
+        let pdb_info = if let Some(owned) = self.owned_bytes() {
+            crate::types::debug::read_pe_pdb_embedder_info(
+                owned.as_ref(),
+                pdb_bytes,
+                base_override,
+                verify_identity,
+            )?
+        } else if let Ok(cloned) = self
+            .file
+            .lock()
+            .and_then(|f| f.try_clone().map_err(|_| std::sync::PoisonError::new(f)))
+        {
+            let cache = object::read::ReadCache::new(cloned);
+            crate::types::debug::read_pe_pdb_embedder_info(
+                &cache,
+                pdb_bytes,
+                base_override,
+                verify_identity,
+            )?
+        } else {
+            return Err("unable to access PE image bytes for PDB layout".to_owned());
+        };
+        for (addr, name) in pdb_info.function_symbols {
+            match meta.function_symbols.get(&addr) {
+                Some(existing) if !existing.is_empty() && !existing.starts_with("Ordinal_") => {}
+                _ => {
+                    meta.function_symbols.insert(addr, name);
+                }
+            }
+        }
+        for (addr, cu_id) in pdb_info.function_compile_units {
+            meta.function_compile_units.entry(addr).or_insert(cu_id);
+        }
+        Ok((meta, pdb_info.identity_warning))
+    }
+
     pub(crate) fn is_known_noreturn_entry(&self, address: u64) -> bool {
         self.noreturn_names().entries.contains_key(&address)
     }
