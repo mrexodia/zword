@@ -2236,7 +2236,7 @@ impl<'a> Ctx<'a> {
                             name_only: false,
                             source_file: None,
                             decl_line: None,
-                            compile_unit: None,
+                            compile_unit: (!module.is_empty()).then(|| module.to_owned()),
                         },
                         sig_known,
                         frame_flags: None,
