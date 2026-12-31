@@ -1566,6 +1566,7 @@ pub use record_fields::{Flow, HexText, RecordBytes, Successors};
 mod caller_frame;
 mod darwin_ends;
 mod exiting_error;
+pub mod leaf;
 mod macho_cleanup;
 mod mips_delay;
 mod noreturn_closure;

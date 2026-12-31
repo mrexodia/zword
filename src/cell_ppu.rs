@@ -13,18 +13,18 @@ pub(crate) use ir::lift_record;
 const WORD_BYTES: usize = 4;
 
 #[derive(Clone, Copy)]
-struct Word(u32);
+pub(crate) struct Word(pub(crate) u32);
 
 impl Word {
-    fn primary(self) -> u32 {
+    pub(crate) fn primary(self) -> u32 {
         self.0 >> 26
     }
 
-    fn rt(self) -> u32 {
+    pub(crate) fn rt(self) -> u32 {
         (self.0 >> 21) & 31
     }
 
-    fn ra(self) -> u32 {
+    pub(crate) fn ra(self) -> u32 {
         (self.0 >> 16) & 31
     }
 
@@ -36,7 +36,7 @@ impl Word {
         (self.0 >> 1) & 1023
     }
 
-    fn signed(self) -> i16 {
+    pub(crate) fn signed(self) -> i16 {
         self.0 as i16
     }
 
@@ -48,7 +48,7 @@ impl Word {
         if self.lk() { "." } else { "" }
     }
 
-    fn lk(self) -> bool {
+    pub(crate) fn lk(self) -> bool {
         self.0 & 1 != 0
     }
 
