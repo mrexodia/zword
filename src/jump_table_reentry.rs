@@ -1,4 +1,4 @@
-//! Original-byte proof for a second guarded edge into an x64 PE switch.
+//! Original-byte proof for a second bounded edge into an x64 PE switch.
 
 use iced_x86::{
     Code, FlowControl, Instruction, InstructionInfoFactory, OpAccess, OpKind, Register,
@@ -13,15 +13,18 @@ const MAX_BRIDGE_INSTRUCTIONS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReentryGuardEvidence {
+    /// For an exact selector, the definition of the copied constant.
     pub compare_address: u64,
+    /// For an exact selector, the instruction copying it into the selector.
     pub guard_address: u64,
     pub bridge_start: u64,
     pub reentry_address: u64,
 }
 
 /// Prove that an additional edge into the original dispatch's first
-/// instruction has the same unsigned bound and default. The caller also
-/// replays the common dispatch without relying on path-specific registers.
+/// instruction has the same unsigned bound and default or supplies an
+/// exact in-range selector. The caller also replays the common dispatch
+/// without relying on path-specific registers or the selector's high bits.
 pub(crate) fn prove(
     graph: &FunctionGraph,
     dispatch: &Dispatch,
@@ -59,6 +62,33 @@ pub(crate) fn prove(
         || last.successors[..] != [reentry_destination]
     {
         return None;
+    }
+
+    // MSVC can skip CMP/JA when selecting a known case. Prove the source
+    // DWORD on *every* incoming path, not just the preceding fallthrough.
+    // Cite a single definition; competing definitions need more evidence
+    // than one ReentryGuardEvidence can represent.
+    if let [copy] = steps {
+        let mov = decode(copy)?;
+        if matches!(mov.code(), Code::Mov_r32_rm32 | Code::Mov_rm32_r32)
+            && mov.op0_kind() == OpKind::Register
+            && mov.op0_register() == selector
+            && mov.op1_kind() == OpKind::Register
+            && mov.ip() == bridge.start
+            && mov.next_ip() == reentry.ip()
+            && copy.successors[..] == [reentry.ip()]
+        {
+            let exact = super::constant::before_tail_pair(graph, bridge, mov.op1_register())?;
+            let [definition] = exact.definition_addresses.as_slice() else {
+                return None;
+            };
+            return (exact.value <= limit).then_some(ReentryGuardEvidence {
+                compare_address: *definition,
+                guard_address: mov.ip(),
+                bridge_start: bridge.start,
+                reentry_address: reentry.ip(),
+            });
+        }
     }
 
     let (alternate, compare, branch) = graph.blocks.iter().find_map(|block| {
@@ -324,6 +354,64 @@ mod tests {
             },
         };
         (graph, dispatch)
+    }
+
+    #[test]
+    fn msvc_cdqe_dispatch_requires_a_bounded_selector_on_the_shortcut_too() {
+        // The short path bypasses CMP/JA but still enters before CDQE.
+        let code = [
+            0x90, 0x90, // space for a bypass
+            0x33, 0xed, // xor ebp,ebp
+            0x41, 0xf6, 0x00, 0x0f, // test byte [r8],15
+            0x75, 4, // jne load
+            0x8b, 0xc5, // mov eax,ebp
+            0xeb, 0x10, // jmp setup
+            0x8b, 0x84, 0xce, 0xa0, 0x12, 0, 0, // load: mov eax,[rsi+rcx*8+12a0h]
+            0x83, 0xf8, 15, // cmp eax,15
+            0x0f, 0x87, 0x15, 0, 0, 0, // ja default
+            0x48, 0x8d, 0x15, 0xdb, 0xef, 0xff, 0xff, // setup: lea rdx,[rip-1025h]
+            0x48, 0x98, // cdqe
+            0x8b, 0x8c, 0x82, 0, 0x20, 0, 0, // mov ecx,[rdx+rax*4+2000h]
+            0x48, 3, 0xca, // add rcx,rdx
+            0xff, 0xe1, // jmp rcx
+            0xc3, // default: ret
+        ];
+        let (_, mut table) = fixture();
+        table.compare_address = 0x1015;
+        table.protected_start = 0x1016;
+        table.jump_address = 0x1031;
+        table.evidence.selector = "eax".to_owned();
+        table.evidence.guard_address = 0x1018;
+        table.evidence.default_address = Some(0x1033);
+        table.evidence.entries.truncate(16);
+        let analyze = |bytes: &[u8]| crate::analysis::test_x64_graph(bytes, 0x1000, 0x1000);
+        let graph = analyze(&code);
+        assert!(crate::jump_table::replays_guarded_setup(&graph, &table));
+        assert_eq!(
+            prove(&graph, &table, 0x100c, 0x101e),
+            Some(ReentryGuardEvidence {
+                compare_address: 0x1002,
+                guard_address: 0x100a,
+                bridge_start: 0x100a,
+                reentry_address: 0x100c,
+            })
+        );
+
+        for (offset, replacement) in [
+            (0, &[0x75, 8][..]),             // another predecessor of MOV skips XOR
+            (4, &[0x40, 0xb5, 16, 0x90]),    // mov bpl,16; nop: partial clobber
+            (2, &[0xbd, 16, 0, 0, 0, 0x90]), // mov ebp,16; nop: one past the end
+        ] {
+            let mut bad = code;
+            bad[offset..offset + replacement.len()].copy_from_slice(replacement);
+            assert_eq!(prove(&analyze(&bad), &table, 0x100c, 0x101e), None);
+        }
+        let mut bad = code;
+        bad[0x25..0x27].copy_from_slice(&[0x90, 0x90]); // high bits no longer proved
+        assert!(!crate::jump_table::replays_guarded_setup(
+            &analyze(&bad),
+            &table
+        ));
     }
 
     #[test]

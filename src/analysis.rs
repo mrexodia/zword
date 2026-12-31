@@ -10021,14 +10021,36 @@ fn verified_dispatch(
                 let (image, pe_unwind) = reentry_image?;
                 if owner.is_none() {
                     let range = image.pe_x64_unwind_owner_extent_under(graph.entry, pe_unwind)?;
+                    // The guard, setup and bridge stay in the primary row.
+                    // A case may live in a verified chained child, never in
+                    // the hole between two rows or a neighboring function.
+                    let parts = image.pe_chains().ranges(graph.entry);
+                    if parts.is_some() && !image.visit_pe_x64_unwind(graph.entry, |_, _, _| {}) {
+                        return None;
+                    }
+                    let owns = |target| {
+                        range.contains(&target)
+                            || parts.is_some_and(|rows| {
+                                rows.binary_search_by(|r| {
+                                    if r.end <= target {
+                                        std::cmp::Ordering::Less
+                                    } else if target < r.start {
+                                        std::cmp::Ordering::Greater
+                                    } else {
+                                        std::cmp::Ordering::Equal
+                                    }
+                                })
+                                .is_ok()
+                            })
+                    };
                     if !range.contains(&dispatch.compare_address)
                         || end > range.end
                         || dispatch
                             .evidence
                             .entries
                             .iter()
-                            .any(|row| !range.contains(&row.target_address))
-                        || !range.contains(&dispatch.evidence.default_address?)
+                            .any(|row| !owns(row.target_address))
+                        || !owns(dispatch.evidence.default_address?)
                         || !crate::jump_table::replays_guarded_setup(graph, dispatch)
                     {
                         return None;

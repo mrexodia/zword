@@ -1,4 +1,4 @@
-//! Exact right-hand bounds for x64 PE guards that compare two registers.
+//! Exact DWORDs for x64 PE register bounds and constant selector bridges.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,14 +27,7 @@ pub(super) fn prove(
     block: &Block,
     compare: &Instruction,
 ) -> Option<RegisterBound> {
-    let position = graph
-        .blocks
-        .binary_search_by_key(&block.start, |block| block.start)
-        .ok()?;
-    if !std::ptr::eq(block, &graph.blocks[position]) {
-        return None;
-    }
-    let [prefix @ .., compare_record, branch_record] = block.instructions.as_slice() else {
+    let [.., compare_record, branch_record] = block.instructions.as_slice() else {
         return None;
     };
     let original = decode(compare_record)?;
@@ -52,7 +45,24 @@ pub(super) fn prove(
         return None;
     }
 
-    let bound = original.op1_register();
+    before_tail_pair(graph, block, original.op1_register())
+}
+
+/// The caller verifies the final consumer and branch, including adjacency.
+/// No edge may enter between them, even on a path added by a newly read row.
+pub(super) fn before_tail_pair(
+    graph: &FunctionGraph,
+    block: &Block,
+    bound: Register,
+) -> Option<RegisterBound> {
+    let position = graph
+        .blocks
+        .binary_search_by_key(&block.start, |block| block.start)
+        .ok()?;
+    if !std::ptr::eq(block, &graph.blocks[position]) {
+        return None;
+    }
+    let prefix_len = block.instructions.len().checked_sub(2)?;
     let mut incoming: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     for (index, block) in graph.blocks.iter().enumerate() {
         // Ordinary graph blocks list the explicit successors of their tail.
@@ -61,8 +71,8 @@ pub(super) fn prove(
         }
     }
 
-    let mut stack = vec![(position, prefix.len())];
-    let mut seen = BTreeSet::from([(position, prefix.len())]);
+    let mut stack = vec![(position, prefix_len)];
+    let mut seen = BTreeSet::from([(position, prefix_len)]);
     let mut definitions = BTreeSet::new();
     let mut value = None;
     let mut remaining = MAX_PROOF_INSTRUCTIONS;
@@ -76,10 +86,7 @@ pub(super) fn prove(
         {
             return None;
         }
-        // Include the instruction at which the value is consumed, so a
-        // transfer to its bytes cannot skip the definitions along this path.
-        let boundary = block.instructions.get(end).unwrap_or(tail);
-        let suffix_end = boundary.address.checked_add(u64::from(boundary.size))?;
+        let suffix_end = tail.address.checked_add(u64::from(tail.size))?;
         let mut suffix_start = block.start;
         let mut previous = block.instructions.get(end).map(|record| record.address);
         let mut found_definition = false;
@@ -117,10 +124,11 @@ pub(super) fn prove(
             }
         }
         let suffix = suffix_start..suffix_end;
-        if graph
-            .call_targets
-            .iter()
-            .any(|target| suffix.contains(target))
+        if (suffix.contains(&graph.entry) && graph.entry != block.start)
+            || graph
+                .call_targets
+                .iter()
+                .any(|target| suffix.contains(target))
             || incoming
                 .range(suffix)
                 .any(|(&address, _)| address != block.start)
