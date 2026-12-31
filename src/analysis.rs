@@ -19,6 +19,8 @@ use crate::thumb_it::{ThumbItState, ThumbItStep};
 
 #[path = "analysis_arm_unapplied.rs"]
 mod arm_unapplied;
+#[path = "analysis_pe_local.rs"]
+mod pe_local;
 #[path = "analysis_pe_tail.rs"]
 mod pe_tail;
 #[path = "analysis_wiiu.rs"]
@@ -2714,6 +2716,7 @@ pub enum FastFlow {
     UnconditionalBranch,
     IndirectBranch,
     Return,
+    /// A verified local INT3 continuation may have a resume successor.
     Trap,
     Invalid,
 }
@@ -3116,7 +3119,19 @@ pub fn analyze_cfg_fast_with_scratch(
                 Some(mode) if base_isa.arm_mode().is_some() => InstructionSet::Arm32(mode),
                 _ => base_isa,
             };
-            Ok(fast_cfg_from_graph(graph, isa, known_starts))
+            // Preserve full analysis semantics for SSA and decompilation:
+            // a known continuation does not resolve an indirect callee.
+            let local = (graph.status == AnalysisStatus::Partial
+                && graph.instruction_count <= limits.max_instructions
+                && graph.blocks.len() <= limits.max_blocks)
+                .then(|| pe_local::switch_closure(image, &graph, known_starts))
+                .flatten();
+            let mut cfg = fast_cfg_from_graph(graph, isa, known_starts);
+            if let Some(tail) = local {
+                cfg.status = AnalysisStatus::Complete;
+                cfg.has_tail_jump_cut |= tail;
+            }
+            Ok(cfg)
         }
     }
 }
@@ -3200,6 +3215,7 @@ pub fn analyze_cfg_fast_or_graph_with_scratch(
     let mut has_noreturn_cut = false;
     let mut has_tail_jump_cut = false;
     let mut has_invalid_insn = false;
+    let mut pending_breakpoint = false;
     let mut has_thumb_it = false;
     let arm32_profile = if image.info.format == "elf" {
         DecodeProfile::System
@@ -3432,6 +3448,13 @@ pub fn analyze_cfg_fast_or_graph_with_scratch(
                     successors.push(next);
                     FastFlow::Next
                 }
+                FlowControl::Interrupt
+                    if x86_bits == 64 && size == 1 && image.info.format == "pe" =>
+                {
+                    pending_breakpoint = true;
+                    stop = true;
+                    FastFlow::Trap
+                }
                 _ => {
                     partial = true;
                     stop = true;
@@ -3487,10 +3510,18 @@ pub fn analyze_cfg_fast_or_graph_with_scratch(
     // Escalate non-thunk functions containing indirect branches (switches /
     // jump tables) to `zword`'s full textless refinement pipeline so switch
     // case blocks are recovered accurately without paying refinement cost on
-    // simple functions or 1-2 instruction import thunks.
+    // simple functions or single-instruction import thunks. A Win64
+    // argument adapter can have just one instruction before a RIP-slot exit.
     let mut unresolved = has_indirect_branch;
     if has_indirect_branch
-        && scratch.nodes.len() >= 3
+        && (scratch.nodes.len() >= 3
+            || (scratch.nodes.len() == 2
+                && x86_bits == 64
+                && image.info.format == "pe"
+                && scratch
+                    .nodes
+                    .values()
+                    .any(|(i, _)| i.flow == FastFlow::IndirectBranch && i.size >= 6)))
         && image.info.format != "raw_region"
         && let Ok(refined) = analyze_function_no_text(image, entry, limits, isa.arm_mode())
     {
@@ -3537,6 +3568,9 @@ pub fn analyze_cfg_fast_or_graph_with_scratch(
                 .map(|&addr| (addr, u64::from(scratch.nodes[&addr].0.size))),
         )
     {
+        partial = true;
+    }
+    if pending_breakpoint && !partial && !pe_local::resume_breakpoints(image, entry, scratch) {
         partial = true;
     }
     let mut blocks: Vec<FastCfgBlock> = Vec::with_capacity(scratch.leaders.len().max(1));
