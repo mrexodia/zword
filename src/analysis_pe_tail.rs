@@ -13,9 +13,19 @@ use iced_x86::{
 use std::collections::BTreeMap;
 
 pub(super) fn all_exits(image: &Image, graph: &FunctionGraph, scratch: &FastCfgScratch) -> bool {
+    prove_exits(image, graph, Some(scratch))
+}
+
+/// The caller checks exact owner coverage, including embedded tables, on
+/// this refined graph. Require at least one exit beyond the switch itself.
+pub(super) fn remaining_exits(image: &Image, graph: &FunctionGraph) -> bool {
+    prove_exits(image, graph, None)
+}
+
+fn prove_exits(image: &Image, graph: &FunctionGraph, scratch: Option<&FastCfgScratch>) -> bool {
     if image.info.format != "pe"
         || image.info.architecture != "x86_64"
-        || graph.instruction_count != scratch.nodes.len()
+        || scratch.is_some_and(|s| graph.instruction_count != s.nodes.len())
     {
         return false;
     }
@@ -32,18 +42,29 @@ pub(super) fn all_exits(image: &Image, graph: &FunctionGraph, scratch: &FastCfgS
     };
     for (index, block) in graph.blocks.iter().enumerate() {
         for record in &block.instructions {
-            let Some((fast, edges)) = scratch.nodes.get(&record.address) else {
-                return false;
-            };
-            if record.size != u32::from(fast.size) || *edges != record.successors {
-                return false;
+            if let Some(scratch) = scratch {
+                let Some((fast, edges)) = scratch.nodes.get(&record.address) else {
+                    return false;
+                };
+                if record.size != u32::from(fast.size)
+                    || *edges != record.successors
+                    || (fast.flow == FastFlow::IndirectBranch) != (record.flow == "indirect_branch")
+                {
+                    return false;
+                }
+                contiguous &= next == record.address;
+                next = record.address + u64::from(record.size);
             }
-            contiguous &= next == record.address;
-            next = record.address + u64::from(record.size);
-            if fast.flow != FastFlow::IndirectBranch {
+            if record.flow != "indirect_branch" {
                 continue;
             }
-            if record.flow != "indirect_branch" || !edges.is_empty() {
+            if record.jump_table.is_some() {
+                if scratch.is_some() || record.successors.is_empty() {
+                    return false;
+                }
+                continue;
+            }
+            if !record.successors.is_empty() {
                 return false;
             }
             exits += 1;
@@ -67,7 +88,8 @@ pub(super) fn all_exits(image: &Image, graph: &FunctionGraph, scratch: &FastCfgS
     // The caller verifies exact range coverage for chained owners. For a
     // single row require its exact extent, not the next symbol estimate.
     if exits == 0
-        || (needs_owner
+        || (scratch.is_some()
+            && needs_owner
             && image.pe_chains().ranges(graph.entry).is_none()
             && (!contiguous
                 || image.pe_x64_unwind_owner_extent_under(graph.entry, PeUnwindRule::ANY_SIZE)
@@ -84,7 +106,7 @@ pub(super) fn all_exits(image: &Image, graph: &FunctionGraph, scratch: &FastCfgS
         .blocks
         .iter()
         .flat_map(|b| &b.instructions)
-        .filter(|r| r.flow == "indirect_branch")
+        .filter(|r| r.flow == "indirect_branch" && r.jump_table.is_none())
         .all(|r| sp.get(&r.address) == Some(&0))
 }
 
@@ -301,7 +323,8 @@ fn trace_block(
 mod tests {
     use super::*;
     use crate::analysis::{
-        AnalysisStatus, FastFunctionCfg, Limits, analyze_cfg_fast, pe_noreturn_closure_tests,
+        AnalysisStatus, FastFunctionCfg, Limits, analyze_cfg_fast, analyze_function_no_text,
+        pe_noreturn_closure_tests,
     };
 
     const ENTRY: u64 = 0x1_4000_1000;
@@ -352,6 +375,108 @@ mod tests {
             recover(&[SUB, ADD, &jmp], true)?.status,
             AnalysisStatus::Partial
         );
+        Ok(())
+    }
+
+    #[test]
+    fn two_instruction_import_wrappers_require_a_bound_slot_and_neutral_stack() -> anyhow::Result<()>
+    {
+        let mut jmp = [0xff, 0x25, 0, 0, 0, 0];
+        jmp[2..].copy_from_slice(&(pe_noreturn_closure_tests::IAT - 0x1008).to_le_bytes());
+        let setup = &[0x31, 0xd2]; // xor edx,edx
+        let cfg = recover(&[setup, &jmp], false)?;
+        assert_eq!(cfg.status, AnalysisStatus::Complete);
+        assert!(cfg.has_tail_jump_cut && cfg.blocks[0].successors.is_empty());
+        assert_eq!(
+            recover(&[&[0x41, 0x50], &jmp], false)?.status, // push r8
+            AnalysisStatus::Partial
+        );
+        jmp[2] += 8;
+        assert_eq!(
+            recover(&[setup, &jmp], false)?.status,
+            AnalysisStatus::Partial
+        );
+        assert_eq!(
+            recover(&[TABLE, SLOT], true)?.status,
+            AnalysisStatus::Partial
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn switch_exits_require_each_tail_to_restore_the_stack_and_prove_its_target()
+    -> anyhow::Result<()> {
+        // The switch runs with an active frame; only the exits must restore it.
+        let mut text = SUB.to_vec();
+        text.extend_from_slice(&[
+            0x83, 0xe1, 3, // and ecx,3
+            0x48, 0x8d, 0x15, 0x72, 0x10, 0, 0, // lea rdx,[rip -> 2080]
+            0x48, 0x63, 0x0c, 0x8a, // movsxd rcx,[rdx+rcx*4]
+            0x48, 0x01, 0xd1, 0xff, 0xe1, // add rcx,rdx; jmp rcx
+        ]);
+        let virtual_case = text.len();
+        text.extend_from_slice(&[0x48, 0x8b, 0x4b, 0x18]); // mov rcx,[rbx+18h]
+        text.extend_from_slice(TABLE);
+        text.extend_from_slice(ADD);
+        text.extend_from_slice(&[0xff, 0xa0, 8, 1, 0, 0]); // jmp [rax+108h]
+        let import_case = text.len();
+        text.extend_from_slice(ADD);
+        text.extend_from_slice(&[0xff, 0x25]);
+        let next = 0x1000 + text.len() as u32 + 4;
+        text.extend_from_slice(&(pe_noreturn_closure_tests::IAT - next).to_le_bytes());
+        let ret_case = text.len();
+        text.extend_from_slice(ADD);
+        text.push(0xc3);
+        let last_case = text.len();
+        text.extend_from_slice(ADD);
+        text.push(0xc3);
+
+        for (case, at, patch, expected) in [
+            ("valid", 0, &[][..], true),
+            ("unrestored import", import_case + 3, &[0x20], false),
+            ("unbound import", import_case + 6, &[0], false),
+            ("wrong receiver", virtual_case + 6, &[0x02], false),
+            ("unknown peer", last_case + 4, &[0xff, 0xe2], false), // jmp rdx
+        ] {
+            let mut code = text.clone();
+            code.resize(code.len().max(at + patch.len()), 0);
+            code[at..at + patch.len()].copy_from_slice(patch);
+            let mut bytes = pe_noreturn_closure_tests::image_of(
+                &code,
+                &[(0x1000, 0x1000 + code.len() as u32)],
+                None,
+                "KERNEL32.dll",
+                "GetLastError",
+            );
+            for (row, offset) in bytes[0x480..].chunks_exact_mut(4).zip([
+                virtual_case,
+                import_case,
+                ret_case,
+                last_case,
+            ]) {
+                row.copy_from_slice(&(offset as i32 - 0x1080).to_le_bytes());
+            }
+            let image = Image::open_bytes("switch.exe".as_ref(), bytes.into())?;
+            let graph = analyze_function_no_text(
+                &image,
+                ENTRY,
+                Limits {
+                    max_instructions: 128,
+                    max_blocks: 32,
+                },
+                None,
+            )?;
+            assert_eq!(graph.status, AnalysisStatus::Partial, "{case}");
+            assert!(
+                graph
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.instructions)
+                    .any(|r| r.jump_table.is_some()),
+                "{case}"
+            );
+            assert_eq!(remaining_exits(&image, &graph), expected, "{case}");
+        }
         Ok(())
     }
 
