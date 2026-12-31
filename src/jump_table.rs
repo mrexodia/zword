@@ -17,7 +17,7 @@ pub struct JumpTableEvidence {
     /// A second conditional guard whose in-range edge enters the same dispatch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alternate_guard_address: Option<u64>,
-    /// Other bounds checks and the exact edges that enter the same setup.
+    /// Other bounds checks or exact selectors and the edges entering the same setup.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reentry_guards: Vec<ReentryGuardEvidence>,
     /// Out-of-range branch of a conditional guard. An extracted selector
