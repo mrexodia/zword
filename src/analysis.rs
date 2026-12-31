@@ -3644,6 +3644,21 @@ pub fn analyze_cfg_fast_or_graph_with_scratch(
             .iter()
             .any(|b| b.instructions.iter().any(|rec| rec.jump_table.is_some()))
         {
+            let mut refined = refined;
+            if !image.pe_chains().covered(
+                entry,
+                refined
+                    .blocks
+                    .iter()
+                    .filter(|b| {
+                        b.start == entry
+                            || !known_starts.is_some_and(|starts| starts.contains(&b.start))
+                    })
+                    .flat_map(|b| &b.instructions)
+                    .map(|r| (r.address, u64::from(r.size))),
+            ) {
+                refined.status = AnalysisStatus::Partial;
+            }
             return Ok(FastCfgOrGraph::Full(refined));
         }
         if !partial && pe_tail::all_exits(image, &refined, scratch) {
@@ -3658,6 +3673,17 @@ pub fn analyze_cfg_fast_or_graph_with_scratch(
     // Assemble deterministically ordered basic blocks from `scratch.nodes`.
     scratch.sorted_addrs.extend(scratch.nodes.keys().copied());
     scratch.sorted_addrs.sort_unstable();
+    if !partial
+        && !image.pe_chains().covered(
+            entry,
+            scratch
+                .sorted_addrs
+                .iter()
+                .map(|&addr| (addr, u64::from(scratch.nodes[&addr].0.size))),
+        )
+    {
+        partial = true;
+    }
     let mut blocks: Vec<FastCfgBlock> = Vec::with_capacity(scratch.leaders.len().max(1));
     let mut prev_end: Option<u64> = None;
     let mut prev_falls = false;
