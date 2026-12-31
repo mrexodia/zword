@@ -635,13 +635,41 @@ pub fn discover(image: &Image, limits: DiscoveryLimits) -> Discovery {
 
 /// Runs container discovery and returns both the [`Discovery`] (partial if a
 /// budget limit was hit) and the address-sorted [`DecodedX86Cache`] populated
-/// during the same decode pass, eliminating double disassembly.
+/// during the same decode pass, eliminating double disassembly. For Win64
+/// the embedder seeds a verified chain at its primary row. Preserve
+/// independent entry evidence and fragments whose owner missed the budget.
 pub fn discover_with_x86_cache(
     image: &Image,
     limits: DiscoveryLimits,
 ) -> (Discovery, DecodedX86Cache) {
-    let (discovery, _, cache) =
+    let (mut discovery, _, cache) =
         discover_with_decoded_policy_and_cache(image, limits, DiscoveryPolicy::CURRENT, None, true);
+    let chains = image.pe_chains();
+    if !chains.is_empty() {
+        let mut roots = BTreeSet::new();
+        for candidate in &mut discovery.candidates {
+            if chains.ranges(candidate.address).is_some() {
+                roots.insert(candidate.address);
+                // One row does not describe the extent of the whole function.
+                candidate.extent = None;
+            }
+        }
+        discovery.candidates.retain(|candidate| {
+            candidate.name.is_some()
+                || !chains
+                    .owner(candidate.address)
+                    .is_some_and(|root| roots.contains(&root))
+                || candidate.evidence.iter().any(|e| {
+                    !matches!(
+                        e,
+                        CandidateEvidence::PeExceptionDirectory { fragment: true, .. }
+                            | CandidateEvidence::PaddingAlignedStart
+                            | CandidateEvidence::ProloguePattern
+                            | CandidateEvidence::TailJump { .. }
+                    )
+                })
+        });
+    }
     (discovery, cache)
 }
 

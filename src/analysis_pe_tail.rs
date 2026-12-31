@@ -7,7 +7,10 @@ use super::{
     FastCfgScratch, FastFlow, FunctionGraph, Image, InstructionRecord, InstructionSet,
     PeUnwindRule, decode_x86, record_bytes, x86_slot_jump, x86_stack_offsets,
 };
-use iced_x86::{Code, Instruction, InstructionInfoFactory, OpAccess, OpKind, Register};
+use iced_x86::{
+    Code, FlowControl, Instruction, InstructionInfoFactory, OpAccess, OpKind, Register,
+};
+use std::collections::BTreeMap;
 
 pub(super) fn all_exits(image: &Image, graph: &FunctionGraph, scratch: &FastCfgScratch) -> bool {
     if image.info.format != "pe"
@@ -22,7 +25,12 @@ pub(super) fn all_exits(image: &Image, graph: &FunctionGraph, scratch: &FastCfgS
     let mut contiguous = true;
     let mut needs_owner = false;
     let mut exits = 0;
-    for block in &graph.blocks {
+    let mut proof = DispatchProof {
+        graph,
+        predecessors: None,
+        remaining: graph.instruction_count.saturating_mul(4),
+    };
+    for (index, block) in graph.blocks.iter().enumerate() {
         for record in &block.instructions {
             let Some((fast, edges)) = scratch.nodes.get(&record.address) else {
                 return false;
@@ -50,16 +58,17 @@ pub(super) fn all_exits(image: &Image, graph: &FunctionGraph, scratch: &FastCfgS
                 }
             } else {
                 needs_owner = true;
-                if !virtual_exit(&block.instructions) {
+                if !proof.virtual_exit(index) {
                     return false;
                 }
             }
         }
     }
-    // Require the whole unchained runtime function, not an estimate from
-    // the next symbol. A gap could be a case body invisible to both walks.
+    // The caller verifies exact range coverage for chained owners. For a
+    // single row require its exact extent, not the next symbol estimate.
     if exits == 0
         || (needs_owner
+            && image.pe_chains().ranges(graph.entry).is_none()
             && (!contiguous
                 || image.pe_x64_unwind_owner_extent_under(graph.entry, PeUnwindRule::ANY_SIZE)
                     != Some(graph.entry..next)))
@@ -97,42 +106,133 @@ fn slot_base(insn: &Instruction) -> Option<Register> {
     .then_some(base)
 }
 
-/// Trace two values backwards in one straight-line block: the target
-/// `[[object] + constant slot]` and the Microsoft x64 `this` argument RCX.
-/// Both must refer to the same register at the same program point. Do not
-/// guess through calls, partial writes, scaled indices or stack reloads.
-fn virtual_exit(records: &[InstructionRecord]) -> bool {
-    let Some((last, before)) = records.split_last() else {
-        return false;
-    };
-    let Some(jump) = decode(last) else {
-        return false;
-    };
-    if jump.code() != Code::Jmp_rm64 {
-        return false;
-    }
-    let (mut value, mut loads) = match jump.op0_kind() {
-        OpKind::Memory => match slot_base(&jump) {
-            Some(table) => (table, 1),
-            None => return false,
-        },
-        OpKind::Register => (jump.op0_register(), 2),
-        _ => return false,
-    };
-    let mut receiver = Register::RCX;
-    // A secondary base's vptr may be read before RCX is adjusted to point
-    // at that subobject. Require the exact same displacement on both paths.
-    let mut receiver_offset = 0_u64;
-    let mut object_offset = 0_u64;
-    let mut dismantled = false;
-    let mut factory = InstructionInfoFactory::new();
-    for record in before.iter().rev() {
-        if record.flow != "next" {
-            break;
-        }
-        let Some(insn) = decode(record) else {
+/// Backward obligation: prove that the target is [[RCX] + constant slot]
+/// at the tail transfer. The receiver can be an adjusted subobject.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Trace {
+    value: Register,
+    loads: u8,
+    receiver: Register,
+    receiver_offset: u64,
+    object_offset: u64,
+    dismantled: bool,
+}
+
+struct DispatchProof<'a> {
+    graph: &'a FunctionGraph,
+    predecessors: Option<BTreeMap<u64, Vec<usize>>>,
+    remaining: usize,
+}
+
+impl DispatchProof<'_> {
+    fn virtual_exit(&mut self, index: usize) -> bool {
+        let blocks = &self.graph.blocks;
+        let Some((last, before)) = blocks[index].instructions.split_last() else {
             return false;
         };
+        let Some(jump) = decode(last) else {
+            return false;
+        };
+        if jump.code() != Code::Jmp_rm64 {
+            return false;
+        }
+        let (value, loads) = match jump.op0_kind() {
+            OpKind::Memory => match slot_base(&jump) {
+                Some(table) => (table, 1),
+                None => return false,
+            },
+            OpKind::Register => (jump.op0_register(), 2),
+            _ => return false,
+        };
+        let mut state = Trace {
+            value,
+            loads,
+            receiver: Register::RCX,
+            receiver_offset: 0,
+            object_offset: 0,
+            dismantled: false,
+        };
+        let mut factory = InstructionInfoFactory::new();
+        // Keep the common straight-line proof free of predecessor bookkeeping.
+        let mut work = Vec::new();
+        let mut seen = BTreeMap::new();
+        let mut current = (index, before);
+        let mut witnessed = false;
+        loop {
+            let (at, records) = current;
+            let Some(left) = self.remaining.checked_sub(records.len()) else {
+                return false;
+            };
+            self.remaining = left;
+            match trace_block(records, state, &mut factory) {
+                None => return false,
+                Some(Path::Proven) => witnessed = true,
+                Some(Path::Incoming(needed)) => {
+                    let start = blocks[at].start;
+                    // The initial invocation has no predecessor, even in a loop.
+                    if start == self.graph.entry {
+                        return false;
+                    }
+                    let incoming = self.predecessors.get_or_insert_with(|| {
+                        let mut edges = BTreeMap::new();
+                        for (i, block) in blocks.iter().enumerate() {
+                            for &next in block.successors.iter() {
+                                edges.entry(next).or_insert_with(Vec::new).push(i);
+                            }
+                        }
+                        edges
+                    });
+                    let Some(preds) = incoming.get(&start) else {
+                        return false;
+                    };
+                    for &pred in preds {
+                        // Every incoming path must discharge its obligation. A
+                        // loop may repeat an identical one, never change it.
+                        if let Some(old) = seen.insert(pred, needed) {
+                            if old != needed {
+                                return false;
+                            }
+                        } else {
+                            work.push(pred);
+                        }
+                    }
+                }
+            }
+            let Some(pred) = work.pop() else {
+                return witnessed;
+            };
+            state = seen[&pred];
+            current = (pred, &blocks[pred].instructions);
+        }
+    }
+}
+
+enum Path {
+    Proven,
+    Incoming(Trace),
+}
+
+fn trace_block(
+    records: &[InstructionRecord],
+    state: Trace,
+    factory: &mut InstructionInfoFactory,
+) -> Option<Path> {
+    let Trace {
+        mut value,
+        mut loads,
+        mut receiver,
+        mut receiver_offset,
+        mut object_offset,
+        mut dismantled,
+    } = state;
+    for record in records.iter().rev() {
+        let insn = decode(record)?;
+        if !matches!(
+            insn.flow_control(),
+            FlowControl::Next | FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch
+        ) {
+            return None;
+        }
         if matches!(insn.code(), Code::Add_rm64_imm8 | Code::Add_rm64_imm32)
             && insn.op0_kind() == OpKind::Register
             && insn.op0_register() == Register::RSP
@@ -152,14 +252,11 @@ fn virtual_exit(records: &[InstructionRecord]) -> bool {
             continue;
         }
         if insn.op0_kind() != OpKind::Register {
-            return false;
+            return None;
         }
         let dst = insn.op0_register();
         if dst == receiver && dst != value && insn.code() == Code::Lea_r64_m {
-            let Some(base) = slot_base(&insn) else {
-                return false;
-            };
-            receiver = base;
+            receiver = slot_base(&insn)?;
             receiver_offset += insn.memory_displacement64();
         } else if dst == receiver
             && dst != value
@@ -168,7 +265,7 @@ fn virtual_exit(records: &[InstructionRecord]) -> bool {
         {
             receiver_offset += insn.immediate(1);
         } else if !matches!(insn.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64) {
-            return false;
+            return None;
         } else if insn.op1_kind() == OpKind::Register {
             if dst == value {
                 value = insn.op1_register();
@@ -178,22 +275,26 @@ fn virtual_exit(records: &[InstructionRecord]) -> bool {
             }
         } else {
             if dst != value || dst == receiver || loads == 0 {
-                return false;
+                return None;
             }
-            let Some(base) = slot_base(&insn) else {
-                return false;
-            };
-            value = base;
+            value = slot_base(&insn)?;
             loads -= 1;
             if loads == 0 {
                 object_offset = insn.memory_displacement64();
             }
         }
         if loads == 0 && value == receiver {
-            return dismantled && receiver_offset == object_offset;
+            return (dismantled && receiver_offset == object_offset).then_some(Path::Proven);
         }
     }
-    false
+    Some(Path::Incoming(Trace {
+        value,
+        loads,
+        receiver,
+        receiver_offset,
+        object_offset,
+        dismantled,
+    }))
 }
 
 #[cfg(test)]
@@ -282,6 +383,123 @@ mod tests {
             assert_eq!(cfg.status, AnalysisStatus::Complete);
             assert!(cfg.has_tail_jump_cut && cfg.has_indirect_branch);
             assert!(cfg.call_targets.is_empty() && cfg.blocks[0].successors.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_path_must_supply_a_matching_dispatch() -> anyhow::Result<()> {
+        // jz alternate; mov rax,[rcx]; jmp join; alternate: ...; join: epilogue
+        for (alternate, expected) in [
+            (TABLE, AnalysisStatus::Complete),
+            (&[0x48, 0x8b, 0x02], AnalysisStatus::Partial), // [rdx]
+            (&[0xb0, 0x01, 0x90], AnalysisStatus::Partial), // clobber AL
+            (&[0xff, 0xd2, 0x90], AnalysisStatus::Partial), // call rdx
+        ] {
+            let cfg = recover(
+                &[SUB, &[0x74, 5], TABLE, &[0xeb, 3], alternate, ADD, SLOT],
+                true,
+            )?;
+            assert_eq!(cfg.status, expected, "{alternate:x?}");
+        }
+        // A loop may carry the fact, but cannot create or change it.
+        for (body, expected) in [
+            (&[0x90, 0x90], AnalysisStatus::Complete),
+            (&[0x31, 0xc0], AnalysisStatus::Partial),
+        ] {
+            let cfg = recover(&[SUB, TABLE, body, &[0x75, 0xfc], ADD, SLOT], true)?;
+            assert_eq!(cfg.status, expected, "{body:x?}");
+        }
+        Ok(())
+    }
+
+    fn split_image() -> Vec<u8> {
+        // A real jump spans an unrelated gap; the last two rows fall through.
+        // The trailer of the final row points at the middle one, not the root.
+        let text = [SUB, TABLE, &[0xeb, 3], &[0xcc; 3], ADD, SLOT].concat();
+        let mut bytes = pe_noreturn_closure_tests::image_of(
+            &text,
+            &[(0x1000, 0x1009), (0x100c, 0x1010), (0x1010, 0x1013)],
+            None,
+            "KERNEL32.dll",
+            "GetLastError",
+        );
+        let data = &mut bytes[0x400..];
+        for (i, offset) in [(1, 0x80usize), (2, 0x90)] {
+            let at = 0x20 + i * 12;
+            data[at + 8..at + 12].copy_from_slice(&(0x2000 + offset as u32).to_le_bytes());
+            data[offset] = 0x21;
+            data.copy_within(at - 12..at, offset + 4);
+        }
+        bytes
+    }
+
+    fn from_discovery(bytes: Vec<u8>, limit: usize) -> anyhow::Result<(Vec<u64>, FastFunctionCfg)> {
+        let image = Image::open_bytes("split.exe".as_ref(), bytes.into())?;
+        let (discovery, cache) =
+            crate::discovery::discover_with_x86_cache(&image, Default::default());
+        let starts = discovery.candidates.iter().map(|c| c.address).collect();
+        let cfg = analyze_cfg_fast(
+            &image,
+            ENTRY,
+            Limits {
+                max_instructions: limit,
+                max_blocks: 32,
+            },
+            Some(&cache),
+            None,
+            Some(&starts),
+        )?;
+        Ok((starts.into_iter().collect(), cfg))
+    }
+
+    #[test]
+    fn chains_rejoin_reachable_ranges_without_decoding_the_gap() -> anyhow::Result<()> {
+        let (starts, cfg) = from_discovery(split_image(), 128)?;
+        assert!(starts.contains(&ENTRY));
+        assert!(!starts.contains(&(ENTRY + 12)) && !starts.contains(&(ENTRY + 16)));
+        assert_eq!(cfg.status, AnalysisStatus::Complete);
+        assert!(cfg.has_tail_jump_cut);
+        let offsets: Vec<_> = cfg
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .map(|ins| ins.address - ENTRY)
+            .collect();
+        assert_eq!(offsets, [0, 4, 7, 12, 16]);
+        assert_eq!(
+            from_discovery(split_image(), 3)?.1.status,
+            AnalysisStatus::Partial
+        );
+        let mut disconnected = split_image();
+        disconnected[0x207..0x209].copy_from_slice(&[0x90, 0xc3]);
+        let (_, cfg) = from_discovery(disconnected, 128)?;
+        assert_eq!(cfg.status, AnalysisStatus::Partial);
+        assert_eq!(cfg.instruction_count, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn contradictory_unwind_records_never_remove_independent_seeds() -> anyhow::Result<()> {
+        for (case, offset, byte) in [
+            ("wrong parent end", 0x88, 0x08),
+            ("wrong parent unwind", 0x8c, 0x10),
+            ("handler plus chain", 0x80, 0x29),
+            ("inconsistent frame", 0x83, 0x05),
+            ("truncated save", 0x82, 1),
+            ("cyclic", 0x80, 0x21),
+        ] {
+            let mut bytes = split_image();
+            bytes[0x400 + offset] = byte;
+            if case == "cyclic" {
+                bytes.copy_within(0x438..0x444, 0x484);
+            }
+            let (starts, cfg) = from_discovery(bytes, 128)?;
+            assert!(
+                starts.contains(&(ENTRY + 12)) && starts.contains(&(ENTRY + 16)),
+                "{case}"
+            );
+            assert_eq!(cfg.instruction_count, 3, "{case}");
         }
         Ok(())
     }

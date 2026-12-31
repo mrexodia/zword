@@ -39,6 +39,7 @@ pub(crate) mod fileset_starts;
 mod i386_tables;
 pub(crate) mod input;
 pub(crate) mod loader_slots;
+mod pe_chains;
 mod pe_eh;
 pub(crate) mod pe_hybrid;
 mod power_code;
@@ -200,6 +201,8 @@ struct ImageTables {
     /// The same owners of an exception directory of any size
     /// (`Image::pe_x64_unwind_owner_extent_under`).
     pe_x64_unwind_owners_any_size: OnceLock<BTreeMap<u64, u64>>,
+    /// Verified CHAININFO groups for embedder discovery and fast CFGs.
+    pe_chains: OnceLock<pe_chains::Chains>,
     pe_x64_scope_targets: OnceLock<pe_eh::ScopeIndex>,
     pe_x64_verified_scope_targets: OnceLock<pe_eh::ScopeIndex>,
     pe_x64_fh4_scope_targets: OnceLock<pe_eh::ScopeIndex>,
