@@ -90,6 +90,39 @@ impl Image {
         })
     }
 
+    /// Potential leaf-code intervals between adjacent verified, unsplit
+    /// Win64 runtime functions. These are *not* function starts: a gap can
+    /// contain alignment bytes, literal pools, or any number of leaves.
+    /// Callers must establish instruction boundaries and CFG closure.
+    /// Never bridge a missing or invalid record, or two executable sections.
+    pub fn pe_x64_unwind_gaps(&self) -> impl Iterator<Item = Range<u64>> + '_ {
+        let chains = self.pe_chains();
+        let records =
+            (!chains.failed && self.info.format == "pe" && self.info.architecture == "x86_64")
+                .then(|| chains.records(self))
+                .flatten();
+        records.into_iter().flat_map(move |records| {
+            records.rows.windows(2).filter_map(move |rows| {
+                let [a, b] = rows else { return None };
+                if a.end >= b.start || a.shape == NO_SHAPE || b.shape == NO_SHAPE {
+                    return None;
+                }
+                let va = |rva: u32| records.base.checked_add(u64::from(rva));
+                let gap = va(a.end)?..va(b.start)?;
+                let left = va(a.start)?;
+                if chains.ranges(left).is_some()
+                    || chains.ranges(gap.end).is_some()
+                    || !self.visit_pe_x64_unwind(left, |_, _, _| {})
+                    || !self.visit_pe_x64_unwind(gap.end, |_, _, _| {})
+                {
+                    return None;
+                }
+                mapped_file_offset(&self.info.segments, left, u64::from(b.end - a.start), true)?;
+                Some(gap)
+            })
+        })
+    }
+
     /// Visits every part of the verified PE x64 runtime function that starts
     /// at `entry`, in ascending address order, and returns `true`. A function
     /// of one `.pdata` row has one part; a split function has the row of its
@@ -574,6 +607,37 @@ mod tests {
         }
         edit(&mut put);
         bytes
+    }
+
+    #[test]
+    fn gaps_are_bounded_by_immediately_adjacent_standalone_owners() {
+        let scratch = fixtures::Scratch::new("pe-unwind-gaps");
+        let collect = |bytes: &[u8]| {
+            let image = Image::open(&fixtures::write(&scratch.0, bytes)).unwrap();
+            image.pe_x64_unwind_gaps().collect::<Vec<_>>()
+        };
+        // Fragments on both sides of the primary must not create free gaps.
+        assert!(collect(&image(|_| {})).is_empty());
+        let ordinary = |bad: bool| {
+            image(|put| {
+                for i in [0, 2] {
+                    put(0x20 + i * 12 + 8, &0x2000_u32.to_le_bytes());
+                }
+                if bad {
+                    put(0x20 + 12 + 8, &0_u32.to_le_bytes());
+                }
+            })
+        };
+        let gap = |a, b| BASE + a..BASE + b;
+        assert_eq!(
+            collect(&ordinary(false)),
+            vec![
+                gap(0x1010, 0x1020),
+                gap(0x1030, 0x1040),
+                gap(0x1050, 0x1060)
+            ]
+        );
+        assert_eq!(collect(&ordinary(true)), vec![gap(0x1050, 0x1060)]);
     }
 
     fn parts(bytes: &[u8], entry: u64) -> Option<Parts> {
