@@ -362,13 +362,21 @@ fn u32_at(b: &[u8], off: usize) -> Option<u32> {
     Cur::at(b, off).u32()
 }
 
+/// Decorated C++ public linkage names (`S_PUB32`) routinely exceed 512 bytes;
+/// allow up to 4 KiB before cutting so MSVC demangling and raw spelling stay intact.
+const MAX_PUBLIC_NAME_BYTES: usize = 4096;
+
 /// A name from the input: lossy UTF-8, at most `MAX_NAME_BYTES`.
 fn name_of(raw: &[u8], cut: &mut usize) -> String {
-    let lim = raw.get(..raw.len().min(MAX_NAME_BYTES)).unwrap_or(&[]);
+    name_of_limit(raw, MAX_NAME_BYTES, cut)
+}
+
+fn name_of_limit(raw: &[u8], max: usize, cut: &mut usize) -> String {
+    let lim = raw.get(..raw.len().min(max)).unwrap_or(&[]);
     let mut s = String::from_utf8_lossy(lim).into_owned();
-    if raw.len() > MAX_NAME_BYTES || s.len() > MAX_NAME_BYTES {
+    if raw.len() > max || s.len() > max {
         *cut += 1;
-        truncate_to(&mut s, MAX_NAME_BYTES);
+        truncate_to(&mut s, max);
     }
     s
 }
@@ -1750,6 +1758,10 @@ impl<'a> Ctx<'a> {
         name_of(raw, &mut self.conv.names_cut)
     }
 
+    fn public_name(&mut self, raw: &[u8]) -> String {
+        name_of_limit(raw, MAX_PUBLIC_NAME_BYTES, &mut self.conv.names_cut)
+    }
+
     fn proc_signature(&mut self, kind: u16, typ: u32) -> (Signature, bool) {
         let tpi_idx = if matches!(kind, S_GPROC32_ID | S_LPROC32_ID | S_LPROC32_DPC_ID) {
             let id = self.ipi.as_ref().and_then(|t| t.get(typ));
@@ -2797,12 +2809,13 @@ fn read_msf(
         let Some(address) = ctx.address(seg, off) else {
             continue;
         };
-        let name = ctx.name(raw);
         if flags & (CVPSF_CODE | CVPSF_FUNCTION) != 0 && !func_at.contains_key(&address) {
+            let name = ctx.public_name(raw);
             code.entry(address).or_default().push(name);
             continue;
         }
         if let Some(&i) = func_at.get(&address) {
+            let name = ctx.public_name(raw);
             if let Some(f) = ctx.info.functions.get_mut(i)
                 && f.linkage_name.is_none()
                 && f.name != name
@@ -2810,6 +2823,7 @@ fn read_msf(
                 f.linkage_name = Some(name);
             }
         } else if let Some(&i) = global_at.get(&address) {
+            let name = ctx.name(raw);
             if let Some(g) = ctx.info.globals.get_mut(i)
                 && g.linkage_name.is_none()
                 && g.name != name
@@ -2817,6 +2831,7 @@ fn read_msf(
                 g.linkage_name = Some(name);
             }
         } else if flags & 3 == 0 {
+            let name = ctx.name(raw);
             untyped.push((name, address));
         }
     }

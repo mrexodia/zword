@@ -903,6 +903,7 @@ pub(crate) fn read_elf_dwarf_embedder_info<'a, R: object::read::ReadRef<'a>>(
 #[derive(Debug, Default)]
 pub(crate) struct PePdbEmbedderInfo {
     pub function_symbols: std::collections::BTreeMap<u64, String>,
+    pub function_original_symbols: std::collections::BTreeMap<u64, String>,
     pub function_compile_units: std::collections::BTreeMap<u64, u32>,
     pub function_signatures:
         std::collections::BTreeMap<u64, crate::image::EmbedderFunctionSignature>,
@@ -1024,9 +1025,14 @@ pub(crate) fn read_pe_pdb_embedder_info<'a, R: object::read::ReadRef<'a>>(
         {
             continue;
         }
-        out.function_symbols
-            .entry(pub_fn.address)
-            .or_insert(pub_fn.name);
+        if let std::collections::btree_map::Entry::Vacant(slot) =
+            out.function_symbols.entry(pub_fn.address)
+        {
+            slot.insert(pub_fn.name);
+            if let Some(raw) = pub_fn.linkage_name.filter(|s| !s.is_empty()) {
+                out.function_original_symbols.insert(pub_fn.address, raw);
+            }
+        }
         if let Some(sig) = pub_fn
             .signature
             .as_ref()
