@@ -175,6 +175,8 @@ pub struct EmbedderMetadata {
     pub exports: Vec<String>,
     /// Recovered function symbol names keyed by virtual address (Thumb bit cleared).
     pub function_symbols: BTreeMap<u64, String>,
+    /// Original decorated/linkage symbol names when `function_symbols` holds a demangled display name.
+    pub function_original_symbols: BTreeMap<u64, String>,
     /// PowerPC64 / PS3 Cell PPU TOC base address (`r2`) from `.opd`, when present.
     pub toc_base: Option<u64>,
     /// DWARF `DW_TAG_compile_unit` / PDB `.obj` module group IDs keyed by function entry VA.
@@ -1617,11 +1619,15 @@ impl Image {
         } else {
             return Err("unable to access PE image bytes for PDB layout".to_owned());
         };
+        let mut pdb_original = pdb_info.function_original_symbols;
         for (addr, name) in pdb_info.function_symbols {
             match meta.function_symbols.get(&addr) {
                 Some(existing) if !existing.is_empty() && !existing.starts_with("Ordinal_") => {}
                 _ => {
                     meta.function_symbols.insert(addr, name);
+                    if let Some(raw) = pdb_original.remove(&addr) {
+                        meta.function_original_symbols.insert(addr, raw);
+                    }
                 }
             }
         }
