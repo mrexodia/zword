@@ -5901,6 +5901,12 @@ impl CalleeSource for CalleeNames {
     }
 
     fn declared_void(&self, callee: &Callee<'_>) -> bool {
+        if let Callee::Address(address) = *callee
+            && let Some(summary) = self.dwarf_prototypes.get(&address)
+            && let Some(known_void) = summary.known_void
+        {
+            return known_void;
+        }
         let names = self.void_names();
         match *callee {
             Callee::Address(address) => {

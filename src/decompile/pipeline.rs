@@ -168,7 +168,7 @@ pub struct GraphSideInfo {
 /// is a tail call, or an unrecovered continuation where the decompiler
 /// cannot show it as one. Each is reported, or assumed and counted, where
 /// it occurs, so none of them makes the whole function partial.
-const ACCOUNTED_GRAPH_WARNINGS: [&str; 18] = [
+const ACCOUNTED_GRAPH_WARNINGS: &[&str] = &[
     "unresolved indirect call at ",
     crate::analysis::INDIRECT_CALL_WARNINGS_OMITTED,
     "unresolved indirect branch at ",
@@ -3843,7 +3843,8 @@ fn typed_text(
     // Every return of a DOS program's function with a result states AX: nothing
     // says that a caller did not pass a value there.
     let dos = function.dos_program;
-    let explicit = (profile.has_explicit_returns() || dos) && !self_void && purpose == Purpose::Output;
+    let explicit =
+        (profile.has_explicit_returns() || dos) && !self_void && purpose == Purpose::Output;
     super::explicit_returns::settle(
         function,
         explicit,

@@ -13584,7 +13584,7 @@ struct BoundedObjectRead<'a> {
 }
 
 impl<'a> BoundedObjectRead<'a> {
-    const MAX_SINGLE_READ: u64 = 32 * 1024 * 1024;
+    const MAX_SINGLE_READ: u64 = 8 * 1024 * 1024;
 
     fn new(cache: &'a object::read::ReadCache<ImageInput>, slice: Option<&'a Range<u64>>) -> Self {
         let mut reader = Self {

@@ -1291,7 +1291,7 @@ fn returns_whatever_its_callees_do(
                     if !record.successors.is_empty()
                         && record.successors.iter().all(|s| block_at(*s).is_none()) =>
                 {
-                    match direct_record_target(isa, record) {
+                    match target(record) {
                         Some(callee) if returns(record, callee) => return true,
                         Some(_) => {
                             ended = true;

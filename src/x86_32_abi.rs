@@ -1653,6 +1653,9 @@ fn summarize_calls(
                     }
                     summary.others |= tail.others;
                 }
+                if matches!(&tail.pops, Err(reason) if reason == "no-return") {
+                    continue;
+                }
                 tail.pops.ok()
             }
             ExitKind::Unresolved => None,

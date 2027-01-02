@@ -9423,7 +9423,9 @@ fn proves_no_return(
                 instructions: graph.instruction_count,
                 call_free: false,
                 grounded: true,
+                traps: false,
                 landing_pads: false,
+                ends_program: false,
             });
         }
         let first_has_no_return = graph
